@@ -112,7 +112,7 @@ fn avatar_is_picture(file: &str) -> bool { !file.trim().is_empty() && conf::pack
 fn slash_focuses_search(typing: bool, menu_open: bool) -> bool { !typing && !menu_open }
 
 /// "<page>|<section>|<label>" (the label is optional) as the GOTO hub value.
-fn parse_goto(g: &str) -> Option<(String, String, String)> {
+pub(crate) fn parse_goto(g: &str) -> Option<(String, String, String)> {
     let mut it = g.splitn(3, '|');
     let (p, s) = (it.next()?, it.next()?);
     Some((p.into(), s.into(), it.next().unwrap_or("").into()))

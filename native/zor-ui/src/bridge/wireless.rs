@@ -4,10 +4,9 @@
 use serde_json::{json, Value};
 use windows::{
     core::{HSTRING, PCWSTR},
-    Devices::Enumeration::{DeviceInformation, DeviceInformationKind},
-    Foundation::{Collections::IIterable, IReference},
     Win32::{
-        Devices::DeviceAndDriverInstallation::{CM_Get_Device_Interface_ListW, CM_Get_Device_Interface_List_SizeW, CM_GET_DEVICE_INTERFACE_LIST_PRESENT, CR_SUCCESS},
+        Devices::Bluetooth::{BluetoothFindDeviceClose, BluetoothFindFirstDevice, BluetoothFindNextDevice, BLUETOOTH_DEVICE_INFO, BLUETOOTH_DEVICE_SEARCH_PARAMS},
+        Devices::DeviceAndDriverInstallation::{CM_Get_Device_Interface_ListW, CM_Get_Device_Interface_List_SizeW, CM_GET_DEVICE_INTERFACE_LIST_ALL_DEVICES, CM_GET_DEVICE_INTERFACE_LIST_PRESENT, CR_SUCCESS},
         Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE},
         Media::KernelStreaming::{IOCTL_KS_PROPERTY, KSCATEGORY_AUDIO, KSIDENTIFIER, KSIDENTIFIER_0, KSIDENTIFIER_0_0, KSPROPERTY_ONESHOT_DISCONNECT, KSPROPERTY_ONESHOT_RECONNECT, KSPROPERTY_TYPE_GET, KSPROPSETID_BtAudio},
         NetworkManagement::WiFi::*,
@@ -107,7 +106,7 @@ pub fn wifi_connect(ssid: &str) -> Value {
     let (w, ifs) = match wlan() { Ok(x) => x, Err(e) => { log(&format!("wifi-connect: {e}")); return json!({ "error": e }) } };
     let Some((g, n)) = ifs.iter().find_map(|g| rank(nets_on(&w, g)).into_iter().find(|n| n.ssid == ssid).map(|n| (*g, n))) else {
         log(&format!("wifi-connect \"{ssid}\": not in range any more"));
-        return json!({ "error": format!("{ssid} is not in range") });
+        return json!({ "error": "Not in range" });
     };
     if n.connected {
         let e = unsafe { WlanDisconnect(w.0, &g, None) };
@@ -131,7 +130,7 @@ pub fn wifi_connect(ssid: &str) -> Value {
         if nets_on(&w, &g).iter().any(|x| x.ssid == ssid && x.connected) { log(&format!("wifi-connect \"{ssid}\": connected")); return json!({ "ok": true, "connected": true }); }
     }
     log(&format!("wifi-connect \"{ssid}\": asked, not connected after 10 s"));
-    json!({ "ok": false, "error": format!("{ssid} did not connect") })
+    json!({ "ok": false, "error": "Did not connect" })
 }
 
 // ------------------------------------------------------------------ Bluetooth
@@ -139,14 +138,7 @@ pub fn wifi_connect(ssid: &str) -> Value {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Bt { pub name: String, pub addr: String, pub connected: bool }
 
-/// Paired classic and Bluetooth LE devices (Windows' association endpoints).
-const BT_AQS: &str = "(System.Devices.Aep.ProtocolId:=\"{e0cbf06c-cd8b-4647-bb8a-263b43f0f974}\" OR System.Devices.Aep.ProtocolId:=\"{bb7bb05e-5972-42b5-94fc-76eaa7084d49}\") AND System.Devices.Aep.IsPaired:=System.StructuredQueryType.Boolean#True";
-const CONNECTED: &str = "System.Devices.Aep.IsConnected";
-
-/// The device address from an endpoint id ("Bluetooth#Bluetooth<local>-<device>"), as 12 lowercase hex digits.
-fn addr_of(id: &str) -> String { id.rsplit('-').next().unwrap_or("").chars().filter(|c| c.is_ascii_hexdigit()).collect::<String>().to_lowercase() }
-
-/// One row per address (a dual-mode device pairs as classic and LE), connected ones first; nameless ones are left out.
+/// One row per address, connected ones first; nameless ones are left out.
 fn merge(devs: Vec<Bt>) -> Vec<Bt> {
     let mut out: Vec<Bt> = vec![];
     for d in devs.into_iter().filter(|d| !d.name.trim().is_empty() && d.addr.len() == 12) {
@@ -156,13 +148,28 @@ fn merge(devs: Vec<Bt>) -> Vec<Bt> {
     out
 }
 
-fn bt_devices() -> windows::core::Result<Vec<Bt>> {
-    let props: IIterable<HSTRING> = vec![HSTRING::from(CONNECTED)].try_into()?;
-    let all = DeviceInformation::FindAllAsyncWithKindAqsFilterAndAdditionalProperties(&HSTRING::from(BT_AQS), &props, DeviceInformationKind::AssociationEndpoint)?.get()?;
+/// Paired Bluetooth devices from the radio's own list (no inquiry, so it answers in milliseconds; Windows'
+/// device-association query took 28 s on its first call in a process).
+fn bt_devices() -> Result<Vec<Bt>, String> {
+    let sp = BLUETOOTH_DEVICE_SEARCH_PARAMS {
+        dwSize: size_of::<BLUETOOTH_DEVICE_SEARCH_PARAMS>() as u32, fReturnAuthenticated: true.into(), fReturnRemembered: true.into(),
+        fReturnConnected: true.into(), ..Default::default()
+    };
+    let mut info = BLUETOOTH_DEVICE_INFO { dwSize: size_of::<BLUETOOTH_DEVICE_INFO>() as u32, ..Default::default() };
+    let wide = |s: &[u16]| String::from_utf16_lossy(&s[..s.iter().position(|&c| c == 0).unwrap_or(s.len())]);
     let mut out = vec![];
-    for d in all {
-        let connected = d.Properties().and_then(|p| p.Lookup(&HSTRING::from(CONNECTED))).and_then(|v| windows::core::Interface::cast::<IReference<bool>>(&v)).and_then(|r| r.Value()).unwrap_or(false);
-        out.push(Bt { name: d.Name()?.to_string(), addr: addr_of(&d.Id()?.to_string()), connected });
+    unsafe {
+        let h = match BluetoothFindFirstDevice(&sp, &mut info) {
+            Ok(h) => h,
+            Err(e) if e.code() == windows::Win32::Foundation::ERROR_NO_MORE_ITEMS.to_hresult() => return Ok(vec![]),
+            Err(e) => return Err(e.message().to_string()),
+        };
+        loop {
+            out.push(Bt { name: wide(&info.szName), addr: format!("{:012x}", info.Address.Anonymous.ullLong), connected: info.fConnected.as_bool() });
+            info.dwSize = size_of::<BLUETOOTH_DEVICE_INFO>() as u32;
+            if BluetoothFindNextDevice(h, &mut info).is_err() { break; }
+        }
+        let _ = BluetoothFindDeviceClose(h);
     }
     Ok(merge(out))
 }
@@ -173,23 +180,25 @@ pub fn bt_list() -> Value {
             log(&format!("bt-list: {} paired, connected: {}", d.len(), d.iter().filter(|d| d.connected).map(|d| d.name.as_str()).collect::<Vec<_>>().join(", ")));
             json!({ "devices": d.iter().map(|d| json!({ "name": d.name, "addr": d.addr, "connected": d.connected })).collect::<Vec<_>>() })
         }
-        Err(e) => { log(&format!("bt-list failed: {e}")); json!({ "error": e.message().to_string() }) }
+        Err(e) => { log(&format!("bt-list failed: {e}")); json!({ "error": e }) }
     }
 }
 
-/// Every audio kernel-streaming interface Windows has now (device interface paths).
-fn ks_audio_paths() -> Vec<String> {
+/// Audio kernel-streaming interfaces (device interface paths): the live ones, or with `all` also those Windows
+/// has registered but not enabled (a Bluetooth headset's, while Windows can't reach it).
+fn ks_audio_paths(all: bool) -> Vec<String> {
+    let flags = if all { CM_GET_DEVICE_INTERFACE_LIST_ALL_DEVICES } else { CM_GET_DEVICE_INTERFACE_LIST_PRESENT };
     unsafe {
         let mut len = 0u32;
-        if CM_Get_Device_Interface_List_SizeW(&mut len, &KSCATEGORY_AUDIO, PCWSTR::null(), CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS || len == 0 { return vec![]; }
+        if CM_Get_Device_Interface_List_SizeW(&mut len, &KSCATEGORY_AUDIO, PCWSTR::null(), flags) != CR_SUCCESS || len == 0 { return vec![]; }
         let mut buf = vec![0u16; len as usize];
-        if CM_Get_Device_Interface_ListW(&KSCATEGORY_AUDIO, PCWSTR::null(), &mut buf, CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS { return vec![]; }
+        if CM_Get_Device_Interface_ListW(&KSCATEGORY_AUDIO, PCWSTR::null(), &mut buf, flags) != CR_SUCCESS { return vec![]; }
         buf.split(|&c| c == 0).filter(|p| !p.is_empty()).map(String::from_utf16_lossy).collect()
     }
 }
 
 /// The A2DP driver interface of the device at `addr` (12 lowercase hex digits): "\\?\BTHENUM#{0000110b-...}_VID...&0&1A1C4D9606CC_C00000000#...".
-/// It stays present while the device is disconnected, unlike the device's audio endpoints.
+/// Windows enables it while it can reach the device, connected or not (the device's audio endpoints exist only while connected).
 fn bt_filter<'a>(paths: &'a [String], addr: &str) -> Option<&'a str> {
     paths.iter().map(String::as_str).find(|p| { let l = p.to_lowercase(); l.contains("bthenum#{0000110b") && l.contains(addr) })
 }
@@ -215,8 +224,12 @@ pub fn bt_connect(addr: &str) -> Value {
     let addr = addr.to_lowercase();
     let dev = bt_devices().ok().and_then(|d| d.into_iter().find(|d| d.addr == addr));
     let Some(dev) = dev else { log(&format!("bt-connect {addr}: not paired")); return json!({ "error": "That device is not paired" }) };
-    let paths = ks_audio_paths();
+    let paths = ks_audio_paths(false);
     let Some(path) = bt_filter(&paths, &addr) else {
+        if bt_filter(&ks_audio_paths(true), &addr).is_some() {
+            log(&format!("bt-connect \"{}\": its audio driver is installed but not live (device off or out of range), nothing sent", dev.name));
+            return json!({ "error": "Not in range. Is it on?" });
+        }
         log(&format!("bt-connect \"{}\": no A2DP audio driver among {} audio interfaces (not a headset or speaker), opening Bluetooth settings", dev.name, paths.len()));
         return json!({ "ok": false, "settings": true });
     };
@@ -232,7 +245,7 @@ pub fn bt_connect(addr: &str) -> Value {
         }
     }
     log(&format!("bt-connect \"{}\": asked to {}, state unchanged after 8 s (is it on and in range?)", dev.name, if want { "connect" } else { "disconnect" }));
-    json!({ "ok": false, "error": format!("{} did not {}", dev.name, if want { "connect" } else { "disconnect" }) })
+    json!({ "ok": false, "error": if want { "Did not connect. Is it on?" } else { "Did not disconnect" } })
 }
 
 #[cfg(test)]
@@ -250,7 +263,6 @@ mod tests {
 
     #[test]
     fn bluetooth_address_and_merge() {
-        assert_eq!(addr_of("Bluetooth#Bluetooth00:1a:7d:da:71:13-9C:19:C2:3A:8B:1E"), "9c19c23a8b1e");
         let b = |name: &str, addr: &str, connected| Bt { name: name.into(), addr: addr.into(), connected };
         let m = merge(vec![b("Mouse", "aaaaaaaaaaaa", false), b("Buds", "bbbbbbbbbbbb", false), b("Buds", "bbbbbbbbbbbb", true), b("", "cccccccccccc", true)]);
         assert_eq!(m, vec![b("Buds", "bbbbbbbbbbbb", true), b("Mouse", "aaaaaaaaaaaa", false)]);

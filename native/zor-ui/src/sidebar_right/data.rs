@@ -28,6 +28,9 @@ pub struct Shared {
     pub brightness: Option<f32>,
     pub night: bool,
     pub night_err: String,
+    /// Why the last connect from the Wi-Fi / Bluetooth tile menu failed; shown as the tile's subtitle until the next try.
+    pub wifi_err: String,
+    pub bt_err: String,
     pub plan_loaded: bool,
     pub plan: Option<String>,
     pub notifs: Vec<Notif>,
@@ -185,8 +188,9 @@ pub fn defs(i: &DefIn) -> Vec<Def> {
     let d = |id, icon, label, on, sub: String, settings| Def { id, icon, label, on, sub, settings };
     vec![
         d("wifi", if s.wifi == Some(false) { "signal_wifi_off" } else { "wifi" }, "Wi-Fi", s.wifi == Some(true),
-            if s.wifi == Some(true) { if i.ssid.is_empty() { "On".into() } else { i.ssid.to_string() } } else { on_off(s.loaded, s.wifi) }, "network-wifi"),
-        d("bluetooth", if s.bluetooth == Some(true) { "bluetooth" } else { "bluetooth_disabled" }, "Bluetooth", s.bluetooth == Some(true), on_off(s.loaded, s.bluetooth), "bluetooth"),
+            if !s.wifi_err.is_empty() { s.wifi_err.clone() } else if s.wifi == Some(true) { if i.ssid.is_empty() { "On".into() } else { i.ssid.to_string() } } else { on_off(s.loaded, s.wifi) }, "network-wifi"),
+        d("bluetooth", if s.bluetooth == Some(true) { "bluetooth" } else { "bluetooth_disabled" }, "Bluetooth", s.bluetooth == Some(true),
+            if s.bt_err.is_empty() { on_off(s.loaded, s.bluetooth) } else { s.bt_err.clone() }, "bluetooth"),
         d("sound", if a.is_some_and(|a| a.muted) { "volume_off" } else { "volume_up" }, "Sound", a.is_some_and(|a| !a.muted),
             match a { Some(a) if a.muted => "Muted".into(), Some(a) => format!("{}%", a.volume.round()), None => "No device".into() }, "sound"),
         d("output", if ["headphone", "headset"].iter().any(|k| s.out_name.to_lowercase().contains(k)) { "headphones" } else { "speaker" }, "Output", false,
@@ -420,6 +424,11 @@ mod tests {
         i.ssid = "Home"; i.audio = Some(crate::media::Audio { volume: 61.6, muted: false, mic_muted: Some(true), mic_volume: None }); i.paused = Some(true); i.rec = 1000.0; i.now = 66_000.0;
         let d = defs(&i);
         assert_eq!((sub(&d, "wifi"), sub(&d, "bluetooth"), sub(&d, "sound"), sub(&d, "mic")), ("Home".into(), "Unavailable".into(), "62%".into(), "Muted".into()));
+        // a failed connect from the tile menu shows instead, until the next try
+        let mut e = s.clone();
+        e.wifi_err = "Did not connect".into(); e.bt_err = "Not in range. Is it on?".into();
+        let de = defs(&input(&e));
+        assert_eq!((sub(&de, "wifi"), sub(&de, "bluetooth")), ("Did not connect".into(), "Not in range. Is it on?".into()));
         assert_eq!((sub(&d, "tiling"), sub(&d, "nightlight"), sub(&d, "record"), sub(&d, "screentranslate")), ("Paused".into(), "4500K".into(), "Recording 1:05".into(), "Into en".into()));
         let p = d.iter().find(|d| d.id == "power").unwrap();
         assert_eq!((p.icon, p.on, p.sub.as_str()), ("energy_savings_leaf", false, "Power saver"));

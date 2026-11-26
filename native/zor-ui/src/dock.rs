@@ -2,13 +2,15 @@
 //! a window. Icons are PNGs the bridge's `app-icons` writes into the pack's icons folder.
 
 use crate::{
-    app::{self, App, Ctx},
+    app::{self, Action, App, Ctx},
     bar,
     conf::{self, Config},
     gfx::{alpha, txt, Align, Canvas, Gfx, Pixmap, R},
     glaze::{self, GWin},
+    hub, log,
+    menu::Item,
     proc, ui,
-    win::{Btn, Input, View, Win, Z},
+    win::{Btn, Input, Phase, View, Win, Z},
 };
 use serde_json::{json, Value};
 use std::{
@@ -64,6 +66,40 @@ pub fn repinned(pinned: &Value, name: &str, exe: Option<&str>) -> Option<Value> 
     Some(Value::Array(kept))
 }
 
+/// config dock.pinned after dragging `name` to pinned slot `to` (counted in the list before the move).
+/// An unpinned app gets pinned there. None: nothing changes, or it can't be pinned (no exe path known).
+pub fn reordered(pinned: &Value, name: &str, to: usize, exe: Option<&str>) -> Option<Value> {
+    let mut list: Vec<Value> = pinned.as_array().cloned().unwrap_or_default();
+    let to = to.min(list.len());
+    match list.iter().position(|p| p["name"] == name) {
+        Some(from) => {
+            let to = if from < to { to - 1 } else { to }; // its own slot is gone once it's lifted out
+            if to == from { return None; }
+            let p = list.remove(from);
+            list.insert(to, p);
+        }
+        None => list.insert(to, json!({ "name": name, "path": exe? })),
+    }
+    Some(Value::Array(list))
+}
+
+/// Where a drop at `pos` (along the dock) lands among the pinned slots, from their (start, end) spans.
+/// None: past the pinned slots, among the running apps, whose order config doesn't keep.
+pub fn drop_slot(pinned: &[(f32, f32)], pos: f32) -> Option<usize> {
+    let &(_, end) = pinned.last()?;
+    if pos > end + 4.0 { return None; } // the 4 px gap after the last pinned slot still counts
+    Some(pinned.iter().filter(|s| (s.0 + s.1) / 2.0 < pos).count())
+}
+
+/// A press on a dock icon that may become a drag: the app, the press point and the pointer now.
+struct Held { name: String, at: (f32, f32), now: (f32, f32), moved: bool }
+
+/// How far the pointer moves before a press becomes a drag, in px.
+const DRAG_START: f32 = 5.0;
+
+/// Where "Dock settings" lands: the Bar page, Desktop section, the Dock switch.
+const SETTINGS_GOTO: &str = "bar|Desktop|Dock";
+
 #[derive(Default)]
 struct Shared {
     /// app -> exe path (from app-icons), for pinning.
@@ -90,17 +126,50 @@ pub struct Dock {
     /// Auto-hide: the dock is drawn only while the pointer is at the bottom edge (or on the dock, plus a short grace).
     up: Cell<bool>,
     last_hit: Cell<Option<Instant>>,
+    /// The icon being pressed or dragged.
+    held: Option<Held>,
+    /// A drag just ended: the click that follows the release isn't a click.
+    dropped: bool,
+    /// The pinned slots' spans along the dock (filled by paint), for `drop_slot`.
+    pinned_spans: Vec<(f32, f32)>,
 }
 
 impl Dock {
-    pub fn new(mon: [i32; 4], right: bool) -> Dock { Dock { mon, right, sh: Default::default(), icons: HashMap::new(), slots: vec![], wins: vec![], hover: 0, tips: vec![], up: Cell::new(false), last_hit: Cell::new(None) } }
+    pub fn new(mon: [i32; 4], right: bool) -> Dock {
+        Dock { mon, right, sh: Default::default(), icons: HashMap::new(), slots: vec![], wins: vec![], hover: 0, tips: vec![], up: Cell::new(false), last_hit: Cell::new(None), held: None, dropped: false, pinned_spans: vec![] }
+    }
+
+    /// The position along the dock: x on the bottom edge, y on the right edge.
+    fn along(&self, (x, y): (f32, f32)) -> f32 { if self.right { y } else { x } }
+
+    /// The pinned slot a drag would land on now. None: no drag, or over the running apps.
+    fn drag_target(&self) -> Option<usize> {
+        let h = self.held.as_ref().filter(|h| h.moved)?;
+        drop_slot(&self.pinned_spans, self.along(h.now))
+    }
+
+    /// Ends a drag: writes the new dock.pinned order, or logs why the drop changed nothing.
+    fn drop_held(&mut self, cx: &Ctx) {
+        let to = self.drag_target();
+        let Some(h) = self.held.take().filter(|h| h.moved) else { return };
+        self.dropped = true;
+        let Some(to) = to else { return log::line(&format!("dock: drop of {} ignored, it landed among the running apps", h.name)) };
+        let exe = self.sh.lock().ok().and_then(|s| s.exes.get(&h.name).cloned());
+        let Some(list) = reordered(cx.cfg.get("dock.pinned"), &h.name, to, exe.as_deref()) else {
+            return log::line(&format!("dock: drop of {} at slot {to} changed nothing (same place, or no exe path to pin it)", h.name));
+        };
+        log::line(&format!("dock: moved {} to slot {to}, pinned order now {}", h.name, list.as_array().map_or(0, |a| a.len())));
+        let cfg = Config(cx.cfg.0.clone());
+        std::thread::spawn(move || { proc::bridge(&cfg, "config-set", &["dock.pinned", &list.to_string()]); }); // reloads config.json
+    }
 
     /// Updates `up` from the pointer: reveal at the monitor's bottom (or right) 2 px, stay up while over the dock.
     fn track(&self, h: f32) -> bool {
         let mut p = POINT::default();
         let zone = if self.up.get() { (h * unsafe { GetDpiForSystem() } as f32 / 96.0) as i32 + 4 } else { 2 };
         let [l, t, r, b] = self.mon;
-        let hit = unsafe { GetCursorPos(&mut p) }.is_ok() && if self.right { p.y >= t && p.y < b && p.x >= r - zone } else { p.x >= l && p.x < r && p.y >= b - zone };
+        let on = unsafe { GetCursorPos(&mut p) }.is_ok() && if self.right { p.y >= t && p.y < b && p.x >= r - zone } else { p.x >= l && p.x < r && p.y >= b - zone };
+        let hit = on || self.held.is_some(); // a drag keeps the dock up
         if hit { self.last_hit.set(Some(Instant::now())); }
         let up = hit || self.last_hit.get().is_some_and(|t| t.elapsed() < Duration::from_millis(400));
         self.up.set(up);
@@ -187,6 +256,7 @@ impl View for Dock {
         self.want_icons(cx, &list.iter().map(|g| g.name.clone()).collect::<Vec<_>>());
         self.slots = list.iter().map(|g| g.name.clone()).collect();
         self.tips.clear();
+        self.pinned_spans.clear();
         if list.is_empty() || !self.up.get() { return; } // #dock:empty { display: none }, and hidden until the pointer reaches the edge
         let sep = list.iter().position(|g| !g.pinned).filter(|&i| i > 0);
         let k = look(&Config(cx.cfg.0.clone()));
@@ -202,12 +272,14 @@ impl View for Dock {
             }
             let b = R::new(x, y, item, item);
             self.tips.push((b, tip(g)));
+            if g.pinned { self.pinned_spans.push(if self.right { (b.y, b.y + b.h) } else { (b.x, b.x + b.w) }); }
+            let lifted = self.held.as_ref().is_some_and(|h| h.moved && h.name == g.name);
             let focused = g.wins.iter().any(|w| w.1);
             if focused { c.rect(b, 17.0, t.c("secondaryContainer")); }
             if c.hit(b, 1 + i as u32) && !focused { c.rect(b, 17.0, alpha(t.c("onSurface"), 0.08)); }
             let ir = R::new(b.x + (item - icon) / 2.0, b.y + (item - icon) / 2.0, icon, icon);
             match self.icon(c.g, &g.name, (icon * c.scale).round() as u32) {
-                Some(p) => c.image(&p, ir, 1.0),
+                Some(p) => c.image(&p, ir, if lifted { 0.35 } else { 1.0 }),
                 None => {
                     c.circle(ir.x + icon / 2.0, ir.y + icon / 2.0, icon / 2.0, t.c("tertiaryContainer"));
                     let letter: String = bar::pretty_app(&g.name).chars().next().into_iter().collect();
@@ -222,10 +294,16 @@ impl View for Dock {
             }
             if self.right { y += item + 4.0 } else { x += item + 4.0 }
         }
+        // where a drag would land: a 2 px line in the 4 px gap before that slot (or after the last pinned one)
+        if let Some(to) = self.drag_target() {
+            let at = self.pinned_spans.get(to).map_or_else(|| self.pinned_spans.last().map_or(0.0, |s| s.1 + 1.0), |s| s.0 - 3.0);
+            let line = if self.right { R::new(pill.x + 7.0, at, item, 2.0) } else { R::new(at, pill.y + 7.0, 2.0, item) };
+            c.rect(line, 1.0, t.c("primary"));
+        }
     }
 
     fn hover_popup(&self) -> Option<(u32, R, String)> {
-        if !self.up.get() { return None; }
+        if !self.up.get() || self.held.as_ref().is_some_and(|h| h.moved) { return None; }
         let (r, tip) = self.tips.get((self.hover as usize).checked_sub(1)?)?;
         Some((self.hover, *r, tip.clone()))
     }
@@ -233,9 +311,26 @@ impl View for Dock {
     fn popup_edge(&self) -> Option<bar::Edge> { Some(if self.right { bar::Edge::Right } else { bar::Edge::Bottom }) }
 
     fn input(&mut self, ev: Input, cx: &mut Ctx) {
-        if let Input::Hover(id) = ev { self.hover = id; return; }
+        match ev {
+            Input::Hover(id) => return self.hover = id,
+            Input::Drag(id, x, y, Phase::Start) => {
+                self.dropped = false; // a drag released off its icon never got its click
+                self.held = self.slots.get((id as usize).wrapping_sub(1)).map(|n| Held { name: n.clone(), at: (x, y), now: (x, y), moved: false });
+                return;
+            }
+            Input::Drag(_, x, y, Phase::Move) => {
+                if let Some(h) = &mut self.held {
+                    h.now = (x, y);
+                    if !h.moved && (x - h.at.0).hypot(y - h.at.1) >= DRAG_START { h.moved = true; log::line(&format!("dock: dragging {}", h.name)); }
+                }
+                return;
+            }
+            Input::Drag(_, _, _, Phase::End) => return self.drop_held(cx),
+            _ => {}
+        }
         let Input::Click(id, btn) = ev else { return };
-        let Some(name) = self.slots.get(id as usize - 1).cloned() else { return };
+        if btn == Btn::Left && std::mem::take(&mut self.dropped) { return; } // the release that ended a drag back on its own icon
+        let Some(name) = self.slots.get((id as usize).wrapping_sub(1)).cloned() else { return };
         let list = self.items(cx);
         let Some(g) = list.iter().find(|g| g.name == name) else { return };
         match btn {
@@ -246,14 +341,33 @@ impl View for Dock {
                     std::thread::spawn(move || { proc::bridge(&cfg, "launch", &[&name]); });
                 }
             },
-            Btn::Right => {
-                let exe = self.sh.lock().ok().and_then(|s| s.exes.get(&name).cloned()); // None: e.g. an elevated app, can't be relaunched
-                let Some(list) = repinned(cx.cfg.get("dock.pinned"), &name, exe.as_deref()) else { return };
-                let cfg = Config(cx.cfg.0.clone());
-                std::thread::spawn(move || { proc::bridge(&cfg, "config-set", &["dock.pinned", &list.to_string()]); }); // reloads config.json
-            }
-            Btn::Middle | Btn::Double => {}
+            Btn::Right | Btn::Middle | Btn::Double => {} // right-click: the menu from `context`
         }
+    }
+
+    /// Right-click: Pin / Unpin on an app icon, and Dock settings anywhere on the dock.
+    fn context(&mut self, id: u32, cx: &Ctx) -> Vec<Item> {
+        let mut items = vec![];
+        if let Some(name) = self.slots.get((id as usize).wrapping_sub(1)).cloned() {
+            let pinned = Self::pinned(cx).contains(&name);
+            let exe = self.sh.lock().ok().and_then(|s| s.exes.get(&name).cloned()); // None: e.g. an elevated app, can't be relaunched
+            match repinned(cx.cfg.get("dock.pinned"), &name, exe.as_deref()) {
+                Some(list) => {
+                    let cfg = Config(cx.cfg.0.clone());
+                    items.push(Item::new("push_pin", if pinned { "Unpin from dock" } else { "Pin to dock" }, move |_| {
+                        log::line(&format!("dock: {} {name}", if pinned { "unpinned" } else { "pinned" }));
+                        std::thread::spawn(move || { proc::bridge(&cfg, "config-set", &["dock.pinned", &list.to_string()]); }); // reloads config.json
+                    }));
+                }
+                None => log::line(&format!("dock: no Pin item for {name}, its exe path is unknown (elevated app?)")),
+            }
+        }
+        items.push(Item::new("settings", "Dock settings", |cx| {
+            log::line("dock: opening Settings at Bar > Desktop > Dock");
+            hub::set(crate::settings::GOTO, Some(SETTINGS_GOTO.into()));
+            cx.actions.push(Action::open("settings"));
+        }));
+        items
     }
 }
 
@@ -359,5 +473,32 @@ mod tests {
         assert_eq!(repinned(&p, "Code", None), Some(json!([])));
         assert_eq!(repinned(&p, "Orca", Some("o.exe")), Some(json!([{ "name": "Code", "path": "c.exe" }, { "name": "Orca", "path": "o.exe" }])));
         assert_eq!(repinned(&p, "Orca", None), None);
+    }
+    #[test]
+    fn dragging_reorders_the_pinned_apps() {
+        let p = json!([{ "name": "A", "path": "a" }, { "name": "B", "path": "b" }, { "name": "C", "path": "c" }]);
+        let names = |v: Option<Value>| v.unwrap().as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(names(reordered(&p, "A", 3, None)), ["B", "C", "A"], "to the end");
+        assert_eq!(names(reordered(&p, "A", 2, None)), ["B", "A", "C"], "right, between B and C");
+        assert_eq!(names(reordered(&p, "C", 0, None)), ["C", "A", "B"], "left, to the front");
+        assert_eq!(reordered(&p, "B", 1, None), None, "dropped before itself");
+        assert_eq!(reordered(&p, "B", 2, None), None, "dropped after itself");
+        assert_eq!(names(reordered(&p, "D", 1, Some("d"))), ["A", "D", "B", "C"], "a running app gets pinned where it's dropped");
+        assert_eq!(reordered(&p, "D", 1, None), None, "no exe path, can't pin");
+        assert_eq!(names(reordered(&p, "A", 99, None)), ["B", "C", "A"], "past the end clamps");
+    }
+    #[test]
+    fn drop_slot_counts_the_slots_before_the_pointer() {
+        let s = [(0.0, 44.0), (48.0, 92.0)];
+        assert_eq!(drop_slot(&s, 10.0), Some(0));
+        assert_eq!(drop_slot(&s, 30.0), Some(1));
+        assert_eq!(drop_slot(&s, 95.0), Some(2), "in the gap after the last pinned slot");
+        assert_eq!(drop_slot(&s, 120.0), None, "among the running apps");
+        assert_eq!(drop_slot(&[], 10.0), None, "nothing pinned");
+    }
+    #[test]
+    fn settings_jump_finds_the_dock_switch() {
+        let (page, sect, label) = crate::settings::parse_goto(SETTINGS_GOTO).unwrap();
+        assert_eq!((page.as_str(), sect.as_str(), label.as_str()), ("bar", "Desktop", "Dock"));
     }
 }

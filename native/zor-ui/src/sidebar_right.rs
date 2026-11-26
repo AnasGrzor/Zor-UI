@@ -168,9 +168,10 @@ impl SidebarRight {
     fn radio_menu(&self, wifi: bool) {
         let mut p = windows::Win32::Foundation::POINT::default();
         unsafe { let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut p); }
-        self.exec(if wifi { "wifi" } else { "bluetooth" }, move |cfg, _| {
+        self.exec(if wifi { "wifi" } else { "bluetooth" }, move |cfg, sh| {
             let rows = radio_rows(wifi, &proc::run(cfg, "toggles", &["-Action", if wifi { "wifi-list" } else { "bt-list" }]));
-            crate::app::post(Box::new(move |cx| cx.actions.push(Action::Menu(radio_items(wifi, rows), (p.x, p.y)))));
+            let sh = sh.clone();
+            crate::app::post(Box::new(move |cx| cx.actions.push(Action::Menu(radio_items(wifi, rows, &sh), (p.x, p.y)))));
         });
     }
 
@@ -427,12 +428,24 @@ fn output_items(devs: &[media::OutDev], sh: &Sh) -> Vec<crate::menu::Item> {
     }).collect()
 }
 
-/// Menu items for `radio_rows`: a network or device row connects (or disconnects) it, the last opens Windows' settings page.
-fn radio_items(wifi: bool, rows: Vec<RadioRow>) -> Vec<crate::menu::Item> {
-    rows.into_iter().map(|(icon, label, arg)| crate::menu::Item::new(icon, &label, move |cx: &mut Ctx| {
-        if arg.is_empty() { proc::run_bg(&cx.cfg, "toggles", &["-Action", "settings", "-Value", if wifi { "network-wifi" } else { "bluetooth" }]); }
-        else { proc::run_bg(&cx.cfg, "toggles", &["-Action", if wifi { "wifi-connect" } else { "bt-connect" }, "-Value", &arg]); }
-    })).collect()
+/// Menu items for `radio_rows`: a network or device row connects (or disconnects) it with the tile shown busy,
+/// and a failure shows as the tile's subtitle; the last row opens Windows' settings page.
+fn radio_items(wifi: bool, rows: Vec<RadioRow>, sh: &Sh) -> Vec<crate::menu::Item> {
+    rows.into_iter().map(|(icon, label, arg)| {
+        let sh = sh.clone();
+        crate::menu::Item::new(icon, &label, move |cx: &mut Ctx| {
+            if arg.is_empty() { proc::run_bg(&cx.cfg, "toggles", &["-Action", "settings", "-Value", if wifi { "network-wifi" } else { "bluetooth" }]); return; }
+            let tile = if wifi { "wifi" } else { "bluetooth" };
+            if !lock(&sh).busy.insert(tile.into()) { return; }
+            let cfg = cx.cfg.clone();
+            std::thread::spawn(move || {
+                let r = proc::run(&cfg, "toggles", &["-Action", if wifi { "wifi-connect" } else { "bt-connect" }, "-Value", &arg]);
+                let err = r["error"].as_str().unwrap_or("").to_string();
+                { let mut s = lock(&sh); if wifi { s.wifi_err = err; } else { s.bt_err = err; } s.busy.remove(tile); }
+                repaint();
+            });
+        })
+    }).collect()
 }
 
 /// One menu row per `record.audio` choice, the current one ticked; a row saves that choice for the next recording.

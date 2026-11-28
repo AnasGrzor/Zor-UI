@@ -176,39 +176,53 @@ thread_local!(pub static APP: RefCell<Option<App>> = const { RefCell::new(None) 
 const TICK: usize = 1;
 const FRAME: usize = 2;
 
-/// Frame pacer for 16 ms views: while on, one thread posts FRAME once per DWM composition (DwmFlush), so frames
-/// land on the screen's refresh instead of on a 16 ms SetTimer, which fires every 15.6 or 31 ms.
-static PACE: (Mutex<bool>, std::sync::Condvar) = (Mutex::new(false), std::sync::Condvar::new());
+/// Frame pacer for views of PACE_MAX ms or faster: while on, one thread posts FRAME on DWM compositions (DwmFlush), so
+/// frames land on the screen's refresh instead of on a SetTimer, which fires every 15.6 or 31 ms (a 33 ms timer ran
+/// at ~22 fps). 16 ms views get every composition; slower ones the composition nearest their interval.
+static PACE: (Mutex<u32>, std::sync::Condvar) = (Mutex::new(0), std::sync::Condvar::new());
 static PACE_THREAD: OnceLock<()> = OnceLock::new();
+const PACE_MAX: u32 = 50;
 
-fn pace_set(on: bool, msg: HWND) {
-    let (lock, cv) = &PACE;
-    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-    if *g == on { return; }
-    *g = on;
-    cv.notify_all();
+/// Paces FRAME at `ms` (0: off).
+fn pace_set(ms: u32, msg: HWND) {
+    let mut g = lock_pace();
+    if *g == ms { return; }
+    *g = ms;
+    PACE.1.notify_all();
     drop(g);
-    if on {
+    if ms > 0 {
         let msg = msg.0 as isize;
         PACE_THREAD.get_or_init(|| {
-            std::thread::spawn(move || loop {
-                {
-                    let mut g = lock_pace();
-                    while !*g { g = PACE.1.wait(g).unwrap_or_else(|e| e.into_inner()); }
+            std::thread::spawn(move || {
+                let mut posted = std::time::Instant::now();
+                let mut vsync = std::time::Duration::from_millis(16);
+                loop {
+                    let ms = {
+                        let mut g = lock_pace();
+                        while *g == 0 { g = PACE.1.wait(g).unwrap_or_else(|e| e.into_inner()); }
+                        *g
+                    };
+                    let t = std::time::Instant::now();
+                    unsafe { let _ = windows::Win32::Graphics::Dwm::DwmFlush(); }
+                    // DwmFlush returns at once when composition is off: don't spin
+                    if let Some(rest) = std::time::Duration::from_millis(1).checked_sub(t.elapsed()) { std::thread::sleep(rest); }
+                    vsync = (vsync * 7 + t.elapsed()) / 8;
+                    if pace_due(ms, posted.elapsed(), vsync) {
+                        posted = std::time::Instant::now();
+                        unsafe { let _ = PostMessageW(HWND(msg as *mut _), WM_TIMER, WPARAM(FRAME), LPARAM(0)); }
+                    }
                 }
-                let t = std::time::Instant::now();
-                unsafe {
-                    let _ = windows::Win32::Graphics::Dwm::DwmFlush();
-                    let _ = PostMessageW(HWND(msg as *mut _), WM_TIMER, WPARAM(FRAME), LPARAM(0));
-                }
-                // DwmFlush returns at once when composition is off: don't spin
-                if let Some(rest) = std::time::Duration::from_millis(1).checked_sub(t.elapsed()) { std::thread::sleep(rest); }
             });
         });
     }
 }
 
-fn lock_pace() -> std::sync::MutexGuard<'static, bool> { PACE.0.lock().unwrap_or_else(|e| e.into_inner()) }
+/// Whether the composition that just passed is the one nearest `ms` after the last FRAME, `vsync` apart.
+fn pace_due(ms: u32, since: std::time::Duration, vsync: std::time::Duration) -> bool {
+    ms <= 16 || since + vsync / 2 >= std::time::Duration::from_millis(ms as u64)
+}
+
+fn lock_pace() -> std::sync::MutexGuard<'static, u32> { PACE.0.lock().unwrap_or_else(|e| e.into_inner()) }
 
 // TEMP frametrace: per-second FRAME rate, handler time and per-window update counts into zorui.frametrace.log. Remove with the measurement.
 #[derive(Default)]
@@ -451,7 +465,7 @@ impl App {
     /// Keeps a fast timer running while any view animates.
     fn frames(&mut self) {
         if self.game.is_some() { return; }
-        let ms = self.bars.iter().chain(self.wins.iter()).chain(self.pops.iter().map(|p| &p.win)).chain(self.closing.iter()).chain(self.menu.iter().map(|m| &m.0)).map(|w| if w.gliding { 16 } else { w.view.frame_ms() }).chain(self.cx.theme.animating().then_some(16)).filter(|&m| m > 0).min().unwrap_or(0);
+        let ms = self.bars.iter().chain(self.wins.iter()).chain(self.pops.iter().map(|p| &p.win)).chain(self.closing.iter()).chain(self.menu.iter().map(|m| &m.0)).map(|w| if w.gliding { 16 } else { [w.view.frame_ms(), w.view.poll_ms()].into_iter().filter(|&m| m > 0).min().unwrap_or(0) }).chain(self.cx.theme.animating().then_some(16)).filter(|&m| m > 0).min().unwrap_or(0);
         // a 16 ms view counts as gliding too: its frames need the 1 ms timer resolution (the island spring never set gliding)
         let glide = self.bars.iter().chain(self.wins.iter()).chain(self.pops.iter().map(|p| &p.win)).chain(self.closing.iter()).chain(self.menu.iter().map(|m| &m.0)).any(|w| w.gliding || w.view.frame_ms() == 16);
         if glide != self.hires {
@@ -459,8 +473,8 @@ impl App {
             self.hires = glide;
         }
         if ms != self.frame {
-            let pace = ms == 16;
-            pace_set(pace, self.msg);
+            let pace = ms > 0 && ms <= PACE_MAX;
+            pace_set(if pace { ms } else { 0 }, self.msg);
             unsafe { if ms > 0 && !pace { SetTimer(self.msg, FRAME, ms, None); } else { let _ = KillTimer(self.msg, FRAME); } }
             self.frame = ms;
         }
@@ -516,7 +530,7 @@ impl App {
         (self.menu, self.popup, self.pending, self.shown) = (None, None, None, None);
         let hid = self.bars.iter().chain(self.wins.iter()).filter(|w| w.visible()).map(|w| { w.hide(); w.hwnd }).collect();
         self.game = Some(hid);
-        pace_set(false, self.msg);
+        pace_set(0, self.msg);
         unsafe { let _ = KillTimer(self.msg, FRAME); }
         self.frame = 0;
     }
@@ -1057,6 +1071,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_pacer_runs_33_ms_views_at_30_fps() {
+        let fps = |ms: u32, hz: f64| {
+            let v = std::time::Duration::from_secs_f64(1.0 / hz);
+            let (mut since, mut n) = (std::time::Duration::ZERO, 0);
+            for _ in 0..hz as usize { since += v; if super::pace_due(ms, since, v) { n += 1; since = std::time::Duration::ZERO; } }
+            n
+        };
+        assert_eq!(fps(16, 144.0), 144);
+        assert!((28..=30).contains(&fps(33, 144.0)), "{}", fps(33, 144.0));
+        assert_eq!(fps(33, 60.0), 30);
+        assert_eq!(fps(50, 60.0), 20);
+    }
+
     #[test]
     fn click_inside_or_outside_a_window() {
         use windows::Win32::Foundation::{POINT, RECT};

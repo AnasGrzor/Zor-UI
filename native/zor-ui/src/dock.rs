@@ -242,8 +242,11 @@ impl View for Dock {
 
     fn key(&self, cx: &Ctx) -> String { self.track(look(&Config(cx.cfg.0.clone())).h).to_string() }
 
-    /// Polls the pointer for the reveal.
-    fn frame_ms(&self) -> u32 { 50 }
+    /// 50 ms frames while up (hover dwell, clock). Hidden: no paints, only `poll_ms`.
+    fn frame_ms(&self) -> u32 { if self.up.get() { 50 } else { 0 } }
+
+    /// The hidden dock checks the pointer for the reveal; `key` (track) changes when it arrives, and that repaints.
+    fn poll_ms(&self) -> u32 { 50 }
 
     fn paint(&mut self, c: &mut Canvas, cx: &Ctx) {
         #[cfg(debug_assertions)]

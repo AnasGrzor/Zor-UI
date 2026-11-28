@@ -53,6 +53,9 @@ pub trait View {
     fn context(&mut self, _id: u32, _cx: &Ctx) -> Vec<Item> { vec![] }
     /// Repaint interval while something moves (16 for the island spring, 100 for pulsing dots), 0 when still.
     fn frame_ms(&self) -> u32 { 0 }
+    /// Interval at which `key` must be checked although nothing moves (the hidden dock watching the pointer), 0 if never.
+    /// Unlike `frame_ms` it doesn't repaint: the window paints only when `key` changes.
+    fn poll_ms(&self) -> u32 { 0 }
     /// The hovered spot that has a popup, and its rect (bar groups).
     fn hover_popup(&self) -> Option<(u32, R, String)> { None }
     /// The screen edge the window sits on, when it is not the bar's (the dock). The popup opens away from it.

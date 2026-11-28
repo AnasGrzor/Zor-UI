@@ -1079,7 +1079,10 @@ impl View for Bar {
         format!("{}{}{}{m}{}{loud}", st.wHour, st.wMinute, st.wSecond, theme_key(&cx.theme))
     }
 
-    fn frame_ms(&self) -> u32 { if self.island.moving() || self.di_fade.is_some() || self.viz_loud { 16 } else if self.scrolling { 16 } else if self.eq || self.mic_live { 50 } else if self.pulsing { 100 } else { 0 } }
+    // scrolling text moves SCROLL_PX_PER_S (30 px/s): 33 ms frames step it 1 px each, and the visualizer's levels come
+    // 30 times a second. At 16 ms the pacer ran both at the monitor's refresh (145 fps on 144 Hz), repainting the whole
+    // bar ~0.2 px at a time or with the same levels: ~400 ms of UI time a second.
+    fn frame_ms(&self) -> u32 { if self.island.moving() || self.di_fade.is_some() { 16 } else if self.scrolling || self.viz_loud { 33 } else if self.eq || self.mic_live { 50 } else if self.pulsing { 100 } else { 0 } }
 
     fn paint(&mut self, c: &mut Canvas, cx: &Ctx) {
         self.mic_live = false; // island() turns it back on

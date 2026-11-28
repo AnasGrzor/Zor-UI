@@ -757,10 +757,10 @@ impl<'a> Canvas<'a> {
                     hits: vec![], texts: vec![], selectable: false, selection: None, hover: 0, w: self.w, h: self.h };
                 draw(&mut sc, Some(0xFF00_0000));
             }
-            box_blur(m.data_mut(), pw as usize, ph as usize, (blur / 2.0 * self.scale).round() as usize); // CSS blur = 2 sigma
-            let full = tiny_skia::Rect::from_xywh(0.0, 0.0, pw as f32, ph as f32);
-            if let (Surface::Pix(px), Some(full)) = (&mut self.surf, full) {
-                px.fill_rect(full, &paint(alpha(0xFF00_0000, opacity)), Transform::identity(), Some(&m));
+            let inked = blur_ink(m.data_mut(), pw as usize, ph as usize, (blur / 2.0 * self.scale).round() as usize); // CSS blur = 2 sigma
+            let area = inked.and_then(|(x, y, w, h)| tiny_skia::Rect::from_xywh(x as f32, y as f32, w as f32, h as f32));
+            if let (Surface::Pix(px), Some(area)) = (&mut self.surf, area) {
+                px.fill_rect(area, &paint(alpha(0xFF00_0000, opacity)), Transform::identity(), Some(&m));
             }
         }
         draw(self, None);
@@ -773,7 +773,60 @@ const LAYOUTS_MAX: usize = 500;
 thread_local! { static KEPT: std::cell::RefCell<Vec<(Vec<u32>, Pixmap)>> = Default::default(); }
 
 /// Frees the kept backdrops (a closed window's panel is a full-window bitmap that nothing will blit again).
-pub fn drop_backdrops() { KEPT.with(|k| k.borrow_mut().clear()); }
+pub fn drop_backdrops() { KEPT.with(|k| k.borrow_mut().clear()); BLURS.with(|b| *b.borrow_mut() = Default::default()); }
+
+/// Shapes `blur_cached` has seen once (hash only), and blurred masks of shapes seen twice. A still shape (the bar,
+/// a bubble) blurs once instead of on every paint: the bar's full-width shadow took ~4 ms of each ~5 ms paint.
+/// Shapes that change every frame (Gojo walking) only churn the hash list, never the kept masks.
+const SEEN_MAX: usize = 8;
+const BLURS_MAX: usize = 4;
+type BlurKey = (usize, usize, usize, u64);
+thread_local! { static BLURS: RefCell<(Vec<BlurKey>, Vec<(BlurKey, Vec<u8>)>)> = Default::default(); }
+
+/// `box_blur`, reusing the result when the same mask was blurred before.
+fn blur_cached(a: &mut [u8], w: usize, h: usize, r: usize) {
+    use std::hash::{Hash, Hasher};
+    if r == 0 { return; }
+    let mut hs = std::collections::hash_map::DefaultHasher::new();
+    a.hash(&mut hs);
+    let key = (w, h, r, hs.finish());
+    BLURS.with(|b| {
+        let (seen, kept) = &mut *b.borrow_mut();
+        if let Some(i) = kept.iter().position(|e| e.0 == key) {
+            a.copy_from_slice(&kept[i].1);
+            let e = kept.remove(i);
+            kept.insert(0, e);
+            return;
+        }
+        box_blur(a, w, h, r);
+        if let Some(i) = seen.iter().position(|k| *k == key) {
+            seen.remove(i);
+            kept.insert(0, (key, a.to_vec()));
+            kept.truncate(BLURS_MAX);
+        } else {
+            seen.insert(0, key);
+            seen.truncate(SEEN_MAX);
+        }
+    });
+}
+
+/// Blurs the part of mask `a` (`w` x `h`) around what was drawn into it, the same as blurring all of it: three passes
+/// of radius `r` spread ink at most 3r, so 3r + 1 empty pixels around it stay empty either way. Gojo's figure covers a
+/// small part of his window, and blurring the whole window took most of each paint. Returns the blurred (x, y, w, h),
+/// None when nothing was drawn.
+fn blur_ink(a: &mut [u8], w: usize, h: usize, r: usize) -> Option<(usize, usize, usize, usize)> {
+    let rows: Vec<usize> = (0..h).filter(|&y| a[y * w..(y + 1) * w].iter().any(|&v| v > 0)).collect();
+    let (&y0, &y1) = (rows.first()?, rows.last()?);
+    let x0 = rows.iter().filter_map(|&y| a[y * w..(y + 1) * w].iter().position(|&v| v > 0)).min()?;
+    let x1 = rows.iter().filter_map(|&y| a[y * w..(y + 1) * w].iter().rposition(|&v| v > 0)).max()?;
+    let pad = 3 * r + 1;
+    let (x0, y0, x1, y1) = (x0.saturating_sub(pad), y0.saturating_sub(pad), (x1 + pad + 1).min(w), (y1 + pad + 1).min(h));
+    let sw = x1 - x0;
+    let mut sub: Vec<u8> = (y0..y1).flat_map(|y| a[y * w + x0..y * w + x1].iter().copied()).collect();
+    blur_cached(&mut sub, sw, y1 - y0, r);
+    for (i, y) in (y0..y1).enumerate() { a[y * w + x0..y * w + x1].copy_from_slice(&sub[i * sw..(i + 1) * sw]); }
+    Some((x0, y0, sw, y1 - y0))
+}
 
 /// Three box-blur passes each way, about a Gaussian of std. dev. `r`.
 fn box_blur(a: &mut [u8], w: usize, h: usize, r: usize) {
@@ -805,6 +858,39 @@ mod tests {
         drop_backdrops();
         assert!(KEPT.with(|k| k.borrow().is_empty()));
         assert!(KEPT_MAX >= 2, "settings + overview must not evict each other");
+    }
+
+    #[test]
+    fn blur_cache_matches_a_fresh_blur_and_survives_churn() {
+        drop_backdrops();
+        let shape = |n: u8| { let mut m = vec![0u8; 40 * 10]; for x in 10..30 { m[5 * 40 + x] = 255; m[5 * 40 + n as usize] = 200; } m };
+        let mut want = shape(0);
+        box_blur(&mut want, 40, 10, 2);
+        for _ in 0..3 { let mut a = shape(0); blur_cached(&mut a, 40, 10, 2); assert_eq!(a, want); }
+        assert_eq!(BLURS.with(|b| b.borrow().1.len()), 1, "seen twice: kept");
+        // shapes that never repeat don't push out the kept one
+        for n in 1..40 { let mut a = shape(n); blur_cached(&mut a, 40, 10, 2); }
+        assert_eq!(BLURS.with(|b| b.borrow().1.len()), 1);
+        let mut a = shape(0);
+        blur_cached(&mut a, 40, 10, 2);
+        assert_eq!(a, want);
+        drop_backdrops();
+    }
+
+    #[test]
+    fn blurring_around_the_ink_matches_blurring_everything() {
+        drop_backdrops();
+        let (w, h) = (60, 40);
+        for (dot, r) in [((30, 20), 2), ((1, 1), 3), ((58, 38), 2), ((30, 2), 4)] {
+            let mut m = vec![0u8; w * h];
+            for (x, y) in [dot, (dot.0 - 1, dot.1), (dot.0, dot.1 - 1)] { m[y * w + x] = 255; }
+            let mut want = m.clone();
+            box_blur(&mut want, w, h, r);
+            assert!(blur_ink(&mut m, w, h, r).is_some());
+            assert_eq!(m, want, "dot {dot:?} r {r}");
+        }
+        assert_eq!(blur_ink(&mut vec![0u8; w * h], w, h, 2), None);
+        drop_backdrops();
     }
 
     #[test]

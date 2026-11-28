@@ -33,8 +33,8 @@ the dock and the Claude usage watcher.
 
 - **Bar and Dynamic Island.** Workspaces, clock, weather, system icons, tray, media and the active window, with a
   layout you can rearrange by drag and drop. The island expands for the song, timer, notifications, screen
-  recording and AI agents. Drop files on it to send them to your phone with LocalSend. On a monitor covered by a full-screen window the bar hides, and the other monitor's
-  bar stays.
+  recording and AI agents. Drop files on it to send them to your phone with LocalSend. On a monitor covered by a
+  full-screen window the bar hides, and the other monitor's bar stays.
 - **AI agents in the island.** Claude Code, Codex, Gemini CLI or anything that can pipe JSON to
   `zorui.exe --agent <name>` shows up when it needs a permission or an answer, with its usage limits in the panel.
 - **Sidebars.** Left: player with lyrics, AI chat (Gemini, Claude, OpenAI, Mistral, OpenRouter, Ollama, plus your
@@ -44,7 +44,8 @@ the dock and the Claude usage watcher.
 - **Buddies.** Small animated characters that walk on your bar, talk, comment on what your PC is doing and keep
   each other company. See [Buddies](#buddies).
 - **Buddy assistant.** Ask a buddy for something in plain words, by hotkey, by wake word or in its chat window: play
-  a song, open an app, reply to a message, explain what's on screen or do a task there. See
+  a song, open an app, reply to a message, explain what's on screen or do a task there. It can also check and edit
+  a project you name, start a coding agent, and answer you on Discord. See
   [The buddy assistant](#the-buddy-assistant).
 - **Several Claude accounts.** Keep more than one Claude Code login, switch between them, and let Zor UI switch
   when one nears its usage limit. See [Claude accounts](#claude-accounts).
@@ -183,7 +184,12 @@ lets you talk to it by voice.
 **Memory.** The buddy keeps facts you tell it in the PC's own chat, such as "my sister is called Lina" or "I prefer
 short answers", and the names of projects it sees, so "open zor ui in VS Code" finds the project when its window is
 closed. Questions, requests and remote chats are skipped, and anything that looks like a secret is not kept.
-**Settings** labels each fact with where it came from. Turn this off with **Learn from what I say**.
+**Settings** labels each fact with where it came from. Turn this off with **Learn from what I say**. Every exchange is
+also indexed, so "what did I ask you about the printer last week?" finds it. A search only looks in the conversation it
+was asked from, so a Discord chat never sees what was said at the PC.
+
+**Commands.** **Settings > Commands** turns your own phrase into several steps. "game time" can run "play gaming
+playlist on spotify; open discord; open last game". The steps run in order, each as if you had said it.
 
 **Playing a song.** The buddy tries four routes in order and stops at the first one that starts something new. The
 routes are the Spotify app, a Spotify Web tab that is already open (your login is in it), a YouTube tab that is
@@ -195,6 +201,27 @@ stops and hands the mouse back when you press Esc, move the mouse, speak to the 
 window of an app running as administrator, or use up its round or time limit. Turn it on with **Let the buddy take
 over** in **Settings > Voice**. It is off by default. A name for a message comes from **Settings > Contacts**. If the
 name isn't there, the take-over looks for the person inside the app.
+
+**Developer workspace.** Set a project folder under **Developer workspace** in **Settings > Services** and the buddy
+can read it, run one of `cargo check`, `cargo test`, `cargo build`, `cargo build --release` or `cargo clippy`, and edit
+a file. An edit replaces one exact piece of text, asks once per task, and copies the original to
+`%LOCALAPPDATA%\zor-ui\dev-backups\<task id>` first. Secret files, binary files and files over 1 MB are refused. A
+task that edited a file counts as done only when a check passed after the last edit. Otherwise the answer says it is
+unverified. The buddy can also start Claude Code, Codex, Gemini or Cursor in its own terminal with your task, after it
+asks. **Create** makes a small test project to try this on. An empty field turns the developer tools off.
+
+**Full PC access.** `"buddies": {"fullAccess": true}` in `config.json` lets the file tools take a path on any drive
+and adds four tools: run one PowerShell command, write a file, delete a file and move a file. Each asks before it runs.
+Deleted and replaced files go to the Recycle Bin. It is off by default.
+
+**Auto mode.** With **Auto mode** on in **Settings > Voice**, commands, file changes, coding agents, checks, take-overs
+and a site's send, post or Enter run without their question when you ask at the PC. Anything that spends money, sleep,
+restart, shut down and requests from a remote chat still ask.
+
+**Discord.** **Settings > Services > Discord** connects a bot you create. Paste its token, press **New code**, and send
+the code to the bot in a direct message. After that, direct messages from that account reach the buddy and its answers
+come back there. Messages from accounts you haven't paired are ignored, and **Revoke** unpairs one. Questions the buddy
+would ask at the PC are asked in the chat instead.
 
 ## Claude accounts
 

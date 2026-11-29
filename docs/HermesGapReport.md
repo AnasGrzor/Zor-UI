@@ -11,7 +11,7 @@ Hermes sources: the GitHub README and the docs pages on messaging, skills, memor
 
 | Hermes | Buddy (integration-all) | Gap |
 |---|---|---|
-| One gateway process for Telegram, Discord, Slack, WhatsApp, Signal, Email, SMS, Matrix, Teams and about 15 more | Outbound only. The `message` tool opens a `whatsapp://` or `discord://` link with the text filled in. The user presses Enter (`assist.rs:516`). | No inbound channel. A Discord bot exists on the unmerged branch `worktree-discord-buddy` (Allow/Deny buttons, background sync), planned in `docs/MessageIntegrationPlan.md`. It is not in integration-all. |
+| One gateway process for Telegram, Discord, Slack, WhatsApp, Signal, Email, SMS, Matrix, Teams and about 15 more | Outbound only. The `message` tool opens a `whatsapp://` or `discord://` link with the text filled in. The user presses Enter (`assist.rs:516`). | Done on `integration-all`: inbound Discord bot with pairing codes, Allow/Deny buttons and live streamed replies (`messaging/discord.rs`, `messaging/pairing.rs`). Not on `main` yet. |
 | Each chat keeps a persistent session, with `/new`, `/resume`, `/sessions`, `/bg` | One global `TURNS` store: 6 turns, dropped after 600 s (`agent.rs:43-48`) | Needs a session store per channel |
 | Allowlist plus DM pairing codes, `/approve` and `/deny` | Allow/Deny buttons on the Discord branch | Pairing and allowlist not checked |
 | Voice memo transcription and TTS replies | Voice module exists (`voice/`). Chat voice not checked. | Voice over chat unverified |
@@ -43,11 +43,11 @@ Hermes sources: the GitHub README and the docs pages on messaging, skills, memor
 
 | Hermes | Buddy | Gap |
 |---|---|---|
-| Cron in plain language ("every 2h", "weekdays at 9am"), delivery to any platform, jobs in `jobs.json`, fresh session per run | Break reminder on a fixed timer only (`buddy.rs:452`). `tasks.rs` resumes tasks after a crash. | No scheduler. The user cannot set reminders. |
+| Cron in plain language ("every 2h", "weekdays at 9am"), delivery to any platform, jobs in `jobs.json`, fresh session per run | Break reminder on a fixed timer only (`buddy.rs:452`). `tasks.rs` resumes tasks after a crash. | Done on `integration-all`: scheduled reminders and repeated requests (`agent/jobs.rs`), with a Settings jobs section to pause, resume and cancel. Not on `main` yet. |
 | `delegate_task` runs isolated subagents in parallel, each with its own model and limits | Planner with up to 8 steps and replanning (`agent/plan.rs`), plus a summarizer call | No subagents, no parallel runs |
 | `execute_code`: Python scripts that call tools over RPC | None | Missing |
 | Six terminal backends (local, Docker, SSH, Modal, Daytona, Vercel Sandbox), PTY, background `process` tool | `run_check` allows only cargo check, test, build and clippy (`agent/developer.rs`) | No general shell. This matches the policy design. |
-| Connects any MCP server, `/reload-mcp` | stdio MCP client, used only for Playwright (`mcp.rs`, `browse.rs:24`) | Client code exists. No setting to add servers. Small gap. |
+| Connects any MCP server, `/reload-mcp` | stdio MCP client, used only for Playwright (`mcp.rs`, `browse.rs:24`) | Done on `integration-all`: `mcp.servers` in config.json (`mcp_user.rs`). Every call asks first unless the tool is listed as safe. No Settings UI yet. |
 | CDP browser tools | Edge through Playwright MCP, 11 browser tools (`browse.rs`) | Same feature |
 | Many providers through `hermes model` | 8 providers, strong-model routing, fallback chain (`agent/routing.rs`, `bridge/web.rs`) | Same feature |
 | Approval for dangerous commands | Four-level policy that fails closed on unknown tools (`agent/policy.rs`) | Buddy is stricter |
@@ -63,15 +63,15 @@ Hermes sources: the GitHub README and the docs pages on messaging, skills, memor
 ## Gaps ranked by value for the cost
 
 1. **Session search.** Keep all turns in SQLite with FTS5 and add a `session_search` tool. `memory.rs` already has the FTS code to reuse. Small change.
-2. **Merge the Discord gateway** from `worktree-discord-buddy`, then add a session store per channel. Most of the code exists.
-3. **Cron and reminders.** A job table in `buddy.db`, a timer thread, and a `schedule` tool at Reversible risk. Deliver to the island or to Discord.
-4. **User-chosen MCP servers.** A setting that lists stdio servers, reusing `mcp.rs`. Every MCP tool gets Consequential risk unless the user marks it safe.
+2. **Merge the Discord gateway.** Done on `integration-all`. A session store per channel is still missing.
+3. **Cron and reminders.** Done on `integration-all`. Delivery to Discord is included. Live checks are still pending.
+4. **User-chosen MCP servers.** Done on `integration-all`. A Settings UI for adding servers is still missing.
 5. **Self-written skills.** Store SKILL.md files in `%LOCALAPPDATA%\zor-ui\skills`, add `skill_manage` with write approval, and load them next to the built-in skills.
 6. **Subagents.** Run the existing agent loop in a thread with a smaller tool set and return results. Highest risk, because of the policy and approval flow.
 7. **Later:** Honcho user model, background self-review, `/journey` view. These match `BuddyIntelPlan.md` §8.
 
 ## Verification
 
-This is a report only, with no code changes. Before acting on it, check the cited `file:line` references in `D:/zor-ui/zor-ui-all`.
+Status as of 2026-11-30: items 2 to 4 are built on `integration-all` (last commit `e108f77`), not on `main`. Unit tests pass there. The live checks (island reminder, Discord DM stream, jobs pause and cancel, an MCP tool call) have not been run. Before acting on this report, check the cited `file:line` references in `integration-all`, since line numbers have moved.
 
 Not read: `agent/intent.rs`, `agent/verifier.rs`, and the Settings pages (for hidden bot settings or journey-style views).

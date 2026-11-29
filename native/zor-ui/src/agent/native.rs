@@ -48,6 +48,7 @@ pub fn tool_schemas() -> Vec<Value> {
         tool("run_check", "Runs one fixed check in the developer workspace and says whether it passed. The user is asked once per workspace. Only when asked to build, test or check the project.", &[("arg", "cargo check, cargo test, cargo build, cargo build --release or cargo clippy")], &["arg"]),
         tool("run_command", "Runs one PowerShell command on the PC and returns its exit code and output. Full PC access only; the user is asked first. For anything the other tools can't do.", &[("arg", "one PowerShell command")], &["arg"]),
         tool("write_file", "Makes or replaces a text file anywhere on the PC. A replaced file goes to the Recycle Bin. Full PC access only; the user is asked first.", &[("path", "full path"), ("text", "the whole new text of the file")], &["path", "text"]),
+        tool("save_screenshot", "Brings one window to the front and saves a picture of just that window as a PNG file. For screenshots the user wants kept. Set the window up first (take_over or open). Full PC access only; the user is asked first.", &[("path", "full path ending in .png"), ("window", "part of the window's title, or empty for the window in front")], &["path"]),
         tool("delete_file", "Moves a file or folder to the Recycle Bin. Full PC access only; the user is asked first.", &[("arg", "full path")], &["arg"]),
         tool("move_file", "Moves or renames a file or folder. Never replaces one that is there. Full PC access only; the user is asked first.", &[("from", "full path"), ("to", "full path")], &["from", "to"]),
         tool("start_agent", "Starts a coding agent in its own terminal window to write or change code in the developer workspace. The user is asked first. Only when they ask for code to be written, fixed or changed, or for an agent to be started.",
@@ -68,12 +69,12 @@ pub fn step_from_tool(name: &str, input: &Value) -> Step {
 /// `ask` sends one conversation (`convo` carries the tool list) and returns the reply; `run` runs one tool.
 #[allow(clippy::too_many_arguments)]
 pub fn run_native_loop(model: &str, system: &str, temp: f64, history: &[Value], said: &str, max_steps: usize, limit: Duration, budget: usize, mut ask: impl FnMut(&Value) -> Result<Turn, String>, mut run: impl FnMut(&Call) -> Result<String, String>, mut summarize: impl FnMut(&str, &str) -> Option<String>) -> Result<String, String> {
-    let start = Instant::now();
+    let (start, w0) = (Instant::now(), super::waited());
     let mut msgs = history.to_vec();
     msgs.push(json!({ "role": "user", "content": said }));
     let keep = history.len();
     for _ in 0..max_steps {
-        if start.elapsed() > limit { return Err("That took too long, so I stopped.".into()); }
+        if super::busy(start, w0) > limit { return Err("That took too long, so I stopped.".into()); }
         fit_to_budget(&mut msgs, keep, budget);
         let convo = json!({ "model": model, "system": system, "temperature": temp, "messages": msgs, "tools": tool_schemas() });
         let turn = ask(&convo).map_err(|e| crate::assist::short(&e, 110))?;
@@ -128,7 +129,7 @@ mod tests {
         assert_eq!(r, Ok("Opened Spotify.".into()));
         let second = seen.borrow()[1].clone();
         assert_eq!(second["temperature"], 0.4);
-        assert_eq!(second["tools"].as_array().unwrap().len(), 35, "the tool list goes with every turn");
+        assert_eq!(second["tools"].as_array().unwrap().len(), 36, "the tool list goes with every turn");
         let msgs = second["messages"].as_array().unwrap();
         assert_eq!(msgs[1]["content"][0]["type"], "tool_use");
         assert_eq!(msgs[1]["content"][0]["id"], "toolu_1");
@@ -254,7 +255,7 @@ mod tests {
     #[test]
     fn the_schema_lists_the_same_tools_as_the_system_text() {
         let names: Vec<String> = tool_schemas().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
-        assert_eq!(names.len(), 35);
+        assert_eq!(names.len(), 36);
         for n in &names {
             assert!(super::super::SYSTEM.contains(&format!("\"do\":\"{n}\"")), "{n} is not in SYSTEM");
         }

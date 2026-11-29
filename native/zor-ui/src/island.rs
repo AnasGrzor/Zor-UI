@@ -696,7 +696,7 @@ impl Island {
         let qr = R::new(x, y, w, ask_h(self.ask_full));
         c.hit(qr, ASK_Q);
         let full = self.ask_full;
-        self.ask_scroll.region(c, cx, qr, full, |c, top| c.para(q, R::new(qr.x, top, qr.w - crate::tokens::BAR_ROOM, full), f, t.c("onSurface"), Align::Left));
+        self.ask_scroll.region(c, cx, qr, full, |c, top| c.selectable(|c| c.para(q, R::new(qr.x, top, qr.w - crate::tokens::BAR_ROOM, full), f, t.c("onSurface"), Align::Left)));
         let y = y + qr.h + crate::tokens::SP_M;
         let br = R::new(x, y, w, ASK_BOX_H);
         c.rect(br, ASK_BOX_H / 2.0, t.c("surfaceContainer"));
@@ -729,7 +729,7 @@ impl Island {
             let qr = R::new(x, y, w, ask_h(self.ask_full));
             c.hit(qr, ASK_Q);
             let full = self.ask_full;
-            self.ask_scroll.region(c, cx, qr, full, |c, top| c.para(text, R::new(qr.x, top, qr.w - crate::tokens::BAR_ROOM, full), f, t.c("onSurface"), Align::Left));
+            self.ask_scroll.region(c, cx, qr, full, |c, top| c.selectable(|c| c.para(text, R::new(qr.x, top, qr.w - crate::tokens::BAR_ROOM, full), f, t.c("onSurface"), Align::Left)));
             y += qr.h + PERMIT_GAP;
         }
         if !plan {
@@ -1153,7 +1153,7 @@ impl Island {
             let br = R::new(x, y, w, ask_h(body_full));
             c.hit(br, NOTIF_BODY);
             let f = txt(13.0, 400);
-            self.body_scroll.region(c, cx, br, body_full, |c, top| c.para(&body, R::new(br.x, top, br.w - crate::tokens::BAR_ROOM, body_full), f, t.c("onSurface"), Align::Left));
+            self.body_scroll.region(c, cx, br, body_full, |c, top| c.selectable(|c| c.para(&body, R::new(br.x, top, br.w - crate::tokens::BAR_ROOM, body_full), f, t.c("onSurface"), Align::Left)));
             y += br.h + crate::tokens::SP_M;
         }
         // Back on the left; Open (the app that sent it, if it names one) and Dismiss on the right

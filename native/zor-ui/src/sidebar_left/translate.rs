@@ -140,7 +140,7 @@ impl Tab for Translate {
                 let h = c.g.measure_wrapped(s, f, body.w - crate::tokens::BAR_ROOM);
                 self.out_dims = (h, body.h);
                 let col = alpha(t.c("onSurface"), if self.loading { 0.5 } else { 1.0 });
-                self.scroll.region(c, cx, body, h, |c, top| c.para(s, R::new(body.x, top, body.w - crate::tokens::BAR_ROOM, h), f, col, Align::Left));
+                self.scroll.region(c, cx, body, h, |c, top| c.selectable(|c| c.para(s, R::new(body.x, top, body.w - crate::tokens::BAR_ROOM, h), f, col, Align::Left)));
             }
         }
         if self.loading && matches!(self.out, Out::Empty) { dots(c, cx, outr.x + outr.w / 2.0, outr.y + outr.h / 2.0); }

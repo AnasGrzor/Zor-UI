@@ -43,6 +43,7 @@ pub fn tool_label(c: &Call) -> (&'static str, String) {
         Call::StartAgent { agent, task, .. } => ("smart_toy", format!("Started {} on {}", if agent.trim().is_empty() { "a coding agent" } else { agent.trim() }, q(task))),
         Call::RunCommand(cmd) => ("terminal", format!("Ran {}", q(cmd))),
         Call::WriteFile { path, .. } => ("edit_document", format!("Wrote {}", file(path))),
+        Call::SaveScreenshot { path, .. } => ("screenshot", format!("Saved a screenshot to {}", file(path))),
         Call::DeleteFile(p) => ("delete", format!("Deleted {}", file(p))),
         Call::MoveFile { from, to } => ("drive_file_move", format!("Moved {} to {}", file(from), short(to.trim(), ARG))),
         Call::EditFile { path, .. } => ("edit", format!("Edited {}", file(path))),

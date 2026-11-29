@@ -52,7 +52,6 @@ pub const BINDS: &[Bind] = &[
     b!("overview", "Shell", "Overview", ["{o}"], Zor, "open overview"),
     b!("wallpaper", "Shell", "Pick a wallpaper and regenerate colors", ["{m}+Ctrl+T"], Script, "switchwall"),
     b!("darkmode", "Shell", "Dark / light", ["{m}+Ctrl+D"], Script, "switchwall -ToggleMode"),
-    b!("gamemode", "Shell", "Game mode: free RAM (press again to restore)", ["{m}+Shift+G"], Script, "toggles -Action gamemode"),
     b!("restart", "Shell", "Restart the bar and reload GlazeWM", ["{m}+Ctrl+R"], Zor, "restart"),
     b!("buddy", "Shell", "Talk to the primary buddy", ["{m}+B"], Zor, "buddy listen"),
     b!("buddy-look", "Shell", "Talk to the buddy about your screen", ["Double RAlt"], Zor, "buddy look"),
@@ -87,10 +86,29 @@ pub const BINDS: &[Bind] = &[
     b!("pause", "GlazeWM", "Pause tiling (press again to resume)", ["{m}+Shift+P"], Wm, "wm-toggle-pause"),
     b!("redraw", "GlazeWM", "Redraw all windows", ["{m}+Shift+W"], Wm, "wm-redraw"),
     b!("quit-wm", "GlazeWM", "Quit GlazeWM", ["{m}+Shift+E"], Wm, "wm-exit"),
+    // "{d}": the modifier the workspace keys don't use, so Win+1…9 works like the Windows taskbar when the mod key is Alt
+    b!("dock-1", "Dock", "Dock app 1: open, focus, or minimize", ["{d}+1"], Zor, "dock 1"),
+    b!("dock-2", "Dock", "Dock app 2", ["{d}+2"], Zor, "dock 2"),
+    b!("dock-3", "Dock", "Dock app 3", ["{d}+3"], Zor, "dock 3"),
+    b!("dock-4", "Dock", "Dock app 4", ["{d}+4"], Zor, "dock 4"),
+    b!("dock-5", "Dock", "Dock app 5", ["{d}+5"], Zor, "dock 5"),
+    b!("dock-6", "Dock", "Dock app 6", ["{d}+6"], Zor, "dock 6"),
+    b!("dock-7", "Dock", "Dock app 7", ["{d}+7"], Zor, "dock 7"),
+    b!("dock-8", "Dock", "Dock app 8", ["{d}+8"], Zor, "dock 8"),
+    b!("dock-9", "Dock", "Dock app 9", ["{d}+9"], Zor, "dock 9"),
+    b!("dock-new-1", "Dock", "Dock app 1: a new window (Shift+click does the same)", ["{d}+Shift+1"], Zor, "dock new 1"),
+    b!("dock-new-2", "Dock", "Dock app 2: a new window", ["{d}+Shift+2"], Zor, "dock new 2"),
+    b!("dock-new-3", "Dock", "Dock app 3: a new window", ["{d}+Shift+3"], Zor, "dock new 3"),
+    b!("dock-new-4", "Dock", "Dock app 4: a new window", ["{d}+Shift+4"], Zor, "dock new 4"),
+    b!("dock-new-5", "Dock", "Dock app 5: a new window", ["{d}+Shift+5"], Zor, "dock new 5"),
+    b!("dock-new-6", "Dock", "Dock app 6: a new window", ["{d}+Shift+6"], Zor, "dock new 6"),
+    b!("dock-new-7", "Dock", "Dock app 7: a new window", ["{d}+Shift+7"], Zor, "dock new 7"),
+    b!("dock-new-8", "Dock", "Dock app 8: a new window", ["{d}+Shift+8"], Zor, "dock new 8"),
+    b!("dock-new-9", "Dock", "Dock app 9: a new window", ["{d}+Shift+9"], Zor, "dock new 9"),
 ];
 
 /// Group names in the order the page shows them, with their icon.
-pub const GROUPS: &[(&str, &str)] = &[("dashboard", "Shell"), ("apps", "Apps"), ("view_quilt", "Windows"), ("grid_view", "Workspaces"), ("build", "GlazeWM")];
+pub const GROUPS: &[(&str, &str)] = &[("dashboard", "Shell"), ("apps", "Apps"), ("view_quilt", "Windows"), ("grid_view", "Workspaces"), ("build", "GlazeWM"), ("dock_to_bottom", "Dock")];
 
 /// The modifier name for a modKey setting ("lwin" or "alt").
 pub fn mod_name(cfg: &Config) -> &'static str { if cfg.str("modKey") == "lwin" { "Win" } else { "Alt" } }
@@ -98,7 +116,7 @@ pub fn mod_name(cfg: &Config) -> &'static str { if cfg.str("modKey") == "lwin" {
 /// A default key with "{m}" and "{o}" filled in.
 pub fn fill(key: &str, m: &str) -> String {
     let o = if m == "Win" { "Win+Tab" } else { "Alt+`" }; // Alt+Tab stays with Windows
-    key.replace("{m}", m).replace("{o}", o)
+    key.replace("{m}", m).replace("{o}", o).replace("{d}", if m == "Win" { "Alt" } else { "Win" })
 }
 
 /// The keys a bind answers to: your override when there is one, else the default.
@@ -463,6 +481,8 @@ mod tests {
         assert_eq!(fill("{m}+A", "Win"), "Win+A");
         assert_eq!(fill("{o}", "Win"), "Win+Tab");
         assert_eq!(fill("{o}", "Alt"), "Alt+`");
+        assert_eq!(fill("{d}+1", "Alt"), "Win+1", "dock keys: Win+1…9 like the taskbar when workspaces use Alt");
+        assert_eq!(fill("{d}+1", "Win"), "Alt+1", "and Alt when workspaces use Win");
         let id = |j: &str, i: &str| keys_of(&cfg(j), BINDS.iter().find(|b| b.id == i).unwrap());
         assert_eq!(id(r#"{"modKey":"lwin"}"#, "terminal"), ["Win+Enter", "Win+T"]);
         assert_eq!(id("{}", "settings"), ["Alt+I"]);

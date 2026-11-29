@@ -199,7 +199,7 @@ impl SidebarRight {
             }),
             "snip" => { Self::close(cx); proc::run_bg(&cx.cfg, "toggles", &["-Action", "snip"]); }
             "osk" => proc::run_bg(&cx.cfg, "toggles", &["-Action", "osk"]),
-            "gamemode" => proc::run_bg(&cx.cfg, "toggles", &["-Action", "gamemode"]), // same as Mod+Shift+G
+            "gamemode" => proc::run_bg(&cx.cfg, "toggles", &["-Action", "gamemode"]), // manual game-mode toggle
             "power" => self.exec(id, |cfg, sh| { let p = parse_plan(&proc::run(cfg, "toggles", &["-Action", "powerplan", "-Value", "next"])); if p.is_some() { lock(sh).plan = p; } }),
             "record" => {
                 let recording = rec_started() > 0.0;

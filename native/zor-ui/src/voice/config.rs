@@ -1,5 +1,5 @@
 //! The "voice" section of config.json and its versioned migrations. Old installs have no section: their
-//! Buddies keep the built-in voices they had, and the on/off switch stays `native.gojoVoice`.
+//! Buddies keep the built-in voices they had. The bubbles are text only; the chat's Live mode is what speaks.
 
 use super::endpoint::EndpointCfg;
 use super::profile::{builtin_profiles, default_voice, VoiceProfile};

@@ -105,9 +105,27 @@ thread_local! {
     static HAND_HOT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Copied text from the selected runs: each run's separator (None = new line) goes before it, except the first.
+pub fn join_runs(parts: &[(Option<&str>, &str)]) -> String {
+    let mut out = String::new();
+    for (i, (sep, text)) in parts.iter().enumerate() {
+        if i > 0 { out.push_str(sep.unwrap_or("\n")); }
+        out.push_str(text);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copied_words_keep_their_spaces() {
+        // a reply's words, a code block (new line), then a label with no separator
+        let parts = [(None, "It's"), (Some(" "), "6:18"), (Some(""), ","), (Some(" "), "Friday"), (None, "fn x() {}"), (None, "Buddy")];
+        assert_eq!(join_runs(&parts), "It's 6:18, Friday\nfn x() {}\nBuddy");
+        assert_eq!(join_runs(&[]), "");
+    }
 
     #[test]
     fn edges_and_corners() {
@@ -383,7 +401,8 @@ impl Win {
             crate::ui::BARS.with(|b| b.borrow_mut().clear());
             let t0 = std::time::Instant::now();
             c.selection = self.selection;
-            self.view.paint(&mut c, cx);
+            let ((), kept, _) = crate::perf::measure(|| self.view.paint(&mut c, cx));
+            crate::perf::kept(&self.part, kept);
             let selection_changed = self.selection.is_some() && (self.texts.len() != c.texts.len() || self.texts.iter().zip(&c.texts).any(|(a, b)| a.text != b.text));
             self.texts = std::mem::take(&mut c.texts);
             crate::perf::paint(&self.part, t0.elapsed().as_nanos() as u64);
@@ -442,9 +461,11 @@ impl Win {
                     let Some(t) = self.texts.get(i) else { return false; };
                     let start = if i == a.0 { a.1 } else { 0 };
                     let end = if i == b.0 { b.1 } else { t.text.len() };
-                    if let Some(text) = t.text.get(start..end) { parts.push(text); }
+                    if let Some(text) = t.text.get(start..end) { parts.push((t.sep, text)); }
                 }
-                crate::util::clipboard_set(&parts.join("\n"));
+                let text = join_runs(&parts);
+                crate::log::line(&format!("selection: copied {} chars from {} text runs", text.chars().count(), b.0 - a.0 + 1));
+                crate::util::clipboard_set(&text);
                 return true;
             }
         }

@@ -83,6 +83,8 @@ pub enum Action {
     CloseMenu,
     /// Runs a command as if `zorui.exe --open` had sent it ("buddy listen").
     Command(String),
+    /// Shows the dock's window previews for an app, or closes them (None).
+    Peek(Option<crate::peek::Req>),
 }
 
 impl Action {
@@ -304,6 +306,9 @@ impl App {
         guides::sync(&mut app);
         viz::sync(&mut app);
         app.sync_bars();
+        let hide_taskbar = app.cx.cfg.bool("taskbar.hide");
+        crate::log::line(&format!("taskbar: taskbar.hide is {}", if hide_taskbar { "on, hiding Explorer's taskbar" } else { "off" }));
+        tray::sync_taskbar(hide_taskbar, true);
         APP.with_borrow_mut(|a| *a = Some(app));
         unsafe { SetTimer(msg, TICK, 1000, None); SetTimer(msg, GUARD, 300, None); }
         crate::appicon::add(msg);
@@ -558,6 +563,8 @@ impl App {
         self.ticks += 1;
         let n = self.ticks;
         if n.is_multiple_of(60) {
+            crate::perf::name_thread("ui");
+            crate::perf::log_heap();
             crate::glass::trim_idle(std::time::Duration::from_secs(30));
             // hand freed pages back to Windows, so Task Manager shows what is really in use
             unsafe { let _ = windows::Win32::System::Threading::SetProcessWorkingSetSize(windows::Win32::System::Threading::GetCurrentProcess(), usize::MAX, usize::MAX); }
@@ -755,6 +762,7 @@ impl App {
                     Action::Menu(items, at) => self.show_menu(items, at),
                     Action::CloseMenu => { self.menu = None; self.frames(); }
                     Action::Command(t) => self.command(&t),
+                    Action::Peek(r) => crate::peek::apply(self, r),
                 }
             }
             self.cx.ver += 1;
@@ -764,8 +772,12 @@ impl App {
 
     fn show_menu(&mut self, items: Vec<menu::Item>, (px, py): (i32, i32)) {
         let (mons, _) = util::monitors();
-        let Some(m) = mons.iter().copied().find(|m| px >= m.left && px < m.right && py >= m.top && py < m.bottom).or(mons.first().copied()) else { return };
-        let Ok(mut w) = Win::new(Box::new(Menu::new(items)), "Zor UI / menu", px, py, Z::Top, false) else { return };
+        let n = items.len();
+        let Some(m) = mons.iter().copied().find(|m| px >= m.left && px < m.right && py >= m.top && py < m.bottom).or(mons.first().copied()) else { return crate::log::line(&format!("menu: not shown, no monitor at {px},{py}")) };
+        let mut w = match Win::new(Box::new(Menu::new(items)), "Zor UI / menu", px, py, Z::Top, false) {
+            Ok(w) => w,
+            Err(e) => return crate::log::line(&format!("menu: window failed: {e}")),
+        };
         w.update(&self.g, &self.cx, true);
         // the 12 px shadow margin sits around the card, so the card's corner lands on the pointer
         let (cw, ch) = w.size_px();
@@ -773,6 +785,7 @@ impl App {
         let (x, y) = ((px - pad).min(m.right - cw).max(m.left), (py - pad).min(m.bottom - ch).max(m.top));
         w.move_to(x, y);
         w.show();
+        crate::log::line(&format!("menu: {n} items at {x},{y} ({cw}x{ch} px)"));
         self.menu = Some((w, hub::now_ms()));
         self.frames();
     }
@@ -788,6 +801,7 @@ impl App {
         let outside = !(p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom);
         let (esc, click) = (down(VK_ESCAPE), down(VK_LBUTTON) | down(VK_RBUTTON) | down(VK_MBUTTON)); // read every poll to reset bit 0
         if esc || (hub::now_ms() - t > 200.0 && outside && click) {
+            crate::log::line(&format!("menu: closed by {} after {:.0} ms", if esc { "Esc" } else { "a click outside it" }, hub::now_ms() - t));
             self.menu = None;
             self.frames();
         }
@@ -807,6 +821,8 @@ impl App {
             return;
         }
         if text == "restart" { glaze::command("wm-reload-config"); restart(); return; }
+        if let Some(n) = text.strip_prefix("dock new ").and_then(|n| n.parse().ok()) { return crate::dock::launch_slot(&self.cx, n); }
+        if let Some(n) = text.strip_prefix("dock ").and_then(|n| n.parse().ok()) { return crate::dock::activate_slot(&self.cx, n); }
         if let Some(n) = text.strip_prefix("open ").filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')) {
             self.open(n, None, None, None);
             self.run_actions();
@@ -870,7 +886,10 @@ impl App {
                 (WM_TIMER, TICK) => self.tick(),
                 (WM_TIMER, GUARD) => {
                     if let Some(front) = tray::guard_standin() { crate::log::line(&format!("tray stand-in window was shown; hid it (window in front: {front:?})")); }
-                    if let Some(front) = tray::raise_taskbar() { crate::log::line(&format!("taskbar lost topmost; raised it (window in front: {front:?})")); }
+                    let hide = self.cx.cfg.bool("taskbar.hide");
+                    tray::sync_taskbar(hide, false);
+                    crate::taskband::keep(self.cx.native("dock") && self.cx.cfg.bool("dock.enabled"));
+                    if !hide { if let Some(front) = tray::raise_taskbar() { crate::log::line(&format!("taskbar lost topmost; raised it (window in front: {front:?})")); } }
                 }
                 (WM_TIMER, FRAME) => {
                     let t0 = std::time::Instant::now(); // TEMP frametrace
@@ -905,7 +924,7 @@ impl App {
                             menu::Item::new("settings", "Settings", |cx| cx.actions.push(Action::open("settings"))),
                             menu::Item::new("visibility", "Recover hidden windows", |_| { std::thread::spawn(|| { crate::log::line(&format!("rescue: uncloaked {} windows", crate::rescue::uncloak_all())); }); }),
                             menu::Item::new("restart_alt", "Restart", |_| restart()),
-                            menu::Item::new("close", "Quit", move |_| { crate::appicon::remove(hwnd); crate::voice::shutdown(); std::process::exit(0); }),
+                            menu::Item::new("close", "Quit", move |_| { crate::tray::show_taskbar("quit"); crate::taskband::release("quit"); crate::appicon::remove(hwnd); crate::voice::shutdown(); std::process::exit(0); }),
                         ], (p.x, p.y));
                     }
                     _ => {}
@@ -918,6 +937,7 @@ impl App {
                     // GlazeWM moved focus to another window: popups opened by a shortcut may never get a WM_ACTIVATE to lose
                     let focus = self.cx.wm.windows.iter().find(|w| w.focus).map(|w| w.id.clone());
                     if focus != self.last_focus {
+                        if self.menu.is_some() { crate::log::line(&format!("menu: closed, GlazeWM focus moved from {:?} to {:?}", self.last_focus, focus)); }
                         self.last_focus = focus;
                         self.menu = None;
                         let stale: Vec<String> = self.pops.iter().filter(|p| !p.pinned && hub::now_ms() - p.armed_at > 500.0).map(|p| p.name.clone()).collect();
@@ -1027,6 +1047,7 @@ fn restart() {
     if spawned.is_ok() {
         crate::appicon::remove(HWND(MSG_HWND.load(Ordering::Relaxed) as *mut _));
         crate::voice::shutdown();
+        crate::taskband::release("restart");
         // not process::exit: its cleanup drops the windows, whose handlers panic on the already destroyed thread-locals (a crash report each restart)
         unsafe { let _ = windows::Win32::System::Threading::TerminateProcess(windows::Win32::System::Threading::GetCurrentProcess(), 0); }
         std::process::exit(0);
@@ -1050,7 +1071,9 @@ pub fn dpi_scale(r: RECT) -> f32 {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if (windows::Win32::UI::WindowsAndMessaging::WM_USER..0x8000).contains(&msg) && crate::taskband::is_band(hwnd) { return crate::taskband::on_msg(msg, wp, lp); }
     if let Some(r) = win::early(hwnd, msg, wp, lp) { return r; }
+    if crate::dock::is_shell_msg(msg) { crate::dock::shell_event(wp.0, lp.0); return LRESULT(0); }
     if msg == WM_COPYDATA {
         let cds = &*(lp.0 as *const COPYDATASTRUCT);
         if cds.dwData == COPYDATA_ID && !cds.lpData.is_null() {

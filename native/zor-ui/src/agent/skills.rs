@@ -61,10 +61,10 @@ pub const SKILLS: [Skill; 7] = [
         name: "desktop",
         version: 3,
         capability: "Opens apps and changes the PC's settings, and looks at the screen when asked.",
-        tools: &["open", "find_app", "volume", "brightness", "media", "wallpaper", "clipboard", "see_screen", "take_over"],
-        words: &["open", "close", "volume", "brightness", "screen", "wallpaper", "clipboard", "app", "window", "click", "fill", "take over"],
+        tools: &["open", "find_app", "volume", "brightness", "media", "wallpaper", "clipboard", "see_screen", "take_over", "save_screenshot"],
+        words: &["open", "close", "volume", "brightness", "screen", "screenshot", "screenshots", "snapshot", "snapshots", "wallpaper", "clipboard", "app", "window", "click", "fill", "take over"],
         steps: &[],
-        guidance: "Use the app or setting directly. Check the result it reports. Use take_over only for what no other tool reaches.",
+        guidance: "Use the app or setting directly. Check the result it reports. Use take_over only for what no other tool reaches, one small goal per take_over. For screenshots to keep, set the window up, then save_screenshot it to a file.",
         permission: "Consequential",
         context: "none",
         eval: Eval {

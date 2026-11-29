@@ -70,18 +70,28 @@ pub fn start(on: impl Fn(Vec<Icon>) + Send + 'static) {
                         let ordered: Vec<&SystrayIcon> = order.iter()
                             .filter_map(|id| icons.iter().find(|i| i.stable_id.to_string() == *id))
                             .filter(|i| i.is_visible).collect();
+                        let place = |i: &SystrayIcon| system_icon(i.guid.map(|g| g.simple().to_string()).as_deref());
                         if restored.load(Ordering::SeqCst) {
                             let saved: Vec<Saved> = ordered.iter().filter_map(|i| Saved::of(i)).collect();
                             save_cache(&saved, &mut live.last_saved);
                         }
-                        on(ordered.iter().map(|i| {
+                        for i in &ordered {
+                            let (Some(p), Some(g)) = (place(i), i.guid) else { continue };
+                            if live.placed.insert(g.simple().to_string()) {
+                                crate::log::line(&format!("tray: Windows system icon {:?} {}", i.tooltip, match p {
+                                    System::Quick => "left out: Windows 11 keeps it in quick settings, and the bar has its own",
+                                    System::Shown => "goes on the bar: Windows always shows it on the taskbar",
+                                }));
+                            }
+                        }
+                        on(ordered.iter().filter(|i| place(i) != Some(System::Quick)).map(|i| {
                             let exe = i.window_handle.and_then(|h| exe_for(&mut live.exes, h));
                             let guid = i.guid.map(|g| g.simple().to_string());
                             Icon {
                                 id: i.stable_id.to_string(),
                                 tooltip: i.tooltip.clone(),
                                 rgba: i.icon_image.as_ref().map(|im| Arc::new((im.as_raw().clone(), im.width(), im.height()))),
-                                promoted: exe.is_some_and(|e| is_promoted(&live.settings, &e, i.uid, guid.as_deref())),
+                                promoted: place(i) == Some(System::Shown) || exe.is_some_and(|e| is_promoted(&live.settings, &e, i.uid, guid.as_deref())),
                             }
                         }).collect());
                     }
@@ -96,6 +106,22 @@ pub fn start(on: impl Fn(Vec<Icon>) + Send + 'static) {
 }
 
 // ---- Windows' "shown on the taskbar" setting ----
+
+/// Where one of Windows' own tray icons belongs. They share one GUID family and are missing from NotifyIconSettings.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum System {
+    /// Volume, network, battery: Windows 11 shows these in its quick-settings button, never among the tray icons.
+    Quick,
+    /// Everything else (microphone or location in use, Windows Update): always on the taskbar.
+    Shown,
+}
+
+/// `guid` as 32 lowercase hex digits; None for an app's icon.
+pub fn system_icon(guid: Option<&str>) -> Option<System> {
+    let g = guid?;
+    if g.len() != 32 || !g.starts_with("7820ae") || !g.ends_with("23e3422982c1e41cb67d5b9c") { return None; }
+    Some(if matches!(&g[..8], "7820ae73" | "7820ae74" | "7820ae75") { System::Quick } else { System::Shown })
+}
 
 /// One entry of `Control Panel\NotifyIconSettings`, the list Windows' "Other system tray icons" page writes.
 #[derive(Clone, Debug, PartialEq)]
@@ -152,6 +178,8 @@ struct Live {
     read_at: Option<Instant>,
     exes: HashMap<isize, Option<String>>,
     last_saved: String,
+    /// System icons whose place was logged (once each per run).
+    placed: std::collections::HashSet<String>,
 }
 
 impl Live {
@@ -354,6 +382,60 @@ pub fn raise_taskbar() -> Option<String> {
     Some(String::from_utf16_lossy(&t[..n]))
 }
 
+/// What `sync_taskbar` does to Explorer's taskbar: Some(true) show it, Some(false) hide it, None leave it.
+/// `want`: config taskbar.hide. `visible`: is it shown now. `we_hid`: this process hid it. `startup`: the first check after start,
+/// when a hidden taskbar can only be one an earlier zorui hid before it crashed or was killed.
+pub fn taskbar_step(want: bool, visible: bool, we_hid: bool, startup: bool) -> Option<bool> {
+    match (want, visible) {
+        (true, true) => Some(false),
+        (false, false) if we_hid || startup => Some(true),
+        _ => None,
+    }
+}
+
+/// This process hid Explorer's taskbar (so turning the setting off shows it again).
+static TASKBAR_HID: AtomicBool = AtomicBool::new(false);
+/// When `sync_taskbar` last logged Explorer showing the taskbar again, so a fight with Explorer logs once in a while, not 3 times a second.
+static TASKBAR_LOGGED: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Hides Explorer's taskbars (every monitor) while config taskbar.hide is on, and shows them when it goes off.
+/// Runs on the guard tick, so a taskbar Explorer shows again (Win key, Explorer restart, display change) goes back out.
+pub fn sync_taskbar(want: bool, startup: bool) {
+    use windows::Win32::UI::WindowsAndMessaging::{IsWindowVisible, ShowWindow, SW_HIDE};
+    let bars: Vec<HWND> = ["Shell_TrayWnd", "Shell_SecondaryTrayWnd"].iter().flat_map(|c| windows_of(c, false)).collect();
+    if bars.is_empty() {
+        if startup && want { crate::log::line("taskbar: taskbar.hide is on but Explorer has no taskbar window (Explorer not running?)"); }
+        return;
+    }
+    let visible = bars.iter().filter(|h| unsafe { IsWindowVisible(**h) }.as_bool()).count();
+    let we_hid = hid_taskbar();
+    match taskbar_step(want, visible > 0, we_hid, startup) {
+        Some(false) => {
+            for h in &bars { let _ = unsafe { ShowWindow(*h, SW_HIDE) }; }
+            TASKBAR_HID.store(true, Ordering::Relaxed);
+            let mut last = TASKBAR_LOGGED.lock().unwrap_or_else(|e| e.into_inner());
+            if !we_hid { crate::log::line(&format!("taskbar: hid {} Explorer taskbar window(s) (taskbar.hide on)", bars.len())); }
+            else if last.is_none_or(|t| t.elapsed() > Duration::from_secs(10)) { crate::log::line(&format!("taskbar: Explorer showed {visible} taskbar window(s) again; hid them")); *last = Some(Instant::now()); }
+        }
+        Some(true) => show_taskbar(if startup { "startup with taskbar.hide off: an earlier zorui left it hidden" } else { "taskbar.hide turned off" }),
+        None => {}
+    }
+}
+
+/// Whether this process hid Explorer's taskbar.
+pub fn hid_taskbar() -> bool { TASKBAR_HID.load(Ordering::Relaxed) }
+
+/// Shows Explorer's taskbars again: the setting went off, zorui quits, or it crashed. `why` goes to the log.
+pub fn show_taskbar(why: &str) {
+    use windows::Win32::UI::WindowsAndMessaging::{IsWindowVisible, ShowWindow, SW_SHOWNOACTIVATE};
+    let mut shown = 0;
+    for h in ["Shell_TrayWnd", "Shell_SecondaryTrayWnd"].iter().flat_map(|c| windows_of(c, false)) {
+        if !unsafe { IsWindowVisible(h) }.as_bool() { let _ = unsafe { ShowWindow(h, SW_SHOWNOACTIVATE) }; shown += 1; }
+    }
+    TASKBAR_HID.store(false, Ordering::Relaxed);
+    if shown > 0 { crate::log::line(&format!("taskbar: showed {shown} Explorer taskbar window(s) again ({why})")); }
+}
+
 /// systray-util builds its stand-in `Shell_TrayWnd` as a normal captioned window (WS_OVERLAPPEDWINDOW) and never shows it. If anything
 /// shows it (a program that sends the taskbar a command or a ShowWindow), it is an empty white window titled "Shell_TrayWnd".
 /// Hides every visible window of this process with class `class`; returns how many it hid.
@@ -398,6 +480,20 @@ pub fn guard_standin() -> Option<String> {
     let mut t = [0u16; 128];
     let n = unsafe { GetWindowTextW(GetForegroundWindow(), &mut t) }.max(0) as usize;
     Some(String::from_utf16_lossy(&t[..n]))
+}
+
+#[cfg(test)]
+mod taskbar_tests {
+    use super::taskbar_step;
+    #[test]
+    fn hides_while_on_and_shows_only_what_zorui_hid() {
+        assert_eq!(taskbar_step(true, true, false, false), Some(false), "on: a shown taskbar goes");
+        assert_eq!(taskbar_step(true, false, true, false), None, "on and already hidden");
+        assert_eq!(taskbar_step(false, false, true, false), Some(true), "turned off: comes back");
+        assert_eq!(taskbar_step(false, false, false, false), None, "hidden by something else: left alone");
+        assert_eq!(taskbar_step(false, false, false, true), Some(true), "startup: an earlier zorui left it hidden");
+        assert_eq!(taskbar_step(false, true, false, true), None, "off and shown: nothing to do");
+    }
 }
 
 #[cfg(test)]
@@ -458,6 +554,16 @@ mod standin_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_own_icons_follow_windows_11() {
+        use super::{system_icon, System};
+        assert_eq!(system_icon(Some("7820ae7323e3422982c1e41cb67d5b9c")), Some(System::Quick), "volume");
+        assert_eq!(system_icon(Some("7820ae8223e3422982c1e41cb67d5b9c")), Some(System::Shown), "microphone in use");
+        assert_eq!(system_icon(Some("7820ae8123e3422982c1e41cb67d5b9c")), Some(System::Shown), "Windows Update");
+        assert_eq!(system_icon(Some("ba82e2dcf40547adb032cf0faa0e3933")), None, "Windows Security is an app icon");
+        assert_eq!(system_icon(None), None);
+    }
 
     fn setting(exe: &str, uid: Option<u32>, guid: Option<&str>, promoted: bool) -> Setting {
         Setting { exe: exe.into(), uid, guid: guid.map(String::from), promoted }

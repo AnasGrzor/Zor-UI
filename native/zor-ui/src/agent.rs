@@ -42,6 +42,23 @@ use std::{collections::{BTreeMap, VecDeque}, path::{Component, Path, PathBuf}, s
 /// Tool calls per request, and seconds for the whole request.
 pub const MAX_STEPS: usize = 12;
 const MAX_SECS: u64 = 90;
+/// Model turns a planned step may take (a take-over, a screenshot, a check), and the spare turns for looking things up first.
+const STEPS_PER_PLAN_STEP: usize = 4;
+const SPARE_STEPS: usize = 6;
+/// The request's own time per allowed turn: one model call plus a quick tool. Time spent waiting on a take-over is not counted.
+const SECS_PER_STEP: u64 = 12;
+/// The most any one request gets, however long its plan.
+const MAX_TASK_STEPS: usize = 40;
+const MAX_TASK_SECS: u64 = 600;
+
+/// The turns and seconds a request gets: sized to its plan, never below the base budget (the browser's when it is on), and
+/// never above `MAX_TASK_STEPS` / `MAX_TASK_SECS`. A request with no plan gets the base budget.
+pub fn task_budget(plan_steps: Option<usize>, browser: bool) -> (usize, u64) {
+    let (base_steps, base_secs) = if browser { (crate::browse::MAX_STEPS, crate::browse::MAX_SECS) } else { (MAX_STEPS, MAX_SECS) };
+    let Some(n) = plan_steps else { return (base_steps, base_secs) };
+    let steps = (n * STEPS_PER_PLAN_STEP + SPARE_STEPS).clamp(base_steps, MAX_TASK_STEPS.max(base_steps));
+    (steps, (steps as u64 * SECS_PER_STEP).clamp(base_secs, MAX_TASK_SECS.max(base_secs)))
+}
 
 /// The longest answer the bubble shows, in characters (`assist::report` cuts it; the chat keeps the whole answer).
 pub const MAX_SAY: usize = 400;
@@ -382,6 +399,8 @@ pub enum Call {
     /// and moves anywhere on the PC.
     RunCommand(String),
     WriteFile { path: String, text: String },
+    /// Saves a window (by title, or the one in front) as a PNG file.
+    SaveScreenshot { path: String, window: String },
     DeleteFile(String),
     MoveFile { from: String, to: String },
     /// Replace one exact text span in one workspace file (`developer::prepare_edit`). The text is kept as the AI wrote it, spaces included.
@@ -436,6 +455,7 @@ Tools:\n\
 {\"do\":\"start_agent\",\"agent\":\"claude, codex, gemini, cursor, another coding agent, or empty for the last one used\",\"task\":\"what it should do, in the user's words\",\"folder\":\"folder inside the developer workspace, or empty for its top\"} starts a coding agent in its own terminal window to write or change code; the user is asked first; only when they ask for code to be written, fixed or changed, or for an agent to be started\n\
 {\"do\":\"run_command\",\"arg\":\"one PowerShell command\"} runs it on the PC and gives YOU its exit code and output; the user is asked first; for anything the other tools can't do, such as searching file contents across the PC or installing something\n\
 {\"do\":\"write_file\",\"path\":\"full path\",\"text\":\"the whole new text of the file\"} makes or replaces a text file; a replaced file goes to the Recycle Bin; the user is asked first\n\
+{\"do\":\"save_screenshot\",\"path\":\"full path ending in .png\",\"window\":\"part of the window's title, or empty for the window in front\"} brings that window to the front and saves a picture of just it as a PNG file; for screenshots the user wants kept; set the window up first (take_over or open), one take_over per small step\n\
 {\"do\":\"delete_file\",\"arg\":\"full path\"} moves a file or folder to the Recycle Bin; the user is asked first\n\
 {\"do\":\"move_file\",\"from\":\"full path\",\"to\":\"full path\"} moves or renames a file or folder; the user is asked first\n\
 When full PC access is on, list_tree, read_file, find_file, open_file and start_agent's folder also take a full path on any drive.\n\
@@ -487,6 +507,7 @@ pub fn parse_step(reply: &str) -> Step {
         "run_command" => need(s("arg"), "\"arg\"").map(Call::RunCommand),
         // the text is kept exactly as given: leading spaces and line breaks are part of the file
         "write_file" => need(s("path"), "\"path\"").map(|path| Call::WriteFile { path, text: v["text"].as_str().unwrap_or("").to_string() }),
+        "save_screenshot" => need(s("path"), "\"path\"").map(|path| Call::SaveScreenshot { path, window: v["window"].as_str().unwrap_or("").to_string() }),
         "delete_file" => need(s("arg"), "\"arg\"").map(Call::DeleteFile),
         "move_file" => need(s("from"), "\"from\"").and_then(|from| need(s("to"), "\"to\"").map(|to| Call::MoveFile { from, to })),
         "start_agent" => need(s("task"), "\"task\"").map(|task| Call::StartAgent { agent: s("agent"), task, folder: s("folder") }),
@@ -554,7 +575,9 @@ pub fn media_asked(said: &str) -> Option<&'static str> {
     match v.as_str() {
         "pause" => Some("pause"),
         "stop" if noun => Some("pause"),
-        "play" | "resume" | "unpause" | "continue" => Some("play"),
+        "play" | "resume" | "unpause" => Some("play"),
+        // a lone "continue" is usually "go on with the task": it once started Spotify in the middle of a take-over
+        "continue" if noun => Some("play"),
         "next" | "skip" => Some("next"),
         "previous" | "prev" => Some("previous"),
         "back" | "last" if noun => Some("previous"),
@@ -645,7 +668,7 @@ pub fn take_over_with(cfg: &Config, goal: &str, confirm: &mut dyn FnMut(&str) ->
         return Ok("Okay, I won't.".into());
     };
     tasks::set(task, state::TaskStatus::Running, "", 0);
-    let done: crate::drive::OnDone = Box::new(move |status| tasks::set(task, status, &format!("{status:?}"), 0));
+    let done: crate::drive::OnDone = Box::new(move |status, _| tasks::set(task, status, &format!("{status:?}"), 0));
     let r = crate::drive::start_approved(&permit, cfg, goal, Some(done));
     if r.is_err() { tasks::set(task, state::TaskStatus::Failed, "Failed", 0); }
     r
@@ -816,6 +839,7 @@ fn exec(permit: &policy::Cleared, cfg: &Config, confirm: &mut dyn FnMut(&str) ->
         Call::RunCheck(name) => developer::workspace(cfg).and_then(|ws| developer::run_check(permit, &ws, name)),
         Call::RunCommand(c) => pc::run_command(permit, cfg, c),
         Call::WriteFile { path, text } => pc::write_file(permit, cfg, path, text),
+        Call::SaveScreenshot { path, window } => pc::save_screenshot(permit, cfg, path, window),
         Call::DeleteFile(p) => pc::delete_file(permit, cfg, p),
         Call::MoveFile { from, to } => pc::move_file(permit, cfg, from, to),
         Call::StartAgent { agent, task, folder } => developer::agent_folder(cfg, folder).and_then(|dir| crate::bridge::agent_restart::start_agent(agent, task, &dir)),
@@ -828,16 +852,40 @@ fn exec(permit: &policy::Cleared, cfg: &Config, confirm: &mut dyn FnMut(&str) ->
         Call::TakeOver(g) => {
             // the request's task keeps its own state; when the take-over ends, that row gets the take-over's end state too
             let task = *CURRENT_TASK.lock().unwrap_or_else(|e| e.into_inner());
-            let done: Option<crate::drive::OnDone> = task.map(|id| Box::new(move |s| tasks::take_over_ended(id, s)) as crate::drive::OnDone);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let done: crate::drive::OnDone = Box::new(move |s, line| {
+                if let Some(id) = task { tasks::take_over_ended(id, s); }
+                let _ = tx.send((s, line.to_string()));
+            });
             // a take-over a chat started asks that chat for each risky click and reports its result there
             let chat = CURRENT_CHAT.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            crate::drive::start_with_chat(permit, cfg, g, None, None, true, done, chat)
+            crate::drive::start_with_chat(permit, cfg, g, None, None, true, Some(done), chat)?;
+            // the request waits for the end, so its check looks at the finished work and nothing else races the mouse
+            crate::log::line("buddy take-over: started; the request waits for it to end");
+            let t = Instant::now();
+            let end = rx.recv();
+            WAITED_MS.fetch_add(t.elapsed().as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
+            take_over_result(end.ok(), t.elapsed())
         }
         Call::Media(_) if !assist::allowed(cfg, "media") => Err("Player control is turned off in Settings.".into()),
         Call::Media(w) => match media_word(w) { Some("play") => play_or_wake(), Some(m) => { crate::media::control(m); Ok("Done.".into()) } None => Err(format!("Unknown player command \"{w}\".")) },
         Call::Browser { tool, args } => {
             crate::browse::run(permit, cfg, tool, args, confirm)
         }
+    }
+}
+
+/// What the request hears from a take-over that ended (`None`: it ended without saying how): its own line, `Err` unless it
+/// finished. A finished take-over is still unverified, so the request checks the work afterwards.
+pub fn take_over_result(end: Option<(state::TaskStatus, String)>, took: Duration) -> Result<String, String> {
+    let Some((status, line)) = end else {
+        crate::log::line("buddy take-over: ended without a result");
+        return Err("The take-over stopped without saying how it ended.".into());
+    };
+    crate::log::line(&format!("buddy take-over: ended {status:?} after {} s: {}", took.as_secs(), assist::short(&line, 120)));
+    match status {
+        state::TaskStatus::Unverified | state::TaskStatus::Completed => Ok(format!("The take-over finished: {line}")),
+        _ => Err(format!("The take-over did not finish ({status:?}): {line}")),
     }
 }
 
@@ -918,14 +966,14 @@ pub fn run_loop(model: &str, said: &str, max_steps: usize, limit: Duration, ask:
 /// `run_loop` under a given system prompt and temperature, with earlier turns (`recent`) placed before `said`.
 #[allow(clippy::too_many_arguments)]
 pub fn run_loop_with(model: &str, system: &str, temp: f64, history: &[Value], said: &str, max_steps: usize, limit: Duration, budget: usize, mut ask: impl FnMut(&str) -> Result<String, String>, mut run: impl FnMut(&Call) -> Result<String, String>, mut summarize: impl FnMut(&str, &str) -> Option<String>) -> Result<String, String> {
-    let start = Instant::now();
+    let (start, w0) = (Instant::now(), waited());
     let mut msgs = history.to_vec();
     msgs.push(json!({ "role": "user", "content": said }));
     let keep = history.len();
     // index of the newest browser page in `msgs`; older pages are shrunk when a newer one arrives
     let mut last_page: Option<usize> = None;
     for _ in 0..max_steps {
-        if start.elapsed() > limit { return Err("That took too long, so I stopped.".into()); }
+        if busy(start, w0) > limit { return Err("That took too long, so I stopped.".into()); }
         fit_to_budget(&mut msgs, keep, budget);
         let convo = json!({ "model": model, "messages": msgs, "system": system, "temperature": temp }).to_string();
         let reply = ask(&convo).map_err(|e| assist::short(&e, 110))?;
@@ -1073,6 +1121,15 @@ pub fn native_allowed(cfg: &Config, provider_name: Option<&str>) -> bool {
 /// finishes first.
 static CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Milliseconds requests spent waiting for a take-over to end. A request's time limit leaves them out: the take-over has its own.
+static WAITED_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// All the take-over waiting so far, as a running total; a loop keeps the total it started with and subtracts the growth.
+pub fn waited() -> Duration { Duration::from_millis(WAITED_MS.load(std::sync::atomic::Ordering::Relaxed)) }
+
+/// How long a loop that started at `start`, when `waited()` was `w0`, has spent on its own work.
+pub fn busy(start: Instant, w0: Duration) -> Duration { start.elapsed().saturating_sub(waited().saturating_sub(w0)) }
+
 /// The question the buddy asked instead of acting on an unclear request. The next request is read as its answer.
 /// The task of the request being answered, so a take-over it starts can record how it ended.
 static CURRENT_TASK: std::sync::Mutex<Option<i64>> = std::sync::Mutex::new(None);
@@ -1088,15 +1145,28 @@ static CURRENT_CHAT: std::sync::Mutex<Option<Chat>> = std::sync::Mutex::new(None
 /// Whether the request asks for a take-over in plain words: "take over", "take control", "do this for me" or "click". The AI
 /// can't start one on its own, so a take-over the request didn't ask for is refused before anyone is asked.
 pub fn take_over_asked(said: &str) -> bool {
-    let l = said.to_lowercase();
-    l.contains("take over") || l.contains("take control") || l.contains("do this for me") || words_of(said).any(|w| w == "click")
+    take_over_phrase(&said.to_lowercase()) || words_of(said).any(|w| w == "click")
 }
+
+/// Whether one of the last two user messages before this one asked for a take-over ("take over my pc", then "?" or "go on").
+/// The chat summary is not a message of yours, so it never counts.
+pub fn take_over_asked_before(history: &[Value]) -> bool {
+    history.iter().rev().filter(|m| m["role"] == "user").filter_map(|m| m["content"].as_str())
+        .filter(|s| !s.starts_with("(Summary of the earlier part")).take(2).any(take_over_asked)
+}
+
+/// The phrases that ask for a take-over by name, in lowercase text. "click" is left out: "where do I click" is a screen question.
+pub fn take_over_phrase(l: &str) -> bool { ["take over", "take control", "do this for me"].iter().any(|w| l.contains(w)) }
 
 /// What a cancelled request says. The task is recorded as cancelled, not failed.
 pub const CANCELLED: &str = "You stopped me.";
 
 /// Asks the running request to stop after its current step.
-pub fn cancel_running() { CANCEL.store(true, std::sync::atomic::Ordering::Relaxed); }
+pub fn cancel_running() {
+    CANCEL.store(true, std::sync::atomic::Ordering::Relaxed);
+    // a request waits for its take-over to end, so the stop button stops that too, as Esc does
+    if crate::drive::stop() { crate::log::line("buddy cancel: stopped the running take-over too"); }
+}
 
 /// The message to stop with, when the user stopped the browser or cancelled the request; None to keep going.
 fn stop_check() -> Option<String> {
@@ -1264,7 +1334,6 @@ fn run_exec(c: &Call, cfg: &Config, conversation: &str, ask_user: &mut dyn FnMut
 fn run_task(cfg: &Config, said: &str, framed: &str, history: &[Value], timing: &state::Timing, start: Start, origin: &Origin) -> Result<String, String> {
     let model = match cfg.str("ai.model") { "" => "gemini-2.5-flash", m => m };
     let browser = crate::browse::enabled(cfg);
-    let (steps, secs) = if browser { (crate::browse::MAX_STEPS, crate::browse::MAX_SECS) } else { (MAX_STEPS, MAX_SECS) };
     let confirm = |q: &str| (origin.confirm)(q);
     // each tool's check from the verifier, in the order the tools ran
     let evidence: std::cell::RefCell<Vec<verifier::Check>> = std::cell::RefCell::new(vec![]);
@@ -1293,6 +1362,10 @@ fn run_task(cfg: &Config, said: &str, framed: &str, history: &[Value], timing: &
             None => record.borrow_mut().note("plan", "no plan: the planning reply was empty or unreadable, so the task runs as before"),
         }
     }
+    let plan_steps = progress.borrow().plan().map(|p| p.steps.len());
+    let (steps, secs) = task_budget(plan_steps, browser);
+    crate::log::line(&format!("buddy budget: {steps} steps, {secs} s of its own time ({})",
+        plan_steps.map_or("no plan, so the base budget".to_string(), |n| format!("sized to a plan of {n} steps"))));
     let framed = match progress.borrow().plan() {
         Some(p) => format!("{framed} Plan (follow it, one step at a time): {}", p.to_json()),
         None => framed.to_string(),
@@ -1329,7 +1402,9 @@ fn run_task(cfg: &Config, said: &str, framed: &str, history: &[Value], timing: &
             evidence.borrow_mut().push(verifier::Check::Failed);
             return Err(why.to_string());
         }
-        if matches!(c, Call::TakeOver(_)) && !take_over_asked(said) {
+        if matches!(c, Call::TakeOver(_)) && !take_over_asked(said) && take_over_asked_before(history) {
+            crate::log::line("buddy take-over allowed: one of your last two messages asked for it");
+        } else if matches!(c, Call::TakeOver(_)) && !take_over_asked(said) {
             crate::log::line("buddy take-over refused: the request did not ask for one");
             evidence.borrow_mut().push(verifier::Check::Failed);
             return Err("A take-over needs you to ask for one: say take over, or click or type for me.".to_string());
@@ -1521,7 +1596,7 @@ pub fn remote_question(conversation: &str, call: &Call) -> Option<String> {
     let what = match call {
         Call::Search(_) | Call::WebSearch(_) | Call::ReadUrl(_) | Call::Metrics(_) | Call::RunCheck(_) | Call::EditFile { .. } | Call::SessionSearch(_) | Call::SearchMemory(_) => return None,
         // the policy question (`policy::approval_for`) is asked in the chat already, so it isn't asked twice
-        Call::StartAgent { .. } | Call::RunCommand(_) | Call::WriteFile { .. } | Call::DeleteFile(_) | Call::MoveFile { .. } => return None,
+        Call::StartAgent { .. } | Call::RunCommand(_) | Call::WriteFile { .. } | Call::SaveScreenshot { .. } | Call::DeleteFile(_) | Call::MoveFile { .. } => return None,
         Call::SeeScreen(_) => "look at the screen; the result goes into this chat",
         Call::FindFile(_) | Call::ReadFile(_) | Call::ListTree(_) | Call::SearchCode(_) | Call::GitStatus => "read files on this PC; the result goes into this chat",
         Call::TakeOver(_) => "take over the mouse and keyboard on this PC, asking you before each risky click",
@@ -1797,10 +1872,11 @@ mod tests {
     #[test]
     fn a_bare_player_command_skips_the_model() {
         for (said, want) in [("pause", "pause"), ("Pause the music.", "pause"), ("can you stop the song", "pause"), ("play", "play"), ("resume", "play"),
-            ("next song", "next"), ("skip this track", "next"), ("previous", "previous"), ("go back a song", "previous"), ("last track please", "previous")] {
+            ("next song", "next"), ("skip this track", "next"), ("previous", "previous"), ("go back a song", "previous"), ("last track please", "previous"),
+            ("continue the music", "play")] {
             assert_eq!(media_asked(said), Some(want), "{said:?}");
         }
-        for said in ["stop", "go back", "play interstellar", "pause and open discord", "next step", "skip the intro", "", "music"] {
+        for said in ["stop", "go back", "play interstellar", "pause and open discord", "next step", "skip the intro", "", "music", "continue", "Continue."] {
             assert_eq!(media_asked(said), None, "{said:?}");
         }
     }
@@ -2139,6 +2215,32 @@ mod tests {
     fn a_take_over_needs_the_request_to_ask_for_one() {
         assert!(take_over_asked("take over and click save") && take_over_asked("please click the Save button") && take_over_asked("do this for me: close all tabs"));
         assert!(!take_over_asked("how many errors does this project have") && !take_over_asked("count the lines in the code"));
+        let turns = |said: &[&str]| -> Vec<Value> { said.iter().flat_map(|s| [json!({ "role": "user", "content": s }), json!({ "role": "assistant", "content": "{}" })]).collect() };
+        assert!(take_over_asked_before(&turns(&["you can take over my pc", "continue"])), "the yes from the turn before still counts");
+        assert!(!take_over_asked_before(&turns(&["take over my pc", "continue", "what time is it"])), "only the last two messages count");
+        assert!(!take_over_asked_before(&turns(&["(Summary of the earlier part of this conversation: you said take over)"])), "a summary is not your message");
+        assert!(!take_over_asked_before(&[]));
+    }
+
+    #[test]
+    fn the_budget_follows_the_plan() {
+        assert_eq!(task_budget(None, false), (MAX_STEPS, MAX_SECS), "no plan: the base budget");
+        assert_eq!(task_budget(Some(1), false), (MAX_STEPS, MAX_SECS + 54), "a short plan never gets less than the base");
+        assert_eq!(task_budget(Some(8), false), (38, 456), "the lab task: 8 planned steps took 20 tool calls");
+        assert_eq!(task_budget(Some(50), false), (MAX_TASK_STEPS, 480), "capped");
+        assert_eq!(task_budget(None, true), (crate::browse::MAX_STEPS, crate::browse::MAX_SECS));
+        assert_eq!(task_budget(Some(8), true), (38, 456), "a big plan gets more than the browser's base too");
+        assert_eq!(task_budget(Some(2), true), (crate::browse::MAX_STEPS, 360), "a small one keeps the browser's turns, with time for each");
+    }
+
+    #[test]
+    fn a_take_over_reports_how_it_ended() {
+        use state::TaskStatus::*;
+        let t = Duration::from_secs(3);
+        assert_eq!(take_over_result(Some((Unverified, "Done.".into())), t), Ok("The take-over finished: Done.".into()));
+        assert!(take_over_result(Some((Failed, "I ran out of time and stopped.".into())), t).unwrap_err().contains("ran out of time"));
+        assert!(take_over_result(Some((Cancelled, "Stopped.".into())), t).is_err(), "a stopped take-over did not finish");
+        assert!(take_over_result(None, t).is_err());
     }
 
     #[test]

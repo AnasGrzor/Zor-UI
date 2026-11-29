@@ -109,6 +109,19 @@ fn short(v: &str, n: usize) -> String {
     if v.chars().count() <= n { v } else { format!("{}…", v.chars().take(n - 1).collect::<String>()) }
 }
 
+/// The prompt line for a session. Claude Code sends a finished background task as a prompt of raw
+/// `<task-notification>` XML; that shows its `<summary>` (e.g. `Background command "cargo test" completed`) instead.
+fn prompt_text(raw: &str) -> String {
+    let raw = raw.trim_start();
+    if !raw.starts_with("<task-notification>") { return short(raw, 90); }
+    let tag = |t: &str| raw.split_once(&format!("<{t}>")).and_then(|(_, r)| r.split_once(&format!("</{t}>"))).map(|(v, _)| v.trim()).filter(|v| !v.is_empty());
+    match (tag("summary"), tag("status")) {
+        (Some(sum), _) => short(&format!("Task: {sum}"), 90),
+        (None, Some(st)) => format!("Background task {st}"),
+        _ => "Background task finished".into(),
+    }
+}
+
 /// The first non-empty string among `keys` of `p`.
 fn first_str<'a>(p: &'a Value, keys: &[&str]) -> &'a str {
     keys.iter().filter_map(|k| p[*k].as_str()).find(|s| !s.is_empty()).unwrap_or("")
@@ -278,7 +291,7 @@ fn turn_fields(rec: &mut Value, old: &Value, p: &Value, state: &str) {
     // Stop keeps the subagents: a background one outlives the turn that started it and ends with its own SubagentStop.
     // shortcut: a subagent whose SubagentStop never arrives stays until SessionEnd or the 12 h cleanup; add an age cut if that shows up.
     let since = if !active { Value::Null } else if starts || !was_active || old["since"].is_null() { json!(now) } else { old["since"].clone() };
-    rec["prompt"] = json!(if starts { short(first_str(p, &["prompt"]), 90) } else { old["prompt"].as_str().unwrap_or("").to_string() });
+    rec["prompt"] = json!(if starts { prompt_text(first_str(p, &["prompt"])) } else { old["prompt"].as_str().unwrap_or("").to_string() });
     rec["tool"] = json!(tool);
     rec["since"] = since;
     rec["subs"] = Value::Object(subs);
@@ -939,6 +952,15 @@ mod tests {
 
     fn session(d: &Path, agent: &str, id: &str) -> Value {
         serde_json::from_str(&std::fs::read_to_string(d.join(agent).join(format!("{id}.json"))).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn task_notification_prompt_shows_its_summary() {
+        let n = "<task-notification>\n<task-id>bybx4ucah</task-id>\n<status>completed</status>\n<summary>Background command \"cargo test\" completed (exit code 0)</summary>\n</task-notification>\nRead the output file";
+        assert_eq!(prompt_text(n), "Task: Background command \"cargo test\" completed (exit code 0)");
+        assert_eq!(prompt_text("<task-notification><task-id>x</task-id><status>failed</status></task-notification>"), "Background task failed");
+        assert_eq!(prompt_text("<task-notification><task-id>x</task-id>"), "Background task finished");
+        assert_eq!(prompt_text("run the tests\n please"), "run the tests please");
     }
 
     #[test]

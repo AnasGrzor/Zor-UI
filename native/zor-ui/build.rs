@@ -10,8 +10,34 @@ pub fn main() {
         let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("icon.o");
         std::fs::write(&out, icon_object(&std::fs::read("icon.ico").expect("icon.ico"))).expect("write icon.o");
         println!("cargo:rustc-link-arg-bins={}", out.display());
+        // gcc links the first default-manifest.o on its search path (its specs: `%:if-exists(default-manifest.o%s)`), and
+        // -B puts OUT_DIR first, so this one replaces the toolchain's: same settings, plus the segment heap, which hands freed
+        // memory back to Windows (Windows 10 2004+; older Windows ignores it).
+        let dir = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+        std::fs::write(dir.join("default-manifest.o"), rsrc_object(vec![(24, 1, MANIFEST.as_bytes().to_vec())])).expect("write default-manifest.o");
+        println!("cargo:rustc-link-arg-bins=-B{}", dir.display());
     }
 }
+
+const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
+ <asmv3:application>
+  <asmv3:windowsSettings xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">
+   <longPathAware>true</longPathAware>
+  </asmv3:windowsSettings>
+  <asmv3:windowsSettings xmlns="http://schemas.microsoft.com/SMI/2020/WindowsSettings">
+   <heapType>SegmentHeap</heapType>
+  </asmv3:windowsSettings>
+ </asmv3:application>
+ <trustInfo xmlns="urn:schemas-microsoft-com:asm.v2">
+  <security>
+   <requestedPrivileges>
+    <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+   </requestedPrivileges>
+  </security>
+ </trustInfo>
+</assembly>
+"#;
 
 fn u16le(v: u16) -> [u8; 2] { v.to_le_bytes() }
 fn u32le(v: u32) -> [u8; 4] { v.to_le_bytes() }
@@ -38,9 +64,14 @@ fn icon_object(ico: &[u8]) -> Vec<u8> {
     }
     let mut res: Vec<(u32, u32, Vec<u8>)> = pics.iter().enumerate().map(|(i, p)| (3, i as u32 + 1, p.1.clone())).collect();
     res.push((14, 1, group));
+    rsrc_object(res)
+}
 
+/// A COFF object whose .rsrc section holds `res`: (type, id, bytes), sorted by type.
+fn rsrc_object(res: Vec<(u32, u32, Vec<u8>)>) -> Vec<u8> {
     // layout: root dir, one dir per type, per resource a language dir and a data entry, then the data
-    let types = [3u32, 14];
+    let mut types: Vec<u32> = res.iter().map(|r| r.0).collect();
+    types.dedup();
     let root = 16 + 8 * types.len();
     let count = |t: u32| res.iter().filter(|r| r.0 == t).count();
     let mut off = root;

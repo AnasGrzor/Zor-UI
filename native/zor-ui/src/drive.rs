@@ -14,7 +14,7 @@ use windows::{
     core::w,
     Win32::{
         Foundation::{CloseHandle, BOOL, HMODULE, HWND, LPARAM, LRESULT, WPARAM},
-        Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED},
+        Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS},
         Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY},
         System::{
             Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED},
@@ -1074,8 +1074,53 @@ pub fn check_ready(cfg: &Config) -> Result<(), String> {
     Ok(())
 }
 
-/// Called once with how a take-over ended, to record it as a task.
-pub type OnDone = Box<dyn FnOnce(TaskStatus) + Send>;
+/// Saves one window as a PNG at `path`: the one whose title matches `title` (picked as the focus tool picks), or the window in
+/// front when `title` is empty. It is brought to the front first so nothing covers it, and this app's windows are kept out.
+pub fn save_window_png(title: &str, path: &std::path::Path) -> Result<String, String> {
+    let (hwnd, name) = if title.trim().is_empty() {
+        (unsafe { GetForegroundWindow() }, front_title())
+    } else {
+        let all = top_windows();
+        let i = pick_title(&all.iter().map(|w| w.1.clone()).collect::<Vec<_>>(), title)
+            .ok_or_else(|| format!("No open window is called \"{}\". Open ones: {}", assist::short(title.trim(), 40), titles_text(&all.iter().map(|w| w.1.clone()).collect::<Vec<_>>())))?;
+        all[i].clone()
+    };
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if hwnd.0.is_null() || pid == GetCurrentProcessId() { return Err("The window in front is the buddy's own. Name the window to save.".into()); }
+        if IsIconic(hwnd).as_bool() { let _ = ShowWindow(hwnd, SW_RESTORE); }
+        if GetForegroundWindow() != hwnd {
+            let _ = SetForegroundWindow(hwnd);
+            std::thread::sleep(std::time::Duration::from_millis(350)); // the window needs a frame to draw on top
+        }
+    }
+    let hidden = exclude_own_windows(true);
+    if hidden > 0 { std::thread::sleep(std::time::Duration::from_millis(80)); }
+    let mut r = windows::Win32::Foundation::RECT::default();
+    // the frame bounds leave out the invisible resize border that GetWindowRect counts
+    let ok = unsafe { DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &mut r as *mut _ as *mut _, size_of::<windows::Win32::Foundation::RECT>() as u32).is_ok() || GetWindowRect(hwnd, &mut r).is_ok() };
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    let px = if ok && w > 0 && h > 0 { screen::grab(r.left, r.top, w, h, w, h) } else { None };
+    if !ACTIVE.load(Ordering::Relaxed) { exclude_own_windows(false); } // a take-over keeps them hidden for its own pictures
+    let px = px.ok_or_else(|| format!("Couldn't copy the window \"{}\".", assist::short(&name, 40)))?;
+    let bytes = screen::png(&px, w, h)?;
+    std::fs::write(path, &bytes).map_err(|e| format!("Could not write \"{}\": {e}", path.display()))?;
+    let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    if len != bytes.len() as u64 { return Err(format!("Wrote \"{}\" but it holds {len} bytes, not {}.", path.display(), bytes.len())); }
+    crate::log::line(&format!("screenshot: saved \"{}\" ({w}x{h}, {len} bytes) to {}", assist::short(&name, 60), path.display()));
+    Ok(format!("Saved a {w}x{h} picture of the window \"{}\" to {} ({} KB).", assist::short(&name, 60), path.display(), len / 1024))
+}
+
+/// Stops a running take-over as Esc does. True when one was running.
+pub fn stop() -> bool {
+    let on = ACTIVE.load(Ordering::Relaxed);
+    if on { ESC.store(true, Ordering::Relaxed); }
+    on
+}
+
+/// Called once with how a take-over ended and the line it ends with, to record it as a task.
+pub type OnDone = Box<dyn FnOnce(TaskStatus, &str) + Send>;
 
 /// The task state a finished take-over gets. The user stopping it (Esc, voice, taking the mouse) is a cancel. A stop for a
 /// failure (out of steps or time, stuck, refused, an error) is a failure. Finishing on its own is Unverified: nothing checks
@@ -1129,7 +1174,7 @@ pub fn start_with_chat(_permit: &crate::agent::policy::Cleared, cfg: &Config, go
             stop.message()
         } else { failed = true; "I can't watch the Esc key, so I won't drive.".to_string() };
         ACTIVE.store(false, Ordering::Relaxed);
-        if let Some(done) = on_done { done(status); }
+        if let Some(done) = on_done { done(status, &line); }
         if let Some(c) = &chat { (c.tell)(&line); }
         if failed { assist::fail_later(&line) } else { assist::say_later(&line, 8.0) }
     });

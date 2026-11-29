@@ -33,7 +33,7 @@ pub fn risk_of(call: &Call) -> Risk {
         // a coding agent edits files and runs commands, so every start asks
         StartAgent { .. } => Risk::Consequential,
         // a command can do anything, and a write, delete or move changes the user's files: each one asks
-        RunCommand(_) | WriteFile { .. } | DeleteFile(_) | MoveFile { .. } => Risk::Consequential,
+        RunCommand(_) | WriteFile { .. } | SaveScreenshot { .. } | DeleteFile(_) | MoveFile { .. } => Risk::Consequential,
         // each browser tool has its own level (`BROWSER_RISK`); an unknown name is Consequential here and refused by `check_browser`
         Browser { tool, .. } => browser_risk(tool).unwrap_or(Risk::Consequential),
     }
@@ -142,7 +142,7 @@ pub fn gate<'a>(call: &'a Call, cfg: &Config, confirm: &mut dyn FnMut(&str) -> b
         Call::RunCheck(name) => { super::developer::check_named(name)?; }
         // the folder is checked before the question, so a start that can't happen asks nothing
         Call::StartAgent { folder, .. } => { super::developer::agent_folder(cfg, folder)?; }
-        Call::RunCommand(_) | Call::WriteFile { .. } | Call::DeleteFile(_) | Call::MoveFile { .. } => { super::pc::precheck(cfg, call)?; }
+        Call::RunCommand(_) | Call::WriteFile { .. } | Call::SaveScreenshot { .. } | Call::DeleteFile(_) | Call::MoveFile { .. } => { super::pc::precheck(cfg, call)?; }
         // the path and the text are checked before the question, so a refused edit asks nothing and writes nothing
         Call::EditFile { path, old, new } => { super::developer::prepare_edit(&super::developer::workspace(cfg)?, path, old, new)?; }
         // the switches and the model check come before the question, so a take-over that can't run asks nothing
@@ -251,6 +251,7 @@ pub fn approval_for(call: &Call) -> Option<String> {
         Call::RunCheck(name) => Some(format!("Run \"{}\" in the developer workspace? It builds or tests the project's code.", name.trim())),
         Call::RunCommand(c) => Some(format!("Run this PowerShell command on the PC?\n{}", crate::assist::short(c, 300))),
         Call::WriteFile { path, text } => Some(format!("Write {} characters to {}? If the file is there, the old one goes to the Recycle Bin.", text.chars().count(), path.trim())),
+        Call::SaveScreenshot { path, window } => Some(format!("Save a picture of {} to {}?", if window.trim().is_empty() { "the window in front".to_string() } else { format!("the \"{}\" window", window.trim()) }, path.trim())),
         Call::DeleteFile(p) => Some(format!("Move {} to the Recycle Bin?", p.trim())),
         Call::MoveFile { from, to } => Some(format!("Move {} to {}?", from.trim(), to.trim())),
         Call::StartAgent { agent, task, folder } => Some(format!("Start {} in {} on: \"{}\"? It can change files there.",

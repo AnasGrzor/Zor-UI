@@ -18,6 +18,8 @@ pub struct Monitor { pub id: String, pub x: i32, pub y: i32, pub w: i32, pub h: 
 /// A tiled / floating window (overview, dock): `ws` is the workspace name it sits on.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GWin { pub id: String, pub title: String, pub process: String, pub focus: bool, pub floating: bool, pub minimized: bool, pub ws: String,
+    /// The window handle (GlazeWM's `handle`), for its live thumbnail and attention flashes. 0: unknown.
+    pub hwnd: isize,
     /// GlazeWM turned an app-maximized window into fullscreen: it ignores the work area and covers the bar.
     pub maximized: bool }
 
@@ -93,7 +95,10 @@ pub fn apply_split(main: u32) {
 
 /// The same on one container ("close" or "move --workspace 3" for window `id`, "focus" to focus it).
 /// shortcut: `command --id <id> <cmd>` is GlazeWM's CLI syntax; not tried against a live GlazeWM.
-pub fn command_on(id: &str, c: &str) { command(&format!("--id {id} {c}")) }
+pub fn command_on(id: &str, c: &str) {
+    if crate::dock_windows::command(id, c) { return; }
+    command(&format!("--id {id} {c}"))
+}
 
 /// "focus --container-id" only switches the workspace for a minimized window; set-tiling restores it.
 pub fn focus_cmds(id: &str, minimized: bool) -> Vec<String> {
@@ -102,7 +107,10 @@ pub fn focus_cmds(id: &str, minimized: bool) -> Vec<String> {
     v
 }
 
-pub fn focus(id: &str, minimized: bool) { for c in focus_cmds(id, minimized) { command(&c); } }
+pub fn focus(id: &str, minimized: bool) {
+    if crate::dock_windows::command(id, "focus") { return; }
+    for c in focus_cmds(id, minimized) { command(&c); }
+}
 
 #[cfg(test)]
 mod socket_tests {
@@ -265,7 +273,7 @@ fn collect(v: &Value, ws: &str, out: &mut Vec<GWin>) {
     for c in v["children"].as_array().into_iter().flatten() {
         if c["type"] == "window" {
             out.push(GWin { id: s(&c["id"]), title: s(&c["title"]), process: s(&c["processName"]), focus: c["hasFocus"].as_bool() == Some(true),
-                floating: c["state"]["type"] == "floating", minimized: c["state"]["type"] == "minimized", ws: ws.into(),
+                floating: c["state"]["type"] == "floating", minimized: c["state"]["type"] == "minimized", ws: ws.into(), hwnd: c["handle"].as_i64().unwrap_or(0) as isize,
                 maximized: c["state"]["type"] == "fullscreen" && c["state"]["maximized"].as_bool() == Some(true) });
         } else { collect(c, ws, out); }
     }
@@ -339,7 +347,7 @@ mod tests {
         apply(&mut wm, "query monitors", &d);
         assert_eq!(wm.monitors[0].workspaces[0], Ws { name: "1".into(), display: "1".into(), displayed: true, occupied: true });
         assert_eq!(wm.monitors[0].workspaces[1].display, "Web");
-        assert_eq!(wm.windows, vec![GWin { id: "w1".into(), title: "A".into(), process: "code".into(), focus: true, floating: true, minimized: false, ws: "1".into(), maximized: false }]);
+        assert_eq!(wm.windows, vec![GWin { id: "w1".into(), title: "A".into(), process: "code".into(), focus: true, floating: true, minimized: false, ws: "1".into(), hwnd: 0, maximized: false }]);
         assert_eq!(wm.workspace, "1");
         apply(&mut wm, "query focused", &serde_json::json!({"focused": {"type": "window", "title": "T", "processName": "code"}}));
         assert_eq!(wm.window, Some(("T".into(), "code".into())));

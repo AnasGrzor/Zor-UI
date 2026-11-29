@@ -80,7 +80,7 @@ pub fn kind_of(call: &Call) -> Kind {
         // a command's exit code is its evidence, as a check's is
         RunCheck(_) | RunCommand(_) => Kind::Check,
         // each reads its result back: the written size, the moved path, the deleted path gone (`pc.rs`)
-        WriteFile { .. } | DeleteFile(_) | MoveFile { .. } => Kind::ReadBack,
+        WriteFile { .. } | SaveScreenshot { .. } | DeleteFile(_) | MoveFile { .. } => Kind::ReadBack,
         EditFile { .. } => Kind::Edit,
         // a page that loads or is read is evidence; the other browser tools report nothing back
         Browser { tool, .. } if matches!(tool.as_str(), "browser_navigate" | "browser_snapshot" | "browser_find") => Kind::Lookup,

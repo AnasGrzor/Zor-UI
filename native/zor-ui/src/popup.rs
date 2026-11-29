@@ -81,6 +81,8 @@ pub fn spot(name: &str, mon: RECT, s: f32, px: (i32, i32), at: Option<(i32, i32)
         "island-panel" | "tray-flyout" => {
             let (ax, ay) = at.unwrap_or(((free.left + free.right) / 2, free.top));
             match edge {
+                // hung from something low on the screen (the dock's tray button): it opens upward from there
+                Edge::Top if ay > (mon.top + mon.bottom) / 2 => (within(ax - px.0 / 2, mon.left, mon.right - px.0), within(ay - px.1, free.top, free.bottom - px.1)),
                 Edge::Top => (within(ax - px.0 / 2, mon.left, mon.right - px.0), within(ay, free.top, free.bottom - px.1)),
                 Edge::Bottom => (within(ax - px.0 / 2, mon.left, mon.right - px.0), within(ay - px.1, free.top, free.bottom - px.1)),
                 Edge::Left => (ax, within(ay - px.1 / 2, mon.top, mon.bottom - px.1)),

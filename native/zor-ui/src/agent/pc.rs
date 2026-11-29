@@ -65,8 +65,9 @@ pub fn shown(p: &Path) -> String {
 pub fn precheck(cfg: &Config, call: &super::Call) -> Result<(), String> {
     use super::Call::*;
     match call {
-        RunCommand(_) | WriteFile { .. } | DeleteFile(_) | MoveFile { .. } if !on(cfg) => Err(OFF.into()),
+        RunCommand(_) | WriteFile { .. } | SaveScreenshot { .. } | DeleteFile(_) | MoveFile { .. } if !on(cfg) => Err(OFF.into()),
         WriteFile { path, .. } => target(cfg, path).map(|_| ()),
+        SaveScreenshot { path, .. } => png_target(cfg, path).map(|_| ()),
         DeleteFile(p) => removable(cfg, p).map(|_| ()),
         MoveFile { from, to } => { removable(cfg, from)?; let t = target(cfg, to)?; if t.exists() { Err(format!("\"{}\" is already there.", shown(&t))) } else { Ok(()) } }
         _ => Ok(()),
@@ -95,6 +96,21 @@ pub fn write_file(_permit: &super::policy::Cleared, cfg: &Config, path: &str, te
     let len = std::fs::metadata(&t).map(|m| m.len()).unwrap_or(0);
     if len != text.len() as u64 { return Err(format!("Wrote \"{}\" but it holds {len} bytes, not {}.", shown(&t), text.len())); }
     Ok(format!("{} \"{}\" ({len} bytes){}.", if replaced { "Replaced" } else { "Made" }, shown(&t), if replaced { "; the old one is in the Recycle Bin" } else { "" }))
+}
+
+/// Where a screenshot goes: a `target` whose name ends in .png.
+fn png_target(cfg: &Config, path: &str) -> Result<PathBuf, String> {
+    let t = target(cfg, path)?;
+    if !t.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) { return Err(format!("\"{}\" must end in .png.", path.trim())); }
+    if t.is_dir() { return Err(format!("\"{}\" is a folder.", shown(&t))); }
+    Ok(t)
+}
+
+/// Saves a picture of one window to a PNG file. A file already there goes to the Recycle Bin first. The size is read back.
+pub fn save_screenshot(_permit: &super::policy::Cleared, cfg: &Config, path: &str, window: &str) -> Result<String, String> {
+    let t = png_target(cfg, path)?;
+    if t.exists() { recycle(&t)?; }
+    crate::drive::save_window_png(window, &t).map(|s| s.replace(&t.display().to_string(), &shown(&t)))
 }
 
 /// Moves a file or folder to the Recycle Bin, and checks it is gone.

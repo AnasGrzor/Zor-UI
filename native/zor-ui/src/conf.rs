@@ -23,6 +23,7 @@ fn defaults() -> Value {
         "timer": { "focus": 25, "short": 5, "long": 15, "cycles": 4 },
         "frame": { "enabled": false, "thickness": 5, "radius": 20 },
         "dock": { "enabled": false, "side": "bottom", "style": "hug", "iconSize": 30, "radius": 30, "pinned": [] },
+        "taskbar": { "hide": false },
         "bar": { "style": "float", "groups": "filled", "spacing": "cozy", "modules": null, "utils": ["snip", "pick", "wall", "mode"], "titleWidth": 34, "trayVisible": 3, "trayMatchWindows": true },
         "font": { "family": "", "size": 1, "weight": 0 },
         "island": {

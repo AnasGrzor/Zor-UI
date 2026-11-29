@@ -92,9 +92,8 @@ buddy is on, and the token goes to `curl.exe` through stdin, so it never shows i
 isn't signed in, or its token has expired, the warning stays quiet until Claude Code runs again. The endpoint is
 undocumented and could change.
 
-**Voice.** Buddies can read their lines aloud with a Windows voice. It's off by default. Add
-`"gojoVoice": true` under `"native"` in `config.json` to turn it on. It uses an English Windows voice, so it doesn't
-sound like any character, and each new line cuts off the one still playing.
+**Voice.** The buddies' bubbles are text only, for answers and idle comments alike. The chat window's Live mode is
+the one place a buddy talks, in the voice picked in Settings, Voice.
 
 **Buddy packs.** A folder in `~\.glzr\zor-ui\buddies\<name>\` with a `buddy.json` and your own pictures makes a
 buddy that looks like any character. The folder shows up in the Character list of both slots (restart not needed, the
@@ -306,7 +305,6 @@ Every key below can be changed in Settings > Keybinds: click a key, press the ne
 | `Mod+B` | Talk to the primary buddy |
 | Right Alt twice | Ask the buddy about your screen |
 | `Mod+Shift+B` | Buddy chat |
-| `Mod+Shift+G` | Game mode: stop the bar, widgets, launcher and live wallpaper to free RAM. Press again to bring them back. |
 | `Mod+Enter` or `Mod+T` | Terminal |
 | `Mod+E` / `Mod+W` / `Mod+C` | File Explorer / Edge / VS Code |
 | `Mod+Shift+S` | Screen snip |

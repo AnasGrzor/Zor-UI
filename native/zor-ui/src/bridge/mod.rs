@@ -76,6 +76,13 @@ impl Sink {
 
 /// One-shot end4_bridge.py command `name`. None: not a command.
 pub fn call(cfg: &Config, name: &str, args: &[&str]) -> Option<Value> {
+    let (v, kept, peak) = crate::perf::measure(|| dispatch(cfg, name, args));
+    crate::perf::kept(&format!("bridge {name}"), kept);
+    if peak >= 2 << 20 { crate::log::line(&format!("mem: bridge {name} held {} of Rust heap at its peak, kept {} (its answer included)", crate::perf::mb(peak as u64), crate::perf::mb(kept.max(0) as u64))); }
+    v
+}
+
+fn dispatch(cfg: &Config, name: &str, args: &[&str]) -> Option<Value> {
     sys::call(cfg, name, args)
         .or_else(|| web::call(cfg, name, args))
         .or_else(|| football::call(cfg, name, args))
@@ -103,6 +110,7 @@ pub fn stream(cfg: &Config, name: &str, args: &[&str], stdin: &str, on_line: imp
     let stop = Arc::new(AtomicBool::new(false));
     let (cfg, name, args, stdin, flag) = (cfg.clone(), name.to_string(), args.iter().map(|a| a.to_string()).collect::<Vec<_>>(), stdin.to_string(), stop.clone());
     std::thread::spawn(move || {
+        crate::perf::name_thread(&format!("stream {name}"));
         f(&cfg, &name, &args, &stdin, &Sink::new(on_line, flag));
         on_exit();
     });
@@ -116,6 +124,21 @@ pub fn script(cfg: &Config, script: &str, args: &[&str]) -> Option<Value> {
         "switchwall" => theme::switchwall(cfg, args),
         _ => None,
     }
+}
+
+/// Ends this child process when the app that started it (`proc::stream_child`) exits or crashes, so it never keeps the mic.
+fn exit_with_parent(pid: u32) {
+    use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE};
+    let Ok(h) = (unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }) else {
+        crate::log::line(&format!("bridge child: parent process {pid} is already gone, exiting"));
+        std::process::exit(0);
+    };
+    let h = h.0 as isize; // a HANDLE is not Send
+    std::thread::spawn(move || {
+        unsafe { WaitForSingleObject(windows::Win32::Foundation::HANDLE(h as *mut _), INFINITE); }
+        crate::log::line(&format!("bridge child: parent process {pid} exited, exiting too"));
+        std::process::exit(0);
+    });
 }
 
 /// `zorui.exe --bridge <command> [args]` / `--script <toggles|switchwall> [args]`: runs a command from the
@@ -133,6 +156,7 @@ pub fn cli(kind: &str, args: &[String]) -> i32 {
     }
     if let Some(v) = call(&cfg, name, &rest) { print(&v); return 0; }
     if let Some(f) = streamer(name) {
+        if let Some(pid) = std::env::var("ZORUI_PARENT").ok().and_then(|p| p.parse::<u32>().ok()) { exit_with_parent(pid); }
         let mut stdin = String::new();
         if name == "ai-chat" { let _ = std::io::stdin().read_to_string(&mut stdin); }
         let args: Vec<String> = rest.iter().map(|s| s.to_string()).collect();

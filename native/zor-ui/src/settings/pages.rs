@@ -984,7 +984,8 @@ impl Settings {
             self.slider(p, "frame.thickness", "Frame thickness", px(1.0, 40.0, 1.0), "line_weight");
             self.slider(p, "frame.radius", "Frame corner radius", px(0.0, 80.0, 2.0), "rounded_corner");
             self.seg(p, "dock.side", &[("bottom", "Bottom"), ("right", "Right")], "Dock edge", "dock_to_right");
-            self.sw(p, "dock.enabled", "Dock", "Pinned apps and open windows along the bottom. Right-click an app to pin it", "dock_to_bottom");
+            self.sw(p, "dock.enabled", "Dock", "Pinned apps and open windows along the bottom. Drag to rearrange, right-click for windows and pinning", "dock_to_bottom");
+            self.sw(p, "taskbar.hide", "Hide the Windows taskbar", "The dock and bar replace it. Start still opens with the Win key. It comes back when zorui quits", "hide_source");
             self.sw(p, "visualizer.desktop", "Desktop visualizer", "Audio bars along the bottom of the screen (cava)", "equalizer");
             self.num(p, "visualizer.bars", "Visualizer bars", 16, 160, "bar_chart");
             self.color(p, "visualizer.color", "Visualizer color", "Every visualizer, unless one has its own. Empty follows the theme", "palette");
@@ -1294,7 +1295,6 @@ impl Settings {
                 self.sw(p, "buddies.bypass", "Bypass permissions", "No yes needed before the first step. It still asks before anything that sends, buys, deletes or presses Enter, and never types passwords", "lock_open");
             }
             self.sw(p, "buddies.autoMode", "Auto mode", "Commands, file changes, coding agents, checks, take-overs and a site's send, post or Enter run without asking. Anything that spends money, sleep, restart, shut down, and remote chats still ask", "bolt");
-            self.sw(p, "native.gojoVoice", "Speak replies aloud", "Uses Windows' own voice", "volume_up");
             let mut mics = vec![(json!(""), "Windows default".to_string())];
             mics.extend(crate::assist::mics().into_iter().map(|m| (json!(m), m)));
             self.pick(p, "buddies.mic", mics, "Microphone", "The one the buddy listens with", "mic", 260.0);

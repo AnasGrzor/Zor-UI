@@ -127,15 +127,23 @@ fn listen(args: &[String], out: &Sink) {
     });
 }
 
-/// `--wake`: listens until the stream is dropped. Each phrase said is transcribed (Parakeet stays loaded the whole time)
-/// and sent as {"heard": text}; the app decides whether it starts with a buddy's name (assist::after_wake).
+/// `--wake`: listens until the stream is dropped. A small model hears each phrase for "hey <one of --words>" (see `spot`);
+/// the full speech model is loaded only for a phrase that may have it. Sent as {"heard": text}; the app takes it apart with
+/// assist::after_wake. Without the small model (it could not be downloaded or loaded) the full model stays loaded and
+/// transcribes every phrase, as before.
 fn wake(args: &[String], out: &Sink) {
     let dir = parakeet_dir(arg(args, "--model"));
     let mic = arg(args, "--mic");
+    let words: Vec<String> = arg(args, "--words").split(',').map(|w| w.trim().to_string()).filter(|w| !w.is_empty()).collect();
     // noise suppression stays off here: it would run all the time and keep its model loaded
     let clean = Clean { noise: false, ..clean(args) };
-    crate::log::line(&format!("wake: listening on {:?}, echo cancellation {}, transcribing with {}", if mic.is_empty() { "the default mic" } else { mic },
-        if clean.echo { "on" } else { "off" }, if dir.is_empty() { "Windows speech recognition" } else { "Parakeet" }));
+    let spotter = Spotter::open()
+        .map_err(|e| crate::log::line(&format!("wake: small wake word model unavailable ({e}), keeping the full speech model loaded to hear every phrase instead"))).ok();
+    let engine = if dir.is_empty() { "Windows speech recognition" } else { "Parakeet" };
+    crate::log::line(&format!("wake: listening on {:?}, echo cancellation {}, {}", if mic.is_empty() { "the default mic" } else { mic },
+        if clean.echo { "on" } else { "off" },
+        if spotter.is_some() { format!("the small model listens for {words:?}, {engine} checks what it flags") } else { format!("transcribing every phrase with {engine}") }));
+    if let Some(k) = spotter { return spot(k, &words, &dir, mic, arg(args, "--wav"), clean, out); }
     let rec = match (!dir.is_empty()).then(|| Recognizer::new(&dir)).transpose() {
         Ok(r) => r,
         Err(e) => { out.emit(&json!({ "error": e })); return; }
@@ -157,6 +165,59 @@ fn wake(args: &[String], out: &Sink) {
             Ok(_) => {}
         }
     }
+}
+
+/// The wake loop with the small model: records phrase after phrase. The small model hears each one; a phrase it hears as
+/// just the wake word is sent at once (the app starts listening for the request), and one that starts with a greeting or
+/// has the wake word and more is checked with the full speech model, loaded for that phrase and freed after.
+/// `wav` (a test stand-in for the mic) is heard as the only phrase.
+fn spot(k: Spotter, words: &[String], dir: &str, mic: &str, wav: &str, clean: Clean, out: &Sink) {
+    let never = std::env::temp_dir().join("zorui-wake-never"); // nobody writes it: only dropping the stream ends the loop
+    let mut once = false;
+    while !out.stopped() && !once {
+        once = !wav.is_empty();
+        match if once { read_wav(Path::new(wav)) } else { record(mic, Dictate::Auto, out, None, &never, clean) } {
+            // a muted or missing mic: try again later instead of spinning
+            Err(e) => { out.emit(&json!({ "error": e })); for _ in 0..300 { if out.stopped() { return; } std::thread::sleep(Duration::from_millis(100)); } }
+            // under half a second is a cough or a click, not "hey" and a name
+            Ok(Some(a)) if a.len() >= RATE as usize / 2 => {
+                let secs = a.len() as f32 / RATE as f32;
+                let quick = k.hear(&a);
+                let named = crate::assist::after_wake(&quick, words);
+                if named.as_deref() == Some("") {
+                    crate::log::line(&format!("wake: {secs:.1} s of sound, the small model heard {quick:?}: the wake word alone"));
+                    out.emit(&json!({ "heard": quick }));
+                    continue;
+                }
+                if named.is_none() && !greeted(&quick) {
+                    crate::log::line(&format!("wake: {secs:.1} s of sound, the small model heard {quick:?}, no wake word {words:?} in it"));
+                    continue;
+                }
+                let t0 = std::time::Instant::now();
+                let text = transcribe_once(dir, &a);
+                crate::log::line(&format!("wake: {secs:.1} s of sound, the small model heard {quick:?}, the full model loaded and heard {text:?} in {} ms",
+                    t0.elapsed().as_millis()));
+                match text {
+                    Ok(t) if !t.trim().is_empty() => { out.emit(&json!({ "heard": t.trim() })); }
+                    Ok(_) => {}
+                    Err(e) => { out.emit(&json!({ "error": e })); }
+                }
+            }
+            Ok(_) => {}
+        }
+    }
+}
+
+/// `text` starts with a word people say before a name ("hey", "ok") and has more after it, so it may hold a wake word the
+/// small model misheard. A greeting alone ("A" is often how "hey" comes out) has no name in it.
+fn greeted(text: &str) -> bool {
+    let mut w = text.split_whitespace();
+    w.next().is_some_and(|g| crate::assist::WAKE_GREETINGS.contains(&g.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase().as_str())) && w.next().is_some()
+}
+
+/// `audio` as text, with the speech model in `dir` loaded for this call only ("" for Windows' own recognizer).
+fn transcribe_once(dir: &str, audio: &[f32]) -> Result<String, String> {
+    if dir.is_empty() { windows_transcribe(audio) } else { Recognizer::new(dir)?.transcribe(audio) }
 }
 
 /// Longest stretch of audio (seconds) decoded for a live line; older speech just scrolls off it.
@@ -630,6 +691,128 @@ impl Drop for Recognizer {
     fn drop(&mut self) { unsafe { (self.api.destroy)(self.ptr) } }
 }
 
+// ===================================================================== wake word: the small model
+
+/// sherpa-onnx's small English streaming model (a 3.3M zipformer, ~5 MB, trained for keyword spotting): it stays loaded
+/// to hear every phrase for the wake word. Its spelling of names is rough ("HEY GOJA"), so it only decides which phrases
+/// the full model should check. Matching its pieces to a fixed spelling (sherpa's keyword spotter) missed most takes
+/// of "Gojo" and "Geto", because it hears them as several English words ("GO JOE", "GET HER").
+const SMALL: &str = "kws-zipformer-gigaspeech-3.3M";
+const SMALL_URL: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01.tar.bz2";
+const SMALL_FILES: [&str; 4] = ["encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx", "decoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx",
+    "joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx", "tokens.txt"];
+
+fn small_dir() -> PathBuf { crate::conf::speech_dir().join(SMALL) }
+
+/// Downloads the small model (17 MB archive, ~5 MB kept) into `dir`.
+fn fetch_small(dir: &Path) -> Result<(), String> {
+    crate::log::line("wake: downloading the small wake word model");
+    let tmp = std::env::temp_dir().join("zorui-kws");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+    let tarball = tmp.join("k.tar.bz2");
+    std::fs::write(&tarball, get_bytes(SMALL_URL, &[], 600).ok_or("could not download the small wake word model from GitHub")?).map_err(|e| e.to_string())?;
+    let ok = hidden("tar.exe").arg("-xjf").arg(&tarball).arg("-C").arg(&tmp).status().is_ok_and(|s| s.success());
+    if !ok { return Err("could not unpack the small wake word model".into()); }
+    let src = std::fs::read_dir(&tmp).map_err(|e| e.to_string())?.filter_map(Result::ok).map(|e| e.path())
+        .find(|p| SMALL_FILES.iter().all(|f| p.join(f).is_file())).ok_or("the small wake word model's archive is missing its files")?;
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    for f in SMALL_FILES { std::fs::copy(src.join(f), dir.join(f)).map_err(|e| format!("{f}: {e}"))?; }
+    let _ = std::fs::remove_dir_all(&tmp);
+    crate::log::line(&format!("wake: small wake word model saved to {}", dir.display()));
+    Ok(())
+}
+
+struct OnlineApi {
+    create: Fn1, destroy: unsafe extern "C" fn(*const c_void), stream: unsafe extern "C" fn(*const c_void) -> *const c_void,
+    destroy_stream: unsafe extern "C" fn(*const c_void), accept: unsafe extern "C" fn(*const c_void, i32, *const f32, i32),
+    finished: unsafe extern "C" fn(*const c_void), ready: unsafe extern "C" fn(*const c_void, *const c_void) -> i32,
+    decode: unsafe extern "C" fn(*const c_void, *const c_void), result: unsafe extern "C" fn(*const c_void, *const c_void) -> *const *const c_char,
+    destroy_result: unsafe extern "C" fn(*const *const c_char),
+}
+
+fn online_api() -> Result<&'static OnlineApi, String> {
+    static API: OnceLock<Result<OnlineApi, String>> = OnceLock::new();
+    API.get_or_init(|| unsafe {
+        Ok(OnlineApi {
+            create: sherpa_fn("SherpaOnnxCreateOnlineRecognizer")?, destroy: sherpa_fn("SherpaOnnxDestroyOnlineRecognizer")?,
+            stream: sherpa_fn("SherpaOnnxCreateOnlineStream")?, destroy_stream: sherpa_fn("SherpaOnnxDestroyOnlineStream")?,
+            accept: sherpa_fn("SherpaOnnxOnlineStreamAcceptWaveform")?, finished: sherpa_fn("SherpaOnnxOnlineStreamInputFinished")?,
+            ready: sherpa_fn("SherpaOnnxIsOnlineStreamReady")?, decode: sherpa_fn("SherpaOnnxDecodeOnlineStream")?,
+            result: sherpa_fn("SherpaOnnxGetOnlineStreamResult")?, destroy_result: sherpa_fn("SherpaOnnxDestroyOnlineRecognizerResult")?,
+        })
+    }).as_ref().map_err(Clone::clone)
+}
+
+/// Byte offsets inside SherpaOnnxOnlineRecognizerConfig for sherpa-onnx v2.0.1 (64-bit): feat_config 0, model_config 8
+/// (transducer 8..32, paraformer 32..48, zipformer2_ctc 48, tokens 56, num_threads 64, provider 72, debug 80, model_type 88,
+/// modeling_unit 96, bpe_vocab 104, tokens_buf 112, tokens_buf_size 120, nemo_ctc 128, t_one_ctc 136), then
+/// decoding_method 144 and max_active_paths 152. The result's first field is its text.
+mod online_off {
+    pub const SAMPLE_RATE: usize = 0;
+    pub const FEATURE_DIM: usize = 4;
+    pub const ENCODER: usize = 8;
+    pub const DECODER: usize = 16;
+    pub const JOINER: usize = 24;
+    pub const TOKENS: usize = 56;
+    pub const NUM_THREADS: usize = 64;
+    pub const DECODING_METHOD: usize = 144;
+    pub const MAX_ACTIVE_PATHS: usize = 152;
+}
+
+/// The small model, loaded once for the wake loop.
+struct Spotter { api: &'static OnlineApi, ptr: *const c_void }
+unsafe impl Send for Spotter {}
+
+impl Spotter {
+    /// Loads the small model (downloading it the first time).
+    fn open() -> Result<Spotter, String> {
+        let dir = small_dir();
+        if !SMALL_FILES.iter().all(|f| dir.join(f).is_file()) { fetch_small(&dir)?; }
+        let api = online_api()?;
+        let file = |n: &str| CString::new(dir.join(n).to_string_lossy().as_bytes()).map_err(|e| e.to_string());
+        let strs = [file(SMALL_FILES[0])?, file(SMALL_FILES[1])?, file(SMALL_FILES[2])?, file(SMALL_FILES[3])?, CString::new("greedy_search").unwrap()];
+        let mut cfg = vec![0u64; 64]; // 512 bytes, zeroed: everything not set reads as "unset"
+        let base = cfg.as_mut_ptr() as *mut u8;
+        unsafe {
+            use online_off::*;
+            let put_i32 = |off: usize, v: i32| (base.add(off) as *mut i32).write(v);
+            let put_str = |off: usize, s: &CString| (base.add(off) as *mut *const c_char).write(s.as_ptr());
+            put_i32(SAMPLE_RATE, RATE as i32);
+            put_i32(FEATURE_DIM, 80);
+            put_str(ENCODER, &strs[0]); put_str(DECODER, &strs[1]); put_str(JOINER, &strs[2]); put_str(TOKENS, &strs[3]);
+            put_i32(NUM_THREADS, 1);
+            put_str(DECODING_METHOD, &strs[4]);
+            put_i32(MAX_ACTIVE_PATHS, 4);
+            let ptr = (api.create)(base as *const c_void);
+            if ptr.is_null() { return Err("could not load the small wake word model".into()); }
+            Ok(Spotter { api, ptr })
+        }
+    }
+
+    /// What the small model hears in `audio`, upper case ("HEY GOJA"); "" for nothing.
+    fn hear(&self, audio: &[f32]) -> String {
+        unsafe {
+            let s = (self.api.stream)(self.ptr);
+            if s.is_null() { crate::log::line("wake: the small model refused the audio"); return String::new(); }
+            let tail = vec![0.0f32; RATE as usize / 2]; // lets the streaming model finish the last word
+            (self.api.accept)(s, RATE as i32, audio.as_ptr(), audio.len() as i32);
+            (self.api.accept)(s, RATE as i32, tail.as_ptr(), tail.len() as i32);
+            (self.api.finished)(s);
+            while (self.api.ready)(self.ptr, s) != 0 { (self.api.decode)(self.ptr, s); }
+            let r = (self.api.result)(self.ptr, s);
+            let text = if r.is_null() || (*r).is_null() { String::new() } else { CStr::from_ptr(*r).to_string_lossy().trim().to_string() };
+            if !r.is_null() { (self.api.destroy_result)(r); }
+            (self.api.destroy_stream)(s);
+            text
+        }
+    }
+}
+
+impl Drop for Spotter {
+    fn drop(&mut self) { unsafe { (self.api.destroy)(self.ptr) } }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -687,6 +870,15 @@ mod tests {
         assert_eq!(a.len(), 2);
         assert!(a[0].abs() < 1e-6 && (a[1] - 0.49998).abs() < 1e-3);
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn a_phrase_that_starts_with_a_greeting_is_worth_checking() {
+        assert!(greeted("HEY GUITAR"), "how the small model hears \"hey Geto\"");
+        assert!(greeted("Okay, open Discord"));
+        assert!(!greeted("I NEED TO GET TO THE STORE"));
+        assert!(!greeted(""));
+        assert!(!greeted("A"), "a greeting with no name after it");
     }
 
     #[test]

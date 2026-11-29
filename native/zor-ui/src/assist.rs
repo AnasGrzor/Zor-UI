@@ -35,7 +35,7 @@ static LISTENER: Mutex<Option<proc::Stream>> = Mutex::new(None);
 
 /// Where the primary buddy should point next: (x, y in screen pixels, label).
 static POINT: Mutex<Option<(i32, i32, String)>> = Mutex::new(None);
-/// The answer as it is typed out so far (the buddy's bubble shows it; it is not spoken until the final line).
+/// The answer as it is typed out so far (the buddy's bubble shows it until the final line).
 static LIVE: Mutex<Option<String>> = Mutex::new(None);
 
 /// The newest partial answer, once, for the buddy's bubble.
@@ -217,12 +217,20 @@ pub fn parse(said: &str) -> Intent {
         let goal = if l.starts_with("click ") { t.to_string() } else { g };
         return Intent::Drive(goal);
     }
+    // "take over my pc and do these": the agent has the tools and the earlier turns to say what "these" are; screen help has neither
+    if crate::agent::take_over_phrase(&l) {
+        crate::log::line("buddy intent: the request asks for a take-over, so it goes to the agent, not screen help");
+        return Intent::Chat(said.trim().to_string());
+    }
     if mentions_screen(&l) || screen_question(&l) { return Intent::Screen(said.trim().to_string()); }
     Intent::Chat(said.trim().to_string())
 }
 
 /// The words that name the screen: it is plainly about what you see.
-fn mentions_screen(l: &str) -> bool { ["screen", "this page", "this window"].iter().any(|w| l.contains(w)) }
+// whole words: "screenshots" is about files, not about what is on the screen now
+fn mentions_screen(l: &str) -> bool {
+    l.split(|c: char| !c.is_alphanumeric()).any(|w| w == "screen" || w == "screens") || ["this page", "this window"].iter().any(|w| l.contains(w))
+}
 
 /// Questions that are about where something is or what this is, which a picture answers. Kept narrow: a general
 /// question ("how do I reverse a list") is not sent a screenshot.
@@ -577,7 +585,7 @@ fn find_and_message(cfg: &Config, to: &str, text: &str, via: &str) -> Result<Str
     let (cfg2, via2) = (Config(cfg.0.clone()), via.to_string());
     // a take-over that still asks in the island: saved as a task, ended as Declined on a no or as its end state when it finishes
     let task = crate::agent::tasks::begin(&shown);
-    let done: crate::drive::OnDone = Box::new(move |status| crate::agent::tasks::set(task, status, &format!("{status:?}"), 0));
+    let done: crate::drive::OnDone = Box::new(move |status, _| crate::agent::tasks::set(task, status, &format!("{status:?}"), 0));
     // the take-over is a Consequential call, so it passes the gate like any other (the island's question is the same words as before)
     let call = crate::agent::Call::TakeOver(shown.clone());
     let permit = match crate::agent::policy::gate(&call, cfg, &mut crate::agent::ask_island_yes) {
@@ -1144,11 +1152,15 @@ pub fn wake_sync(cfg: &Config) {
     let mut args = listen_args(cfg.str("buddies.model"), cfg.str("buddies.mic"), "auto");
     args.extend(clean_args(cfg));
     args.push("--wake".into());
+    // the wake loop matches these words, so a new name restarts it
+    args.extend(["--words".into(), wake_words(cfg).join(",")]);
     if !on { *w = None; return; }
     if w.as_ref().is_some_and(|(_, a)| *a == args) { return; }
     *w = None; // the old one lets go of the model first
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
-    let s = proc::stream(cfg, "buddy-listen", &a, |line| {
+    // in a child process: its onnxruntime models (17 MB always, ~750 MB while Parakeet checks a phrase) stay out of this
+    // process's heap. Hotkey dictation stays in-process, since hold-to-talk reads this process's keyboard hook state.
+    let s = proc::stream_child("buddy-listen", &a, |line| {
         let v: Value = serde_json::from_str(line).unwrap_or(Value::Null);
         if let Some(e) = v["error"].as_str() { crate::log::line(&format!("wake listener: {e}")); }
         let Some(heard) = v["heard"].as_str() else { return };
@@ -1186,7 +1198,7 @@ pub fn wake_names(cfg: &Config) -> Vec<String> {
 }
 
 /// Words said before a name to call the buddy. "a" and "hay" are how recognizers often write "hey".
-const WAKE_GREETINGS: [&str; 8] = ["hey", "hi", "hello", "ok", "okay", "yo", "a", "hay"];
+pub const WAKE_GREETINGS: [&str; 8] = ["hey", "hi", "hello", "ok", "okay", "yo", "a", "hay"];
 
 /// The request after the wake word in `heard` ("Hey Gojo, play woh" gives "play woh", "Gojo" gives ""), or None when there is none.
 /// The name counts at the start, or anywhere right after a greeting. Recognizers split names and get a letter wrong, so
@@ -1630,6 +1642,11 @@ mod tests {
         for s in ["take over the world", "how do I click a link", "what does click mean", "take over", "click", "where is the save button"] {
             assert!(!matches!(parse(s), Intent::Drive(_)), "{s}");
         }
+        // the request that once got "I can't control your PC" from screen help
+        let s = "do the following and save the screenshots in a word document. Take over my pc and do the things";
+        assert_eq!(parse(s), Intent::Chat(s.into()), "a take-over asked mid-sentence goes to the agent");
+        assert_eq!(parse("save the screenshots in a folder"), Intent::Chat("save the screenshots in a folder".into()), "screenshots is not the screen");
+        assert_eq!(parse("where do I click to share"), Intent::Screen("where do I click to share".into()), "a click question still gets a picture");
     }
 
     #[test]

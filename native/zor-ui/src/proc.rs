@@ -38,6 +38,38 @@ pub fn stream(cfg: &Config, name: &str, args: &[&str], on_line: impl Fn(&str) + 
     crate::bridge::stream(cfg, name, args, "", on_line, || {}).map(Stream)
 }
 
+/// `stream`, run in a child process (`zorui.exe --bridge <name> ...`) instead of a thread. A command that loads big native
+/// models (the wake word's onnxruntime and Parakeet) then gives all of its memory back to Windows when it ends, instead of
+/// leaving this process's heap fragmented. Dropping the Stream kills the child; the child exits on its own if this process
+/// dies (ZORUI_PARENT, see `bridge::cli`).
+pub fn stream_child(name: &str, args: &[&str], on_line: impl Fn(&str) + Send + 'static) -> Option<Stream> {
+    use std::io::BufRead;
+    let exe = match std::env::current_exe() { Ok(e) => e, Err(e) => { crate::log::line(&format!("bridge {name}: can't find zorui.exe to run it in a child process ({e})")); return None } };
+    let mut c = crate::bridge::common::hidden(exe);
+    c.arg("--bridge").arg(name).args(args).env("ZORUI_PARENT", std::process::id().to_string())
+        .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
+    let mut child = match c.spawn() { Ok(c) => c, Err(e) => { crate::log::line(&format!("bridge {name}: child process failed to start ({e})")); return None } };
+    let Some(out) = child.stdout.take() else { let _ = child.kill(); crate::log::line(&format!("bridge {name}: child process has no output pipe, stopped it")); return None };
+    crate::log::line(&format!("bridge {name}: started in child process {}", child.id()));
+    std::thread::spawn(move || { for l in std::io::BufReader::new(out).lines().map_while(Result::ok) { on_line(&l); } });
+    let (stop, name) = (Arc::new(AtomicBool::new(false)), name.to_string());
+    let flag = stop.clone();
+    std::thread::spawn(move || loop {
+        if flag.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            crate::log::line(&format!("bridge {name}: stopped child process {}", child.id()));
+            return;
+        }
+        match child.try_wait() {
+            Ok(Some(s)) => { crate::log::line(&format!("bridge {name}: child process {} ended on its own ({s})", child.id())); return; }
+            Err(e) => { crate::log::line(&format!("bridge {name}: lost track of child process {} ({e})", child.id())); return; }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(200)),
+        }
+    });
+    Some(Stream(stop))
+}
+
 /// `stream` for commands that read a JSON conversation (ai-chat): `on_exit` runs once the command ends.
 pub fn stream_stdin(cfg: &Config, name: &str, args: &[&str], stdin: &str, on_line: impl Fn(&str) + Send + Sync + 'static, on_exit: impl FnOnce() + Send + 'static) -> Option<Stream> {
     crate::bridge::stream(cfg, name, args, stdin, on_line, on_exit).map(Stream)

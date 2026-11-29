@@ -34,16 +34,7 @@ static HWNDS: [AtomicIsize; 2] = [AtomicIsize::new(0), AtomicIsize::new(0)];
 /// Slot of the primary buddy, from config buddies.primary.
 static PRIMARY: AtomicUsize = AtomicUsize::new(0);
 static ON: AtomicBool = AtomicBool::new(false);
-/// config.json "native": {"gojoVoice": true} turns his spoken voice on; off by default.
-static TALK: AtomicBool = AtomicBool::new(false);
-
-/// Says `s` as Buddy `slot`'s voice through the Voice API (src/voice): the provider, its voice and the queue
-/// are chosen there, so this file names no provider. Off unless "native": {"gojoVoice": true}.
-fn speak(slot: usize, s: &str) {
-    // Live mode in the buddy chat speaks the answer as it streams; the bubble saying it too would say it twice
-    if !TALK.load(Ordering::Relaxed) || crate::buddy_chat::live_on() { return; }
-    crate::voice::speak(slot, s, crate::voice::queue::Priority::Reply);
-}
+// The buddies' bubbles are text only: no answer or idle line is spoken. Only the chat's Live mode talks (buddy_chat.rs).
 
 /// True while Gojo is turned on; the Claude usage poll only runs then.
 pub fn on() -> bool { ON.load(Ordering::Relaxed) }
@@ -194,7 +185,6 @@ fn cut(s: &str, n: usize) -> String {
 pub fn sync(app: &mut App) {
     let wants = [app.cx.native("gojo"), app.cx.native("buddyB") || app.cx.cfg.bool("buddies.b.on")];
     ON.store(wants.iter().any(|&w| w), Ordering::Relaxed);
-    TALK.store(app.cx.cfg.bool("native.gojoVoice"), Ordering::Relaxed);
     crate::voice::configure(app.cx.cfg.get("voice"), app.cx.cfg.str("buddies.a.character"), app.cx.cfg.str("buddies.b.character"));
     BAR_EDGE.store(app.cx.bar_edge() as u8, Ordering::Relaxed);
     PRIMARY.store((app.cx.cfg.str("buddies.primary") == "b") as usize, Ordering::Relaxed);
@@ -592,7 +582,6 @@ impl Gojo {
         if h != 0 {
             unsafe { let _ = SetWindowPos(HWND(h as *mut _), HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
         }
-        speak(self.slot, s);
     }
     fn talking(&self) -> bool { self.bubble.as_ref().is_some_and(|b| b.1 > self.t) }
     fn line(&self) -> f32 {
@@ -752,7 +741,7 @@ impl Gojo {
         self.watch_break(idle_s, dt);
         // what you asked the primary buddy to do (assist.rs) answers in his bubble
         if self.leads() {
-            // the answer as it is typed out shows in the bubble; the final line after it is the one that is spoken
+            // the answer as it is typed out shows in the bubble, then the final line
             if let Some(l) = assist::take_live() { self.bubble = Some((l, self.t + 30.0)); self.hold_bubble(); }
             if let Some((l, secs)) = assist::next_line() {
                 if self.mode == Mode::Sleep { self.mode = Mode::Stand; self.wait = 3.0; }

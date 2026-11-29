@@ -160,12 +160,12 @@ impl Transcript {
                         Lay::Note { .. } => {
                             let b = R::new(view.x + (cw - w) / 2.0, y, *w, *h);
                             c.rect(b, h / 2.0, t.c("surfaceContainerLow"));
-                            c.para(&m.text, R::new(b.x + 12.0, b.y + 5.0, b.w - 24.0, b.h - 10.0), txt(11.5, 400), t.c("onSurfaceVariant"), Align::Center);
+                            c.selectable(|c| c.para(&m.text, R::new(b.x + 12.0, b.y + 5.0, b.w - 24.0, b.h - 10.0), txt(11.5, 400), t.c("onSurfaceVariant"), Align::Center));
                         }
                         Lay::User { .. } => {
                             let b = R::new(view.x + cw - w, y, *w, *h);
                             bubble(c, b, t.c("primary"), true);
-                            c.para(&m.text, R::new(b.x + BUBBLE_X, b.y + BUBBLE_Y, b.w - 2.0 * BUBBLE_X, b.h - 2.0 * BUBBLE_Y), txt(13.5, 400), t.c("onPrimary"), Align::Left);
+                            c.selectable(|c| c.para(&m.text, R::new(b.x + BUBBLE_X, b.y + BUBBLE_Y, b.w - 2.0 * BUBBLE_X, b.h - 2.0 * BUBBLE_Y), txt(13.5, 400), t.c("onPrimary"), Align::Left));
                         }
                         Lay::Asst { laid, .. } => {
                             let b = R::new(view.x + 2.0, y, *w, *h);

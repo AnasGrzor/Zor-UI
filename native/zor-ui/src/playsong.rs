@@ -3,19 +3,26 @@
 //! last a new YouTube tab. A route counts only when a media session starts playing something new; otherwise the next one
 //! is tried, and if all fail the answer says what was tried. Windows are found and pressed through UI Automation, and keys go
 //! to whatever is in front, so every step checks its result first (see `webchat`).
+//!
+//! The Spotify app plays in the background: it stays minimized or in the tray (`spotify_app_route`). Its buttons answer UI Automation
+//! while it is minimized or hidden, so only the search link shows it, and it is made transparent for that and put back at once.
 
 use crate::{assist, media::{self, Media}, util, webchat};
 use windows::{
     core::{Interface, VARIANT},
     Win32::{
-        Foundation::{CloseHandle, BOOL, HWND, LPARAM},
+        Foundation::{CloseHandle, BOOL, COLORREF, HWND, LPARAM},
         System::{
             Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED},
             Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION},
         },
         UI::{
             Accessibility::*,
-            WindowsAndMessaging::{EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible},
+            WindowsAndMessaging::{
+                EnumWindows, GetClassNameW, GetForegroundWindow, GetLayeredWindowAttributes, GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId,
+                IsIconic, IsWindowVisible, SetLayeredWindowAttributes, SetWindowLongPtrW, ShowWindow, GWL_EXSTYLE, LWA_ALPHA, SHOW_WINDOW_CMD, SW_HIDE,
+                SW_SHOWMINNOACTIVE, WS_EX_LAYERED,
+            },
         },
     },
 };
@@ -141,9 +148,7 @@ fn press_first_play(window: HWND, secs: u64) -> Result<String, String> {
     let end = std::time::Instant::now() + std::time::Duration::from_secs(secs);
     loop {
         let found = play_buttons(&uia, window);
-        // the player bar is the bottom 15% of the window
-        let bar_top = unsafe { uia.ElementFromHandle(window).and_then(|w| w.CurrentBoundingRectangle()) }.map_or(i32::MAX, |r| r.top + (r.bottom - r.top) * 85 / 100);
-        if let Some(i) = pick_play(&found.iter().map(|b| (b.0, b.1, b.2.clone())).collect::<Vec<_>>(), bar_top) {
+        if let Some(i) = pick_play(&found.iter().map(|b| (b.0, b.1, b.2.clone())).collect::<Vec<_>>(), bar_top(&uia, window)) {
             let (_, _, name, el) = &found[i];
             let pressed = unsafe { el.GetCurrentPattern(UIA_InvokePatternId) }.ok().and_then(|p| p.cast::<IUIAutomationInvokePattern>().ok()).is_some_and(|p| unsafe { p.Invoke() }.is_ok());
             crate::log::line(&format!("play: pressed {name:?} (invoked: {pressed})"));
@@ -166,32 +171,43 @@ pub fn took(pre: &Option<(bool, String)>, now: &(bool, String)) -> bool {
     now.0 && pre.as_ref().is_none_or(|p| !p.0 || p.1 != now.1)
 }
 
+/// Every element of control type `t` in `window`.
+fn by_type(uia: &IUIAutomation, window: HWND, t: UIA_CONTROLTYPE_ID) -> Vec<IUIAutomationElement> {
+    let mut v = vec![];
+    let _ = (|| -> windows::core::Result<()> {
+        unsafe {
+            let cond = uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(t.0))?;
+            let all = uia.ElementFromHandle(window)?.FindAll(TreeScope_Descendants, &cond)?;
+            for i in 0..all.Length()? { v.push(all.GetElement(i)?); }
+        }
+        Ok(())
+    })();
+    v
+}
+
+fn name_of(e: &IUIAutomationElement) -> String { unsafe { e.CurrentName() }.map(|n| n.to_string()).unwrap_or_default() }
+
+/// Top of the player bar along the bottom: Spotify's "Now playing bar" group, else the bottom 15% of the window. The group comes
+/// first because a minimized or hidden window has an empty rectangle, while its page keeps the layout it had when last shown.
+fn bar_top(uia: &IUIAutomation, window: HWND) -> i32 {
+    let group = by_type(uia, window, UIA_GroupControlTypeId).into_iter().find(|g| name_of(g) == "Now playing bar")
+        .and_then(|g| unsafe { g.CurrentBoundingRectangle() }.ok()).filter(|r| r.bottom > r.top);
+    group.map(|r| r.top).or_else(|| unsafe { uia.ElementFromHandle(window).and_then(|w| w.CurrentBoundingRectangle()) }.ok()
+        .filter(|r| r.bottom > r.top).map(|r| r.top + (r.bottom - r.top) * 85 / 100)).unwrap_or(i32::MAX)
+}
+
 /// (is it playing, the track) from the Spotify page or app in `window`; None when there is no player bar.
 fn spotify_state(uia: &IUIAutomation, window: HWND) -> Option<(bool, String)> {
-    let by_type = |t: UIA_CONTROLTYPE_ID| -> Vec<IUIAutomationElement> {
-        let mut v = vec![];
-        let _ = (|| -> windows::core::Result<()> {
-            unsafe {
-                let cond = uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(t.0))?;
-                let all = uia.ElementFromHandle(window)?.FindAll(TreeScope_Descendants, &cond)?;
-                for i in 0..all.Length()? { v.push(all.GetElement(i)?); }
-            }
-            Ok(())
-        })();
-        v
-    };
-    let name = |e: &IUIAutomationElement| unsafe { e.CurrentName() }.map(|n| n.to_string()).unwrap_or_default();
-    let track = track_from(&by_type(UIA_GroupControlTypeId).iter().map(name).collect::<Vec<_>>())?;
-    let r = unsafe { uia.ElementFromHandle(window).and_then(|w| w.CurrentBoundingRectangle()) }.ok()?;
-    let bar_top = r.top + (r.bottom - r.top) * 85 / 100;
-    let playing = by_type(UIA_ButtonControlTypeId).iter().any(|b| name(b) == "Pause" && unsafe { b.CurrentBoundingRectangle() }.is_ok_and(|r| r.top >= bar_top));
+    let track = track_from(&by_type(uia, window, UIA_GroupControlTypeId).iter().map(name_of).collect::<Vec<_>>())?;
+    let bar_top = bar_top(uia, window);
+    let playing = by_type(uia, window, UIA_ButtonControlTypeId).iter().any(|b| name_of(b) == "Pause" && unsafe { b.CurrentBoundingRectangle() }.is_ok_and(|r| r.top >= bar_top));
     Some((playing, track))
 }
 
 /// Presses the first result's Play on the Spotify page or app in `window` and waits for the player bar to show it playing, and
 /// returns the track. Spotify's player ignores a press until the page has loaded, so a press that starts nothing is repeated, up to
-/// three times; a repeat finds no plain "Play" once the first took, so it can't pause what it started.
-fn press_until_playing(window: HWND) -> Result<String, String> {
+/// three times; a repeat finds no plain "Play" once the first took, so it can't pause what it started. `pressed` runs after each press.
+fn press_until_playing(window: HWND, pressed: impl Fn()) -> Result<String, String> {
     let uia = uia().ok_or("I can't use UI Automation")?;
     let pre = spotify_state(&uia, window);
     for attempt in 0..3 {
@@ -199,6 +215,7 @@ fn press_until_playing(window: HWND) -> Result<String, String> {
             // no Play to press because the top result is already the thing playing
             return match &pre { Some((true, t)) => Ok(t.clone()), _ => Err(e) };
         }
+        pressed();
         let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while std::time::Instant::now() < end {
             if let Some(now) = spotify_state(&uia, window).filter(|n| took(&pre, n)) {
@@ -224,7 +241,7 @@ pub fn resume_spotify_tab() -> Result<String, String> {
     let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         if let Some(said) = playing(&uia) { return Ok(said); }
-        let bar_top = unsafe { uia.ElementFromHandle(window).and_then(|w| w.CurrentBoundingRectangle()) }.map_or(i32::MAX, |r| r.top + (r.bottom - r.top) * 85 / 100);
+        let bar_top = bar_top(&uia, window);
         if let Some((_, _, _, el)) = play_buttons(&uia, window).into_iter().find(|b| b.2.trim().eq_ignore_ascii_case("play") && b.0 >= bar_top) {
             let pressed = unsafe { el.GetCurrentPattern(UIA_InvokePatternId) }.ok().and_then(|p| p.cast::<IUIAutomationInvokePattern>().ok()).is_some_and(|p| unsafe { p.Invoke() }.is_ok());
             crate::log::line(&format!("resume: pressed the Spotify tab's Play (invoked: {pressed})"));
@@ -251,14 +268,15 @@ pub(crate) fn exe_name(pid: u32) -> Option<String> {
     }
 }
 
-/// The Spotify app's main window: visible, titled, owned by spotify.exe.
+/// The Spotify app's main window: titled, owned by spotify.exe, shown or hidden in the tray (it has only one titled
+/// Chrome_WidgetWin_1 window, so a hidden one is still the right one).
 fn spotify_window() -> Option<HWND> {
     unsafe extern "system" fn each(h: HWND, l: LPARAM) -> BOOL {
         let out = &mut *(l.0 as *mut Option<HWND>);
         let (mut pid, mut class, mut title) = (0u32, [0u16; 64], [0u16; 8]);
         GetWindowThreadProcessId(h, Some(&mut pid));
         let (n, t) = (GetClassNameW(h, &mut class).max(0) as usize, GetWindowTextW(h, &mut title));
-        if out.is_none() && t > 0 && IsWindowVisible(h).as_bool() && String::from_utf16_lossy(&class[..n]) == "Chrome_WidgetWin_1" && exe_name(pid).as_deref() == Some("spotify.exe") { *out = Some(h); }
+        if out.is_none() && t > 0 && String::from_utf16_lossy(&class[..n]) == "Chrome_WidgetWin_1" && exe_name(pid).as_deref() == Some("spotify.exe") { *out = Some(h); }
         BOOL(1)
     }
     let mut found: Option<HWND> = None;
@@ -269,16 +287,160 @@ fn spotify_window() -> Option<HWND> {
 /// Spotify is running: it has a media session (its id names it), or a window.
 fn spotify_running() -> bool { media::sessions().iter().any(|m| m.id.to_lowercase().contains("spotify")) || spotify_window().is_some() }
 
+/// How the Spotify window was before the search link, which shows it and takes the focus.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Was { Front, Behind, Minimized, Hidden, NotRunning }
+
+fn was_of(window: Option<HWND>, front: HWND) -> Was {
+    match window {
+        None => Was::NotRunning,
+        Some(w) if w == front => Was::Front,
+        Some(w) if !unsafe { IsWindowVisible(w) }.as_bool() => Was::Hidden,
+        Some(w) if unsafe { IsIconic(w) }.as_bool() => Was::Minimized,
+        Some(_) => Was::Behind,
+    }
+}
+
+/// How to put the window back once the link has shown it: hidden in the tray again, minimized (also for a Spotify the link just
+/// started), or left as it is (it was in front, or open behind your window, which gets the focus back and covers it again).
+pub fn put_back(was: Was) -> Option<SHOW_WINDOW_CMD> {
+    match was {
+        Was::Hidden => Some(SW_HIDE),
+        Was::Minimized | Was::NotRunning => Some(SW_SHOWMINNOACTIVE),
+        Was::Front | Was::Behind => None,
+    }
+}
+
+/// Is the window where `put_back` wants it? (Behind: not in front.)
+fn is_back(window: HWND, was: Was) -> bool {
+    unsafe {
+        match was {
+            Was::Hidden => !IsWindowVisible(window).as_bool(),
+            Was::Minimized | Was::NotRunning => IsIconic(window).as_bool(),
+            Was::Behind => GetForegroundWindow() != window,
+            Was::Front => true,
+        }
+    }
+}
+
+/// Does the search box show `query`? Spotify writes it as it was in the link ("hans+zimmer", "hans%20zimmer"), so only the letters
+/// and digits are compared.
+pub fn search_shows(value: &str, query: &str) -> bool {
+    let norm = |s: &str| s.replace("%20", " ").chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+    let q = norm(query);
+    !q.is_empty() && norm(value) == q
+}
+
+/// The text in Spotify's search box, None without one (another page, another language).
+fn search_value(uia: &IUIAutomation, window: HWND) -> Option<String> {
+    let bx = by_type(uia, window, UIA_ComboBoxControlTypeId).into_iter().find(|e| name_of(e) == "What do you want to play?")?;
+    let p = unsafe { bx.GetCurrentPattern(UIA_ValuePatternId) }.ok()?.cast::<IUIAutomationValuePattern>().ok()?;
+    unsafe { p.CurrentValue() }.ok().map(|v| v.to_string())
+}
+
+/// Makes another app's window fully transparent until dropped, then gives it back its own style and opacity.
+struct Veil { window: HWND, style: isize, alpha: Option<u8> }
+
+impl Veil {
+    fn on(window: HWND) -> Veil {
+        unsafe {
+            let style = GetWindowLongPtrW(window, GWL_EXSTYLE);
+            let mut a = 255u8;
+            let alpha = (style & WS_EX_LAYERED.0 as isize != 0 && GetLayeredWindowAttributes(window, None, Some(&mut a), None).is_ok()).then_some(a);
+            SetWindowLongPtrW(window, GWL_EXSTYLE, style | WS_EX_LAYERED.0 as isize);
+            if SetLayeredWindowAttributes(window, COLORREF(0), 0, LWA_ALPHA).is_err() { crate::log::line("play: couldn't make the Spotify window transparent, it may flash"); }
+            Veil { window, style, alpha }
+        }
+    }
+}
+
+impl Drop for Veil {
+    fn drop(&mut self) {
+        unsafe {
+            match self.alpha {
+                Some(a) => { let _ = SetLayeredWindowAttributes(self.window, COLORREF(0), a, LWA_ALPHA); }
+                None => { SetWindowLongPtrW(self.window, GWL_EXSTYLE, self.style); }
+            }
+        }
+    }
+}
+
+/// Does a spotify.exe window have the keyboard? Pressing Play hands it to Spotify's hidden 0x0 helper window, not the main one.
+fn spotify_has_focus() -> bool {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid)); }
+    pid != 0 && exe_name(pid).as_deref() == Some("spotify.exe")
+}
+
+/// Gives the keyboard back to `front` (the window you were in) when Spotify took it. `when` goes to the log.
+fn focus_back(front: HWND, when: &str) {
+    if front.is_invalid() || !spotify_has_focus() { return; }
+    let ok = webchat::bring_to_front(front);
+    crate::log::line(&format!("play: Spotify took the focus {when}; {}", if ok { "gave it back to your window" } else { "couldn't give it back to your window" }));
+}
+
+/// The names of the result Play buttons Spotify shows, to tell when a new search has replaced them.
+fn result_names(uia: &IUIAutomation, window: HWND) -> Vec<String> { play_buttons(uia, window).into_iter().map(|b| b.2).filter(|n| n.trim() != "Play").collect() }
+
 fn spotify_app_route(query: &str) -> Result<String, String> {
+    let ms = |n| std::time::Duration::from_millis(n);
+    let front = unsafe { GetForegroundWindow() };
+    let old = spotify_window();
+    let was = was_of(old, front);
+    crate::log::line(&format!("play: Spotify app was {was:?}; searching {query:?} with it kept in the background"));
+    let names_before = old.zip(uia()).map(|(w, u)| result_names(&u, w)).unwrap_or_default();
+    // in front already: you are looking at it, so nothing is hidden or handed back
+    let mut veil = old.filter(|_| was != Was::Front).map(Veil::on);
     if !crate::bridge::sys::shell_open(&format!("spotify:search:{}", util::url_encode(query))) { return Err("Windows couldn't open Spotify".into()); }
-    let end = std::time::Instant::now() + std::time::Duration::from_secs(12);
+    let start = std::time::Instant::now();
     let window = loop {
         if let Some(w) = spotify_window() { break w; }
-        if std::time::Instant::now() >= end { return Err("Spotify didn't open a window".into()); }
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        if start.elapsed() > ms(12_000) { return Err("Spotify didn't open a window".into()); }
+        std::thread::sleep(ms(100));
     };
-    if !webchat::bring_to_front(window) { return Err("I can't bring Spotify to the front".into()); }
-    press_until_playing(window).map(|t| format!("Playing {t} on Spotify."))
+    if veil.is_none() && was == Was::NotRunning { veil = Some(Veil::on(window)); }
+    if was != Was::Front {
+        // the link restores and focuses the window a moment after it opens (0.75 s measured); wait for that, then undo it
+        let popped = |w| unsafe { GetForegroundWindow() == w || (IsWindowVisible(w).as_bool() && !IsIconic(w).as_bool() && was != Was::Behind) };
+        let wait = std::time::Instant::now();
+        while !popped(window) && wait.elapsed() < ms(4000) { std::thread::sleep(ms(50)); }
+        crate::log::line(&format!("play: Spotify {} after {} ms", if popped(window) { "came up" } else { "didn't come up" }, start.elapsed().as_millis()));
+        // a second raise can follow the first, so it is checked a few times
+        for round in 0..4 {
+            if !is_back(window, was) || round == 0 {
+                if let Some(cmd) = put_back(was) { let _ = unsafe { ShowWindow(window, cmd) }; }
+                focus_back(front, "when the search link showed it");
+            }
+            std::thread::sleep(ms(250));
+        }
+        crate::log::line(&format!("play: Spotify put back ({was:?}): {}", if is_back(window, was) { "done" } else { "it is still showing" }));
+    }
+    drop(veil);
+    // the page changes after the link: wait for the new search so the old results' Play isn't pressed. The search box can keep old
+    // text (Spotify ignores a value set from outside), so new result buttons count too.
+    if let Some(uia) = uia() {
+        let wait = std::time::Instant::now();
+        let new_page = |uia: &IUIAutomation| -> Option<&'static str> {
+            if search_value(uia, window).is_some_and(|v| search_shows(&v, query)) { return Some("the search box shows it"); }
+            let now = result_names(uia, window);
+            (!now.is_empty() && now != names_before).then_some("new results")
+        };
+        let mut why = None;
+        while wait.elapsed() < ms(6000) {
+            why = new_page(&uia);
+            if why.is_some() { break; }
+            std::thread::sleep(ms(250));
+        }
+        match why {
+            Some(w) => crate::log::line(&format!("play: Spotify shows the search after {} ms ({w})", start.elapsed().as_millis())),
+            None => crate::log::line(&format!("play: no sign of the new search for {query:?} after 6 s (search box {:?}); pressing Play anyway", search_value(&uia, window))),
+        }
+    }
+    // the press hands the focus to Spotify a moment later, so it is checked right after each press and once more at the end
+    let back = || if was != Was::Front { std::thread::sleep(ms(300)); focus_back(front, "when Play was pressed"); };
+    let r = press_until_playing(window, back).map(|t| format!("Playing {t} on Spotify."));
+    back();
+    r
 }
 
 fn window_title(h: HWND) -> String {
@@ -297,7 +459,7 @@ fn browser_route(url: &str, host: &str, pick: impl Fn(&[(String, bool)]) -> Opti
         webchat::pause(2500); // the page has to load before its player takes a press
         let window = unsafe { GetForegroundWindow() };
         crate::log::line(&format!("spotify window title: {:?}", window_title(window)));
-        press_until_playing(window)?;
+        press_until_playing(window, || {})?;
         // success is a new track in the media session, not the button's label (the label can be stale)
         return verify(before, 10).map(|m| format!("Playing {} on Spotify.", now_playing(&m)))
             .ok_or_else(|| "Spotify didn't start a new track (not signed in, or nothing to play)".into());
@@ -434,6 +596,24 @@ mod tests {
         assert!(!took(&playing, &now(true, "Old by A")), "still the same track: the press did nothing");
         assert!(!took(&idle, &now(false, "New by B")), "a track that is loaded but paused");
         assert!(took(&None, &now(true, "X by Y")), "no bar before");
+    }
+
+    #[test]
+    fn spotify_goes_back_where_it_was() {
+        assert_eq!(put_back(Was::Hidden), Some(SW_HIDE), "in the tray stays in the tray");
+        assert_eq!(put_back(Was::Minimized), Some(SW_SHOWMINNOACTIVE));
+        assert_eq!(put_back(Was::NotRunning), Some(SW_SHOWMINNOACTIVE), "a Spotify the link started is minimized");
+        assert_eq!(put_back(Was::Behind), None, "your window takes the focus back and covers it");
+        assert_eq!(put_back(Was::Front), None, "you were looking at it");
+    }
+
+    #[test]
+    fn the_search_box_is_matched_on_letters_and_digits() {
+        assert!(search_shows("hans+zimmer", "Hans Zimmer"));
+        assert!(search_shows("hans%20zimmer", "hans zimmer"));
+        assert!(search_shows("starboy the weeknd", "Starboy - The Weeknd"));
+        assert!(!search_shows("hans+zimmer", "starboy"), "the old search is still showing");
+        assert!(!search_shows("", ""), "an empty query never matches");
     }
 
     #[test]

@@ -159,9 +159,138 @@ pub fn mb(bytes: u64) -> String {
     if bytes >= 1 << 20 { format!("{:.1} MB", bytes as f64 / (1 << 20) as f64) } else { format!("{} KB", bytes >> 10) }
 }
 
+// The Rust heap counter. It wraps the system allocator so the log can say how much of the private bytes is Rust's own
+// heap and which part keeps it. Per-thread counts live in a static array indexed by thread id, not a thread_local!, which
+// may allocate on first use and so recurse into the allocator.
+use std::sync::atomic::{AtomicIsize, Ordering::Relaxed};
+
+pub struct Counting;
+#[global_allocator]
+static ALLOC: Counting = Counting;
+
+static LIVE: AtomicIsize = AtomicIsize::new(0);
+static PEAK: AtomicIsize = AtomicIsize::new(0);
+const SLOTS: usize = 4096;
+/// Per thread (by id; two threads can share a slot, rarely): bytes allocated minus bytes freed, and the most that was.
+static MINE: [AtomicIsize; SLOTS] = [const { AtomicIsize::new(0) }; SLOTS];
+static MINE_PEAK: [AtomicIsize; SLOTS] = [const { AtomicIsize::new(0) }; SLOTS];
+
+fn slot() -> usize { (unsafe { windows::Win32::System::Threading::GetCurrentThreadId() } as usize / 4) % SLOTS }
+
+fn count(n: isize) {
+    PEAK.fetch_max(LIVE.fetch_add(n, Relaxed) + n, Relaxed);
+    let s = slot();
+    MINE_PEAK[s].fetch_max(MINE[s].fetch_add(n, Relaxed) + n, Relaxed);
+}
+
+unsafe impl std::alloc::GlobalAlloc for Counting {
+    unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
+        let p = std::alloc::System.alloc(l);
+        if !p.is_null() { count(l.size() as isize) }
+        p
+    }
+    unsafe fn alloc_zeroed(&self, l: std::alloc::Layout) -> *mut u8 {
+        let p = std::alloc::System.alloc_zeroed(l);
+        if !p.is_null() { count(l.size() as isize) }
+        p
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
+        std::alloc::System.dealloc(p, l);
+        count(-(l.size() as isize))
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, n: usize) -> *mut u8 {
+        let q = std::alloc::System.realloc(p, l, n);
+        if !q.is_null() { count(n as isize - l.size() as isize) }
+        q
+    }
+}
+
+/// Runs `f` and returns what this thread kept (allocated minus freed, the returned value included) and the most it held
+/// above the start, in bytes. Nested calls keep the outer peak.
+pub fn measure<T>(f: impl FnOnce() -> T) -> (T, isize, isize) {
+    let s = slot();
+    let (before, outer_peak) = (MINE[s].load(Relaxed), MINE_PEAK[s].load(Relaxed));
+    MINE_PEAK[s].store(before, Relaxed);
+    let out = f();
+    let (now, peak) = (MINE[s].load(Relaxed), MINE_PEAK[s].load(Relaxed));
+    MINE_PEAK[s].store(peak.max(outer_peak), Relaxed);
+    (out, now - before, peak - before)
+}
+
+/// Part -> Rust heap bytes its measured runs kept, summed (a part's memory freed by another part counts against that one).
+static KEPT: Mutex<Option<HashMap<String, isize>>> = Mutex::new(None);
+/// Slot -> thread name, for the heap summary.
+static THREADS: Mutex<Option<HashMap<usize, String>>> = Mutex::new(None);
+
+pub fn kept(part: &str, bytes: isize) {
+    if bytes == 0 { return; }
+    let mut g = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    let m = g.get_or_insert_with(HashMap::new);
+    match m.get_mut(part) { Some(v) => *v += bytes, None => { m.insert(part.to_string(), bytes); } }
+}
+
+/// Names the calling thread in the heap summary.
+pub fn name_thread(name: &str) {
+    THREADS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(slot(), name.to_string());
+}
+
+/// (live, peak) bytes of the Rust heap.
+pub fn heap() -> (isize, isize) { (LIVE.load(Relaxed), PEAK.load(Relaxed)) }
+
+/// Every Windows heap of this process (Rust's, the C runtime's and the libraries'): (bytes in use, bytes committed),
+/// largest first. Committed minus in use is free space the heap holds on to.
+pub fn win_heaps() -> Vec<(u64, u64)> {
+    use windows::Win32::System::Memory::{GetProcessHeaps, HeapSummary, HEAP_SUMMARY};
+    let mut hs = vec![HANDLE::default(); 256];
+    let n = unsafe { GetProcessHeaps(&mut hs) } as usize;
+    let mut v: Vec<(u64, u64)> = hs[..n.min(hs.len())].iter().filter_map(|&h| {
+        let mut s = HEAP_SUMMARY { cb: size_of::<HEAP_SUMMARY>() as u32, ..Default::default() };
+        unsafe { HeapSummary(h, 0, &mut s) }.ok().ok().map(|_| (s.cbAllocated as u64, s.cbCommitted as u64))
+    }).collect();
+    v.sort_by_key(|h| std::cmp::Reverse(h.1));
+    v
+}
+
+static LOGGED: Mutex<(isize, u64)> = Mutex::new((0, 0));
+
+/// Writes one zorui.log line on where the private bytes are, when the Rust heap moved by 1 MB or the private bytes by
+/// 2 MB since the last line.
+pub fn log_heap() {
+    let (live, peak) = heap();
+    let private = read(unsafe { GetCurrentProcess() }).map_or(0, |r| r.2);
+    {
+        let mut last = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
+        if (live - last.0).abs() < 1 << 20 && private.abs_diff(last.1) < 2 << 20 { return; }
+        *last = (live, private);
+    }
+    let top = |mut v: Vec<(String, isize)>| -> String {
+        v.sort_by_key(|(_, b)| std::cmp::Reverse(*b));
+        v.iter().take(8).filter(|(_, b)| *b >= 256 << 10).map(|(n, b)| format!("{n} {}", mb(*b as u64))).collect::<Vec<_>>().join(", ")
+    };
+    let parts = top(KEPT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|m| m.iter().map(|(k, v)| (k.clone(), *v)).collect()).unwrap_or_default());
+    let threads = top(THREADS.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        .map(|m| m.iter().map(|(s, n)| (n.clone(), MINE[*s].load(Relaxed))).collect()).unwrap_or_default());
+    let heaps = win_heaps();
+    let (used, committed) = heaps.iter().fold((0, 0), |a, h| (a.0 + h.0, a.1 + h.1));
+    let big = heaps.iter().take(3).map(|h| format!("{} used of {}", mb(h.0), mb(h.1))).collect::<Vec<_>>().join(", ");
+    crate::log::line(&format!("mem: private {}, Rust heap {} live (peak {}); {} Windows heaps hold {} in use of {} committed (largest: {big}); {} is outside the heaps (thread stacks, bitmaps, libraries' own memory); kept by part: {}; by thread: {}",
+        mb(private), mb(live.max(0) as u64), mb(peak.max(0) as u64), heaps.len(), mb(used), mb(committed), mb(private.saturating_sub(committed)),
+        if parts.is_empty() { "none over 256 KB" } else { &parts }, if threads.is_empty() { "none over 256 KB" } else { &threads }));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn measure_counts_what_a_run_keeps_and_its_peak() {
+        let (v, kept, peak) = measure(|| { drop(vec![1u8; 1 << 20]); vec![1u8; 4096] });
+        assert!((4096..1 << 20).contains(&kept), "kept {kept}: the returned 4 KB, not the dropped 1 MB");
+        assert!(peak >= 1 << 20, "peak {peak} saw the 1 MB");
+        drop(v);
+        let (_, outer_kept, outer_peak) = measure(|| { let _inner = measure(|| vec![0u8; 8]); drop(vec![1u8; 2 << 20]); });
+        assert!(outer_peak >= 2 << 20 && outer_kept < 1 << 20, "outer run keeps its own peak around a nested one");
+    }
 
     #[test]
     fn desk_cards_are_one_part() {

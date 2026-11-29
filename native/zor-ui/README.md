@@ -27,6 +27,8 @@ For automatic receiving, enable Quick Save in LocalSend on the phone, or favorit
 | Dock, visualizer | `"dock"`, `"visualizer"` | both (each also has its own on/off switch in Settings) |
 | Theme | `"theme": true` | wallpaper and color changes (`src/bridge/theme.rs`) |
 
+The dock supplements GlazeWM's windows with visible Windows app windows, so games and apps excluded by GlazeWM's `ignore` rules still appear. It filters out tool windows, owned helper windows and cloaked windows. Discovery runs in the background. Dock clicks, previews and window-menu actions use Windows directly for these additional windows; managed windows keep GlazeWM workspace switching.
+
 ## Helper commands (`src/bridge`)
 
 `sys` (config, night light, mixer, dock icons), `web` (secrets, translate, booru, AI chat, presets), `football`,

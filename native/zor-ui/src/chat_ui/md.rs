@@ -90,7 +90,8 @@ pub fn inline(s: &str) -> Vec<Span> {
 pub enum Col { Fg, Muted, Primary }
 
 pub enum Op {
-    Word { x: f32, y: f32, w: f32, h: f32, s: String, size: f32, weight: u16, col: Col, link: Option<usize> },
+    /// `sep`: what goes before this word when copied (" " or "" inside a block; None starts a new line).
+    Word { x: f32, y: f32, w: f32, h: f32, s: String, size: f32, weight: u16, col: Col, link: Option<usize>, sep: Option<&'static str> },
     /// Inline code background.
     Pill(R),
     Bar(R),
@@ -124,7 +125,7 @@ pub fn flow(g: &Gfx, spans: &[Span], x0: f32, y0: f32, width: f32, size: f32, we
         gap = t.ends_with(char::is_whitespace);
     }
     let (lh, space) = (size * 1.5, g.measure(" ", txt(size, 400)).0);
-    let (mut x, mut y, mut maxw, mut start) = (0.0f32, 0.0f32, 0.0f32, ops.len());
+    let (mut x, mut y, mut maxw, mut start, first_op) = (0.0f32, 0.0f32, 0.0f32, ops.len(), ops.len());
     let end_line = |ops: &mut Vec<Op>, start: usize, x: f32| {
         if center && x < width {
             for op in &mut ops[start..] { match op { Op::Word { x: ox, .. } => *ox += (width - x) / 2.0, Op::Pill(r) => r.x += (width - x) / 2.0, _ => {} } }
@@ -135,6 +136,8 @@ pub fn flow(g: &Gfx, spans: &[Span], x0: f32, y0: f32, width: f32, size: f32, we
         let pad = if tok.code { 10.0 } else { 0.0 };
         let pieces = if g.measure(&tok.s, f).0 + pad > width { chunks(g, &tok.s, f, width - pad) } else { vec![tok.s.clone()] };
         for (k, piece) in pieces.iter().enumerate() {
+            // a soft wrap is still a space in the copied text; only a new block is a new line
+            let sep = if ops.len() == first_op { None } else if tok.gap && k == 0 { Some(" ") } else { Some("") };
             let w = g.measure(piece, f).0.ceil() + pad;
             let gapw = if tok.gap && k == 0 && x > 0.0 { space } else { 0.0 };
             if x > 0.0 && (x + gapw + w > width || k > 0) {
@@ -143,7 +146,7 @@ pub fn flow(g: &Gfx, spans: &[Span], x0: f32, y0: f32, width: f32, size: f32, we
                 (x, y, start) = (0.0, y + lh, ops.len());
             } else { x += gapw; }
             if tok.code { ops.push(Op::Pill(R::new(x0 + x, y0 + y + (lh - 18.0) / 2.0, w, 18.0))); }
-            ops.push(Op::Word { x: x0 + x + pad / 2.0, y: y0 + y, w: w - pad + 2.0, h: lh, s: piece.clone(), size: tok.size, weight: tok.weight, col: tok.col, link: tok.link });
+            ops.push(Op::Word { x: x0 + x + pad / 2.0, y: y0 + y, w: w - pad + 2.0, h: lh, s: piece.clone(), size: tok.size, weight: tok.weight, col: tok.col, link: tok.link, sep });
             x += w;
         }
     }
@@ -186,8 +189,11 @@ pub fn layout(g: &Gfx, src: &str, width: f32) -> Laid {
                 y += h; l.w = l.w.max(w);
             }
             Block::Item(mark, sp) => {
-                l.ops.push(Op::Word { x: 4.0, y, w: 16.0, h: BODY * 1.5, s: mark, size: BODY, weight: 400, col: Col::Fg, link: None });
+                l.ops.push(Op::Word { x: 4.0, y, w: 16.0, h: BODY * 1.5, s: mark, size: BODY, weight: 400, col: Col::Fg, link: None, sep: None });
+                let at = l.ops.len();
                 let (h, w) = flow(g, &sp, 20.0, y, width - 20.0, BODY, 400, Col::Fg, false, &mut l.ops, &mut l.links);
+                // the item text follows its bullet on the same line
+                if let Some(Op::Word { sep, .. }) = l.ops.get_mut(at) { *sep = Some(" "); }
                 y += h; l.w = l.w.max(w + 20.0);
             }
             Block::Quote(sp) => {
@@ -229,9 +235,10 @@ pub fn draw(c: &mut Canvas, cx: &Ctx, l: &Laid, ox: f32, oy: f32, sink: &mut Sin
         let id = if let Op::Code { code, .. } = op { sink.copies.push(code.clone()); COPY0 + sink.copies.len() as u32 - 1 } else { 0 };
         if oy + top + h < view.0 || oy + top > view.1 { continue; }
         match op {
-            Op::Word { x, y, w, h, s, size, weight, col, link } => {
+            Op::Word { x, y, w, h, s, size, weight, col, link, sep } => {
                 let r = R::new(ox + x, oy + y, *w, *h);
-                c.text(s, r, txt(*size, *weight), colour(cx, *col), Align::Left);
+                c.sep = *sep;
+                c.selectable(|c| c.text(s, r, txt(*size, *weight), colour(cx, *col), Align::Left));
                 if let Some(li) = link {
                     c.hit(r, LINK0 + lbase + *li as u32);
                     c.rect(R::new(r.x, r.y + r.h / 2.0 + size * 0.62, r.w - 2.0, 1.0), 0.5, colour(cx, *col));
@@ -247,7 +254,7 @@ pub fn draw(c: &mut Canvas, cx: &Ctx, l: &Laid, ox: f32, oy: f32, sink: &mut Sin
                 let b = R::new(r.x + r.w - 32.0, r.y + 4.0, 26.0, 26.0);
                 if c.hit(b, id) { c.circle(b.x + 13.0, b.y + 13.0, 13.0, alpha(t.c("onSurface"), 0.08)); }
                 c.icon(if copied == Some(id) { "check" } else { "content_copy" }, b, ico(15.0, false), t.c("onSurface"));
-                c.para(code, R::new(r.x + 12.0, r.y + 44.0, r.w - 24.0, r.h - 54.0), txt(12.0, 400), t.c("onSurface"), Align::Left);
+                c.selectable(|c| c.para(code, R::new(r.x + 12.0, r.y + 44.0, r.w - 24.0, r.h - 54.0), txt(12.0, 400), t.c("onSurface"), Align::Left));
             }
         }
     }
@@ -285,5 +292,16 @@ mod tests {
         // a reply cut off mid code block still renders the code so far
         assert_eq!(parse("text\n```py\nprint(1)"), vec![Block::Para(vec![t("text")]), Block::Code("py".into(), "print(1)".into())]);
         assert_eq!(parse("#nospace"), vec![Block::Para(vec![t("#nospace")])]);
+    }
+
+    #[test]
+    fn copy_separators_rebuild_the_text() {
+        unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED); }
+        let g = Gfx::new(&crate::conf::pack_dir().join(r"assets\fonts"), &std::env::temp_dir()).unwrap();
+        // narrow, so the paragraph soft-wraps: a wrap is still a space, a new block is a new line
+        let l = layout(&g, "Hello **big** world, and `code`!\n- item one", 60.0);
+        let parts: Vec<(Option<&str>, &str)> = l.ops.iter().filter_map(|op| match op { Op::Word { s, sep, .. } => Some((*sep, s.as_str())), _ => None }).collect();
+        assert!(l.ops.iter().filter(|op| matches!(op, Op::Word { .. })).map(|op| if let Op::Word { y, .. } = op { *y } else { 0.0 }).fold(0.0, f32::max) > 30.0, "test text must wrap");
+        assert_eq!(crate::win::join_runs(&parts), "Hello big world, and code!\n\u{2022} item one");
     }
 }

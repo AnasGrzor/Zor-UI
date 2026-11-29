@@ -79,7 +79,7 @@ fn monitors() -> Vec<(i32, i32, i32, i32)> {
 }
 
 /// The screen area (x, y, w, h) as a `sw` x `sh` top-down BGRA picture.
-fn grab(x: i32, y: i32, w: i32, h: i32, sw: i32, sh: i32) -> Option<Vec<u8>> {
+pub(crate) fn grab(x: i32, y: i32, w: i32, h: i32, sw: i32, sh: i32) -> Option<Vec<u8>> {
     unsafe {
         let screen = GetDC(None);
         let dc = CreateCompatibleDC(screen);
@@ -105,6 +105,15 @@ fn grab(x: i32, y: i32, w: i32, h: i32, sw: i32, sh: i32) -> Option<Vec<u8>> {
 
 /// Windows' own JPEG encoder (WIC through WinRT), so no image crate is needed.
 fn jpeg(px: &[u8], w: i32, h: i32) -> Result<Vec<u8>, String> {
+    encode(px, w, h, BitmapEncoder::JpegEncoderId().map_err(|e| format!("screenshot (encoder): {}", e.message()))?)
+}
+
+/// `jpeg` as a PNG, for a picture saved to a file: lossless, so text in it stays sharp.
+pub fn png(px: &[u8], w: i32, h: i32) -> Result<Vec<u8>, String> {
+    encode(px, w, h, BitmapEncoder::PngEncoderId().map_err(|e| format!("screenshot (encoder): {}", e.message()))?)
+}
+
+fn encode(px: &[u8], w: i32, h: i32, id: windows::core::GUID) -> Result<Vec<u8>, String> {
     let e = |what: &'static str| move |er: windows::core::Error| format!("screenshot ({what}): {}", er.message());
     let writer = DataWriter::new().map_err(e("buffer"))?;
     writer.WriteBytes(px).map_err(e("buffer"))?;
@@ -113,7 +122,7 @@ fn jpeg(px: &[u8], w: i32, h: i32) -> Result<Vec<u8>, String> {
     // JPEG has no alpha: the encoder refuses a bitmap that has some
     let bmp = SoftwareBitmap::ConvertWithAlpha(&bmp, BitmapPixelFormat::Bgra8, BitmapAlphaMode::Ignore).map_err(e("convert"))?;
     let stream = InMemoryRandomAccessStream::new().map_err(e("stream"))?;
-    let enc = BitmapEncoder::CreateAsync(BitmapEncoder::JpegEncoderId().map_err(e("encoder"))?, &stream).and_then(|o| o.get()).map_err(e("encoder"))?;
+    let enc = BitmapEncoder::CreateAsync(id, &stream).and_then(|o| o.get()).map_err(e("encoder"))?;
     enc.SetSoftwareBitmap(&bmp).map_err(e("encode"))?;
     enc.FlushAsync().and_then(|o| o.get()).map_err(e("encode"))?;
     let size = stream.Size().map_err(e("read"))? as u32;

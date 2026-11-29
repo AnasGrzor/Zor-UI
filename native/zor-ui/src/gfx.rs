@@ -6,7 +6,7 @@
 //! tiny-skia (which thinks in RGBA) are passed with red and blue swapped.
 
 use std::{cell::RefCell, collections::HashMap, ffi::c_void, path::Path};
-use tiny_skia::{FillRule, Mask, Paint, PathBuilder, PixmapMut, PixmapPaint, Stroke, Transform};
+use tiny_skia::{FillRule, FilterQuality, Mask, Paint, PathBuilder, PixmapMut, PixmapPaint, Stroke, Transform};
 use windows::{
     core::{implement, Interface, IUnknown, HSTRING},
     Win32::{
@@ -452,6 +452,8 @@ enum Surface<'a> { Pix(PixmapMut<'a>), Mask(&'a mut Mask) }
 #[derive(Clone)]
 pub struct TextRun {
     pub text: String,
+    /// What goes before this run when a selection is copied; None is a new line.
+    pub sep: Option<&'static str>,
     pub rect: R,
     visible: R,
     layout: IDWriteTextLayout,
@@ -494,6 +496,8 @@ pub struct Canvas<'a> {
     pub texts: Vec<TextRun>,
     pub selectable: bool,
     pub selection: Option<((usize, usize), (usize, usize))>,
+    /// The copy separator for the next text drawn (see `TextRun::sep`); each text call uses it up.
+    pub sep: Option<&'static str>,
     pub hover: u32,
     pub w: f32,
     pub h: f32,
@@ -503,7 +507,7 @@ impl<'a> Canvas<'a> {
     /// `px`: premultiplied BGRA pixels, `pw` x `ph`. Cleared to transparent.
     pub fn new(g: &'a Gfx, px: &'a mut [u8], pw: u32, ph: u32, scale: f32, hover: u32) -> Option<Canvas<'a>> {
         px.fill(0);
-        Some(Canvas { g, surf: Surface::Pix(PixmapMut::from_bytes(px, pw, ph)?), clip: None, scale, dy: 0.0, hits: vec![], texts: vec![], selectable: true, selection: None, hover,
+        Some(Canvas { g, surf: Surface::Pix(PixmapMut::from_bytes(px, pw, ph)?), clip: None, scale, dy: 0.0, hits: vec![], texts: vec![], selectable: false, selection: None, sep: None, hover,
             w: pw as f32 / scale, h: ph as f32 / scale })
     }
 
@@ -527,6 +531,14 @@ impl<'a> Canvas<'a> {
             if self.clip.is_none() && px.data_mut().len() == pm.data().len() { px.data_mut().copy_from_slice(pm.data()); }
             else { px.draw_pixmap(0, 0, pm.as_ref(), &PixmapPaint::default(), Transform::identity(), self.clip.as_deref()); }
         });
+    }
+
+    /// Text drawn inside `draw` can be selected and copied with the mouse (chat replies, notification bodies).
+    /// Everything else (labels, buttons, setting names) is off by default.
+    pub fn selectable(&mut self, draw: impl FnOnce(&mut Canvas)) {
+        let was = std::mem::replace(&mut self.selectable, true);
+        draw(self);
+        self.selectable = was;
     }
 
     /// A clickable spot; returns true while the pointer is over it (for hover backgrounds).
@@ -600,6 +612,7 @@ impl<'a> Canvas<'a> {
     }
 
     fn record_text(&mut self, s: &str, r: R, f: Font, l: &IDWriteTextLayout) {
+        let sep = self.sep.take();
         if !self.selectable || f.icon || s.is_empty() || !matches!(self.surf, Surface::Pix(_)) { return; }
         let id = self.texts.len();
         if let Some((a, b)) = self.selection {
@@ -619,7 +632,7 @@ impl<'a> Canvas<'a> {
                 }
             }
         }
-        self.texts.push(TextRun { text: s.into(), rect: R::new(r.x, r.y + self.dy, r.w, r.h), visible: r, layout: l.clone(), clip: self.clip.clone(), scale: self.scale });
+        self.texts.push(TextRun { text: s.into(), sep, rect: R::new(r.x, r.y + self.dy, r.w, r.h), visible: r, layout: l.clone(), clip: self.clip.clone(), scale: self.scale });
     }
 
     pub fn icon(&mut self, name: &str, r: R, f: Font, c: Color) { self.text(name, r, f, c, Align::Center); }
@@ -736,6 +749,14 @@ impl<'a> Canvas<'a> {
         if let Surface::Pix(px) = &mut self.surf { px.draw_pixmap(x, y, img.as_ref(), &p, Transform::identity(), self.clip.as_deref()); }
     }
 
+    /// A picture decoded at its drawn size, scaled by `s` around its centre (x, y), at `opacity` (the dock's hover and pop-in).
+    pub fn image_centered(&mut self, img: &Pixmap, x: f32, y: f32, s: f32, opacity: f32) {
+        let (w, h) = (img.width() as f32, img.height() as f32);
+        let t = Transform::from_translate(x * self.scale, (y + self.dy) * self.scale).pre_scale(s, s).pre_translate(-w / 2.0, -h / 2.0);
+        let p = PixmapPaint { opacity, quality: FilterQuality::Bilinear, ..Default::default() };
+        if let Surface::Pix(px) = &mut self.surf { px.draw_pixmap(0, 0, img.as_ref(), &p, t, self.clip.as_deref()); }
+    }
+
     /// A picture decoded at its drawn size, standing with its bottom centre on (x, y): mirrored when `dir` is
     /// negative, tilted `rot` radians around that point, and stretched by (`sx`, `sy`) around it, so a still picture
     /// can breathe or squash.
@@ -754,7 +775,7 @@ impl<'a> Canvas<'a> {
         if let Some(mut m) = Mask::new(pw, ph) {
             {
                 let mut sc = Canvas { g: self.g, surf: Surface::Mask(&mut m), clip: None, scale: self.scale, dy: self.dy + dy,
-                    hits: vec![], texts: vec![], selectable: false, selection: None, hover: 0, w: self.w, h: self.h };
+                    hits: vec![], texts: vec![], selectable: false, selection: None, sep: None, hover: 0, w: self.w, h: self.h };
                 draw(&mut sc, Some(0xFF00_0000));
             }
             let inked = blur_ink(m.data_mut(), pw as usize, ph as usize, (blur / 2.0 * self.scale).round() as usize); // CSS blur = 2 sigma
@@ -943,7 +964,11 @@ mod tests {
         let mut px = vec![0; 300 * 160 * 4];
         let mut c = Canvas::new(&g, &mut px, 300, 160, 1.0, 0).unwrap();
         let text = "hello ?? caf? wrapped text";
-        c.para(text, R::new(10.0, 10.0, 100.0, 140.0), txt(18.0, 400), 0xFFFFFFFF, Align::Left);
+        c.text("Settings", R::new(10.0, 10.0, 100.0, 30.0), txt(18.0, 400), 0xFFFFFFFF, Align::Left);
+        assert!(c.texts.is_empty(), "labels are not selectable unless drawn inside selectable()");
+        c.selectable(|c| c.para(text, R::new(10.0, 10.0, 100.0, 140.0), txt(18.0, 400), 0xFFFFFFFF, Align::Left));
+        assert!(!c.selectable, "selectable() restores the previous state");
+        c.selectable = true;
         assert_eq!(c.texts.len(), 1);
         for x in 0..120 { for y in 0..150 {
             assert!(text.is_char_boundary(c.texts[0].index(x as f32, y as f32)));

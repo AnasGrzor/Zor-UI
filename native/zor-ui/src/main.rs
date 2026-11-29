@@ -16,6 +16,7 @@ mod desk;
 mod drive;
 mod driveframe;
 mod dock;
+mod dock_windows;
 mod frame;
 mod filedrop;
 mod gfx;
@@ -47,6 +48,7 @@ mod mcp;
 mod menu;
 mod overview;
 mod pack;
+mod peek;
 mod perf;
 mod pill;
 mod playsong;
@@ -61,6 +63,8 @@ mod sidebar_left;
 mod sidebar_right;
 mod social;
 mod sys;
+mod shellapp;
+mod taskband;
 mod tray;
 mod tokens;
 mod tray_flyout;
@@ -107,6 +111,9 @@ fn main() {
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(conf::data_dir().join("crash.log")) {
             let _ = writeln!(f, "[unix {t}] thread {name}: {info}");
         }
+        // panic = "abort": nothing else runs after this, so a taskbar this process hid comes back now
+        if tray::hid_taskbar() { tray::show_taskbar("crash"); }
+        taskband::release("crash");
     }));
     let args: Vec<String> = std::env::args().collect();
     let arg = |flag: &str| args.iter().position(|a| a == flag);

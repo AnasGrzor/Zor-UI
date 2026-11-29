@@ -200,8 +200,9 @@ pub struct Win {
     painted: std::time::Instant,
     /// The last paint left a scroll glide running: needs 16 ms frames until it settles.
     pub gliding: bool,
-    /// The island panel's open animation: when it started, and the pill it morphs out of (window px).
-    /// Kept after it finishes, so the close shrinks back into the same pill.
+    /// Zoom/fade for standard panels, retained at rest so close can reverse it.
+    pub panel_motion: Option<crate::anim::PanelMotion>,
+    /// The island panel's open animation and pill origin, retained for its close.
     pub grow: Option<(std::time::Instant, R)>,
     /// The island panel's close animation: the grow played backwards, from when it closed.
     pub shrink: Option<(std::time::Instant, R)>,
@@ -249,7 +250,7 @@ impl Win {
             } else { None };
             let dc = CreateCompatibleDC(None);
             Ok(Win { hwnd, part: crate::perf::group(title), view, file_drop, drag_key: None, appbar: false, dc, dib: HBITMAP::default(), old: HGDIOBJ::default(), bits: std::ptr::null_mut(), px: (0, 0),
-                hits: vec![], texts: vec![], selection: None, text_press: None, selecting: false, bars: vec![], sdrag: None, hover: 0, press: 0, drag: None, rsz: None, held: false, last: (u64::MAX, String::new(), 0, (0, 0)), painted: std::time::Instant::now(), gliding: false, grow: None, shrink: None })
+                hits: vec![], texts: vec![], selection: None, text_press: None, selecting: false, bars: vec![], sdrag: None, hover: 0, press: 0, drag: None, rsz: None, held: false, last: (u64::MAX, String::new(), 0, (0, 0)), painted: std::time::Instant::now(), gliding: false, panel_motion: None, grow: None, shrink: None })
         }
     }
 
@@ -311,7 +312,7 @@ impl Win {
     pub fn hide(&self) { unsafe { let _ = ShowWindow(self.hwnd, SW_HIDE); } }
 
     /// True once the close animation (`shrink`) has run its course: the window can be dropped.
-    pub fn shrunk(&self) -> bool { self.shrink.is_some_and(|(t0, _)| t0.elapsed().as_secs_f32() >= crate::anim::GROW_SECS) }
+    pub fn shrunk(&self) -> bool { self.shrink.is_some_and(|(t0, _)| t0.elapsed().as_secs_f32() >= crate::anim::GROW_SECS) || self.panel_motion.is_some_and(|m| m.closing() && m.done()) }
 
     /// Mouse input goes through the window: it is fading out and must not take clicks.
     pub fn pass_mouse(&self) { unsafe { let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE); SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex | WS_EX_TRANSPARENT.0 as isize); } }
@@ -421,7 +422,7 @@ impl Win {
             let size = SIZE { cx: pw as i32, cy: ph as i32 };
             let src = POINT::default();
             let mut alpha = 255u8;
-            if !cx.motion { self.grow = None; self.shrink = None; } // reduced motion: the panel appears and goes at full size
+            if !cx.motion { self.grow = None; self.shrink = None; self.panel_motion = None; } // reduced motion: the panel appears and goes at full size
             // the shrink is the open curve backwards: the card at the close, the pill at the end
             let morph = match (self.grow, self.shrink) {
                 (_, Some((t0, from))) => Some(((crate::anim::GROW_SECS - t0.elapsed().as_secs_f32()).max(0.0), from, true)),
@@ -439,6 +440,26 @@ impl Win {
                     self.gliding = true; // 16 ms frames until it has grown or shrunk
                     alpha = a;
                     crate::anim::clip_round(std::slice::from_raw_parts_mut(self.bits, (pw * ph * 4) as usize), pw as usize, shape, rad);
+                }
+            }
+            if let Some(motion) = self.panel_motion {
+                if !motion.done() || motion.closing() {
+                    self.gliding = true;
+                    let progress = motion.value();
+                    let zoom = 0.94 + 0.06 * progress;
+                    // Transform the finished premultiplied bitmap, including its shadow.
+                    // Keep the HWND stable so layout and monitor placement do not move.
+                    let source = std::slice::from_raw_parts(self.bits, (pw * ph * 4) as usize).to_vec();
+                    let source = tiny_skia::PixmapRef::from_bytes(&source, pw, ph).unwrap();
+                    let pixels = std::slice::from_raw_parts_mut(self.bits, (pw * ph * 4) as usize);
+                    pixels.fill(0);
+                    let mut target = tiny_skia::PixmapMut::from_bytes(pixels, pw, ph).unwrap();
+                    let transform = tiny_skia::Transform::from_row(zoom, 0.0, 0.0, zoom,
+                        pw as f32 * (1.0 - zoom) * 0.5, ph as f32 * (1.0 - zoom) * 0.5);
+                    target.draw_pixmap(0, 0, source, &tiny_skia::PixmapPaint {
+                        quality: tiny_skia::FilterQuality::Bilinear, ..Default::default()
+                    }, transform, None);
+                    alpha = (255.0 * progress).round() as u8;
                 }
             }
             let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, SourceConstantAlpha: alpha, AlphaFormat: AC_SRC_ALPHA as u8, ..Default::default() };

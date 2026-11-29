@@ -32,6 +32,21 @@ pub enum Act {
 }
 
 impl Act {
+    /// Stable across layout, clipping and page changes.
+    pub fn identity(&self) -> String {
+        match self {
+            Self::Page(i) => format!("page:{i}"),
+            Self::Switch(p) => format!("switch:{p}"),
+            Self::Seg(p, v) => format!("seg:{p}:{v}"),
+            Self::Step(p, d, ..) => format!("step:{p}:{d}"),
+            Self::Slider(p, ..) => format!("slider:{p}"),
+            Self::Select(p, ..) => format!("select:{p}"),
+            Self::Field(p) => format!("field:{p}"),
+            Self::Do(n, a) => format!("do:{n}:{a}"),
+            Self::Goto(i, s, l) => format!("goto:{i}:{s}:{l}"),
+        }
+    }
+
     /// What the log says about this action (a value is left out: a field may hold a key).
     pub fn label(&self) -> String {
         match self {

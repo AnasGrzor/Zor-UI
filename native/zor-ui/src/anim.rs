@@ -182,6 +182,22 @@ impl Motion {
 /// Whether views animate: false when Windows' Animation effects are off or the reducedMotion setting is on, and they snap.
 pub fn animate(reduced: bool) -> bool { !reduced }
 
+/// A panel's zoom/fade progress. Closing starts from the visible opening progress.
+#[derive(Clone, Copy)]
+pub struct PanelMotion { start: Instant, from: f32, closing: bool }
+impl PanelMotion {
+    pub fn open() -> Self { Self { start: Instant::now(), from: 0.0, closing: false } }
+    pub fn close(self) -> Self { Self { start: Instant::now(), from: self.value(), closing: true } }
+    pub fn closing(self) -> bool { self.closing }
+    pub fn value(self) -> f32 { panel_progress(self.start.elapsed().as_secs_f32(), self.from, self.closing) }
+    pub fn done(self) -> bool { self.start.elapsed().as_secs_f32() >= if self.closing { 0.16 } else { 0.24 } }
+}
+fn panel_progress(secs: f32, from: f32, closing: bool) -> f32 {
+    let t = (secs / if closing { 0.16 } else { 0.24 }).clamp(0.0, 1.0);
+    let eased = 1.0 - (1.0 - t).powi(3);
+    from + ((if closing { 0.0 } else { 1.0 }) - from) * eased
+}
+
 /// `a` to `b` (ARGB), channel by channel.
 pub fn mix(a: Color, b: Color, t: f32) -> Color {
     let ch = |s: u32| {
@@ -194,6 +210,17 @@ pub fn mix(a: Color, b: Color, t: f32) -> Color {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn panel_motion_endpoints_and_interruption() {
+        assert_eq!(panel_progress(0.0, 0.0, false), 0.0);
+        assert_eq!(panel_progress(0.24, 0.0, false), 1.0);
+        let mid = panel_progress(0.08, 0.0, false);
+        assert!(mid > 0.0 && mid < 1.0);
+        assert_eq!(panel_progress(0.0, mid, true), mid);
+        assert!(panel_progress(0.08, mid, true) < mid);
+        assert_eq!(panel_progress(0.16, mid, true), 0.0);
+    }
 
     fn run(s: &mut Spring, secs: f32) -> f32 {
         let mut peak = s.x;

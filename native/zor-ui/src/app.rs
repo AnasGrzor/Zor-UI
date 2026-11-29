@@ -704,7 +704,8 @@ impl App {
         let s = dpi_scale(rect);
         let area = popup::area(name, (rect.right - rect.left) as f32 / s, (rect.bottom - rect.top) as f32 / s, self.cx.bar_edge());
         let Some(view) = popup::make(name, area) else { return };
-        self.closing.clear(); // a reopen mid-shrink replaces the closing panel, never stacks on it
+        // Other panels may still be finishing their exits.
+        self.closing.retain(|w| w.part_name() != crate::perf::group(&format!("Zor UI / {name}")));
         let Ok(mut w) = Win::new(view, &format!("Zor UI / {name}"), rect.left, rect.top, if is_settings { Z::Normal } else { Z::Top }, false) else { return };
         w.set_focusable(true);
         w.update(&self.g, &self.cx, true);
@@ -716,7 +717,13 @@ impl App {
             w.grow = Some((std::time::Instant::now(), popup::grow_from(self.cx.bar_edge(), at, (x, y), px, pill)));
             w.update(&self.g, &self.cx, true); // the first frame shown is the pill-sized one, not the full panel
         }
+        if name != "island-panel" && self.cx.motion {
+            w.panel_motion = Some(crate::anim::PanelMotion::open());
+            w.update(&self.g, &self.cx, true);
+        }
+        crate::log::line(&format!("panel open: {name}, motion={}", self.cx.motion));
         w.show();
+        if w.panel_motion.is_some() { w.panel_motion = Some(crate::anim::PanelMotion::open()); }
         // the clock starts when it shows: the paints and placing before it took ~60 ms of the 260
         if let Some(g) = &mut w.grow { g.0 = std::time::Instant::now(); }
         w.focus();
@@ -747,6 +754,17 @@ impl App {
                     self.closing.push(w);
                 }
             }
+            else if self.cx.motion {
+                let mut w = p.win;
+                if let Some(motion) = w.panel_motion {
+                    w.panel_motion = Some(motion.close());
+                    w.set_focusable(false);
+                    w.pass_mouse();
+                    w.gliding = true;
+                    self.closing.push(w);
+                }
+            }
+            crate::log::line(&format!("panel close: {name}, motion={}", self.cx.motion));
             self.frames();
         }
     }
@@ -906,7 +924,7 @@ impl App {
                     }
                     // a closing panel repaints every frame (its key doesn't change while it shrinks), then goes
                     for w in self.closing.iter_mut() { w.update(&self.g, &self.cx, true); }
-                    self.closing.retain(|w| !w.shrunk());
+                    self.closing.retain(|w| self.cx.motion && !w.shrunk());
                     self.menu_check();
                     self.frames();
                     trace_frame(t0.elapsed(), self.frame); // TEMP frametrace

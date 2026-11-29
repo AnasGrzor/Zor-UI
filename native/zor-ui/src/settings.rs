@@ -8,6 +8,7 @@
 //! key states so those pages can be drawn offline.
 
 mod form;
+mod keyboard;
 mod layout;
 mod pages;
 mod registry;
@@ -77,7 +78,7 @@ impl Field {
 }
 
 /// An open `<select>` list.
-pub struct Menu { pub path: String, anchor: R, opts: Rc<Vec<(Value, String)>>, scroll: Scroll }
+pub struct Menu { pub path: String, anchor: R, opts: Rc<Vec<(Value, String)>>, scroll: Scroll, selected: usize }
 
 /// A bar layout part being dragged.
 pub struct Bl { pub id: String, sx: f32, sy: f32, x: f32, y: f32, pub ghost: bool, pub target: Option<(String, usize)> }
@@ -155,6 +156,7 @@ pub struct Settings {
     acts: Vec<Act>,
     fields: HashMap<String, Field>,
     focus: Option<String>,
+    keyboard: keyboard::Keyboard,
     /// The window has keyboard focus (else no caret).
     active: bool,
     menu: Option<Menu>,
@@ -260,7 +262,7 @@ impl Settings {
         let mut s = Settings {
             area, page, scroll: Scroll::default(), content_h: 0.0, view_h: 0.0, nav_scroll: Scroll::default(), nav_h: 0.0, nav_view: 0.0, nav_n: 0,
             nav_collapsed: false, page_scrolls: HashMap::new(), inbox: Inbox::default(), cfgc: Config::parse(""),
-            over: HashMap::new(), glass_prev: None, buddy_sprites: Default::default(), creator_prev: None, creator_sprites: Default::default(), acts: vec![], fields: HashMap::new(), focus: None, active: true, menu: None, picker: None, pick_path: None, sl: None, drag_val: None, toast: None, flash: None,
+            over: HashMap::new(), glass_prev: None, buddy_sprites: Default::default(), creator_prev: None, creator_sprites: Default::default(), acts: vec![], fields: HashMap::new(), focus: None, keyboard: keyboard::Keyboard::default(), active: true, menu: None, picker: None, pick_path: None, sl: None, drag_val: None, toast: None, flash: None,
             busy: String::new(), info: Info::default(), wallpaper_draft: None, wallpaper_preview_cache: vec![], online: Load::Idle, local: Load::Idle, we: Load::Idle, we_list: Load::Idle, keys: Load::Idle, rec: None, claude: Load::Idle, claude_arm: None, mons: Load::Idle, wmons: Load::Idle,
             models: Load::Idle, we_type: "all".into(), imgs: HashMap::new(), bl: None, bl_focus: None, bl_geo: vec![], rendering: env.is_some(), index: vec![], sections: vec![],
         };
@@ -279,8 +281,12 @@ impl Settings {
     /// Shows page `i` and remembers it for the next open, preserving navigation state per category.
     fn set_page(&mut self, i: usize) {
         if self.page != i {
+            self.keyboard.remember(self.page);
             self.page_scrolls.insert(self.page, self.scroll.y);
             self.page = i;
+            self.keyboard.restore(i);
+            self.focus = None;
+            self.bl_focus = None;
             hub::set(PAGE_KEY, Some(PAGES[i].key.to_string()));
             let saved_y = self.page_scrolls.get(&i).copied().unwrap_or(0.0);
             self.scroll = Scroll::default();
@@ -611,7 +617,7 @@ impl Settings {
                 self.set(&path, json!(v));
             }
             Act::Select(path, anchor, opts) => {
-                self.menu = if self.menu.as_ref().is_some_and(|m| m.path == path) { None } else { Some(Menu { path, anchor, opts, scroll: Scroll::default() }) };
+                self.menu = if self.menu.as_ref().is_some_and(|m| m.path == path) { None } else { Some(Menu { selected: opts.iter().position(|(v, _)| form::is_choice(v, &self.get(cx, &path))).unwrap_or(0), path, anchor, opts, scroll: Scroll::default() }) };
             }
             Act::Goto(i, sect, label) => {
                 if let Some(f) = self.fields.get_mut(SEARCH) { f.tb.set(""); }
@@ -1267,6 +1273,7 @@ impl View for Settings {
             if let Some(i) = registry::index_of_key(page) { self.set_page(i); }
         }
         let (w, h) = (c.w, c.h);
+        self.keyboard_layout(c, cx);
         if self.index.is_empty() && !self.query().is_empty() { self.build_index(c, cx); }
         ui::panel(c, cx, R::new(6.0, 6.0, w - 12.0, h - 12.0), 30.0);
 
@@ -1344,6 +1351,7 @@ impl View for Settings {
         self.scroll = sc;
         self.acts = acts;
 
+        self.paint_keyboard_focus(c, cx);
         self.paint_menu(c, cx);
         let strip = self.pick_path.as_deref().and_then(pages::picker_strip);
         if let Some(p) = &mut self.picker { picker::paint(c, cx, p, strip.as_deref()); }
@@ -1359,6 +1367,7 @@ impl View for Settings {
 
     fn input(&mut self, ev: Input, cx: &mut Ctx) {
         self.sync(cx);
+        if self.keyboard_input(&ev, cx) { return; }
         match ev {
             Input::Files(..) => {}
             Input::Hover(_) => {}
@@ -1455,7 +1464,7 @@ impl View for Settings {
                     }
                 }
             }
-            Input::Char(ch) if self.picker.is_some() => {
+            Input::Char(ch) if self.picker.is_some() && self.keyboard.picker == picker::HEX => {
                 if let Some(p) = &mut self.picker { p.tb.ch(ch); p.typed(); }
                 self.update_preview();
             }
@@ -1464,8 +1473,11 @@ impl View for Settings {
                 self.bl_focus = None;
                 self.active = true;
                 self.focus = Some(SEARCH.into());
+                self.keyboard.focus = Some(Act::Field(SEARCH.into()).identity());
+                self.keyboard.visible = true;
                 if let Some(f) = self.fields.get_mut(SEARCH) { f.tb.caret = f.tb.text.len(); }
             }
+            Input::Char(_) if self.picker.is_some() => {}
             Input::Char(ch) => {
                 if let Some(f) = self.focus.as_ref().and_then(|k| self.fields.get_mut(k)) { f.tb.ch(ch); }
             }
@@ -1653,6 +1665,7 @@ impl Settings {
                 if r.y + r.h < inner.y || r.y > inner.y + inner.h { continue; }
                 let sel = cur.as_ref() == Some(v) || (v == &json!("") && cur.as_ref().is_some_and(Value::is_null));
                 if sel { c.rect(r, 12.0, cx.theme.c("secondaryContainer")); }
+                if i == m.selected { c.outline(r, 12.0, 2.0, cx.theme.c("primary")); }
                 if c.hit(r, MENU0 + i as u32) && !sel { c.rect(r, 12.0, alpha(cx.theme.c("onSurface"), 0.08)); }
                 c.text(label, R::new(r.x + 12.0, r.y, r.w - 24.0, r.h), txt(14.0, 400), cx.theme.c(if sel { "onSecondaryContainer" } else { "onSurface" }), Align::Left);
             }

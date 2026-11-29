@@ -1258,6 +1258,7 @@ impl View for Settings {
 
     fn resize(&mut self, w: f32, h: f32) {
         self.area = clamp_size((w, h));
+        self.keyboard.invalidate();
         self.index.clear(); // search results are laid out for the old width
     }
 
@@ -1354,7 +1355,7 @@ impl View for Settings {
         self.paint_keyboard_focus(c, cx);
         self.paint_menu(c, cx);
         let strip = self.pick_path.as_deref().and_then(pages::picker_strip);
-        if let Some(p) = &mut self.picker { picker::paint(c, cx, p, strip.as_deref()); }
+        if let Some(p) = &mut self.picker { p.focus = self.keyboard.picker; p.keyboard_focus = self.keyboard.visible && self.active; picker::paint(c, cx, p, strip.as_deref()); }
         self.paint_ghost(c, cx);
         if let Some((msg, _)) = &self.toast {
             let tw = c.g.measure(msg, txt(13.0, 400)).0.ceil() + 36.0;

@@ -75,6 +75,8 @@ pub struct Picker {
     pub s: f32,
     pub v: f32,
     pub grab: u8,
+    pub focus: u32,
+    pub keyboard_focus: bool,
     pub g: Geo,
     pub tb: TextBox,
     sq_img: Option<((u32, u32), Pixmap)>,
@@ -84,7 +86,7 @@ pub struct Picker {
 impl Picker {
     pub fn new(c: Color, area: (f32, f32)) -> Picker {
         let (h, s, v) = argb_hsv(c);
-        let mut p = Picker { h, s, v, grab: 0, g: geo(area.0, area.1, false), tb: TextBox::new(false), sq_img: None, hue_img: None };
+        let mut p = Picker { h, s, v, grab: 0, focus: HEX, keyboard_focus: false, g: geo(area.0, area.1, false), tb: TextBox::new(false), sq_img: None, hue_img: None };
         p.tb.set(&p.hex());
         p
     }
@@ -139,6 +141,7 @@ fn bake(w: u32, h: u32, radius: f32, color: impl Fn(f32, f32) -> Color) -> Optio
 
 /// `strip`: draws a preview into the given rect with the color being picked; it adds a strip under the buttons.
 pub fn paint(c: &mut Canvas, cx: &Ctx, p: &mut Picker, strip: Option<&dyn Fn(&mut Canvas, R, Color)>) {
+    let hit_start = c.hits.len();
     let g = geo(c.w, c.h, strip.is_some());
     p.g = g.clone();
     c.hit(R::new(0.0, 0.0, c.w, c.h), BG);
@@ -173,7 +176,7 @@ pub fn paint(c: &mut Canvas, cx: &Ctx, p: &mut Picker, strip: Option<&dyn Fn(&mu
     c.rect(g.hex, 12.0, alpha(cx.theme.c("outline"), 0.6));
     c.rect(R::new(g.hex.x + 1.0, g.hex.y + 1.0, g.hex.w - 2.0, g.hex.h - 2.0), 11.0, cx.theme.c("surfaceContainer"));
     c.hit(g.hex, HEX);
-    p.tb.draw(c, cx, R::new(g.hex.x + 12.0, g.hex.y + 1.0, g.hex.w - 24.0, g.hex.h - 2.0), txt(14.0, 400), "#6750a4", true);
+    p.tb.draw(c, cx, R::new(g.hex.x + 12.0, g.hex.y + 1.0, g.hex.w - 24.0, g.hex.h - 2.0), txt(14.0, 400), "#6750a4", p.focus == HEX);
     c.rect(g.sw, 12.0, p.color());
 
     c.text("Presets", g.label, txt(12.0, 400), cx.theme.c("onSurfaceVariant"), Align::Left);
@@ -197,6 +200,12 @@ pub fn paint(c: &mut Canvas, cx: &Ctx, p: &mut Picker, strip: Option<&dyn Fn(&mu
         c.rect(g.strip, 12.0, cx.theme.c("surfaceContainer"));
         draw(c, g.strip, p.color());
     }
+    if p.keyboard_focus {
+        if let Some((r, _)) = c.hits[hit_start..].iter().find(|(_, id)| *id == p.focus).copied() {
+            c.outline(r, 8.0, 2.0, cx.theme.c("primary"));
+        }
+    }
+
 }
 
 #[cfg(test)]

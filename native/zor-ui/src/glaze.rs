@@ -52,6 +52,57 @@ pub fn command(c: &str) {
     }
 }
 
+/// The default state of new windows. Workspaces remain managed in either mode.
+pub fn automatic_tiling() -> bool {
+    let path = crate::conf::home().join(r".glzr\glazewm\config.yaml");
+    std::fs::read_to_string(path).ok().and_then(|s| initial_tiling(&s)).unwrap_or(true)
+}
+
+fn initial_tiling(yaml: &str) -> Option<bool> {
+    let mut behavior = false;
+    for line in yaml.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') { continue; }
+        if !line.starts_with(char::is_whitespace) { behavior = t == "window_behavior:"; }
+        if behavior {
+            if let Some(v) = t.strip_prefix("initial_state:") {
+                return match v.split('#').next()?.trim().trim_matches(|c| c == '\'' || c == '"') {
+                    "tiling" => Some(true), "floating" => Some(false), _ => None,
+                };
+            }
+        }
+    }
+    None
+}
+
+fn tiling_config(yaml: &str, on: bool) -> std::io::Result<String> {
+    if initial_tiling(yaml).is_none() {
+        return Err(std::io::Error::other("GlazeWM config needs window_behavior.initial_state"));
+    }
+    let mut behavior = false;
+    Ok(yaml.split_inclusive('\n').map(|line| {
+        let t = line.trim();
+        if !t.is_empty() && !t.starts_with('#') && !line.starts_with(char::is_whitespace) { behavior = t == "window_behavior:"; }
+        if behavior && t.starts_with("initial_state:") {
+            let indent = &line[..line.len() - line.trim_start().len()];
+            let comment = t.find('#').map(|i| format!(" {}", &t[i..])).unwrap_or_default();
+            let eol = if line.ends_with("\r\n") { "\r\n" } else if line.ends_with('\n') { "\n" } else { "" };
+            format!("{indent}initial_state: '{}'{}{eol}", if on { "tiling" } else { "floating" }, comment)
+        } else { line.to_string() }
+    }).collect())
+}
+
+pub fn set_automatic_tiling(on: bool) -> std::io::Result<()> {
+    let path = crate::conf::home().join(r".glzr\glazewm\config.yaml");
+    let old = std::fs::read_to_string(&path)?;
+    let new = tiling_config(&old, on)?;
+    let tmp = path.with_extension("tiling.tmp");
+    std::fs::write(&tmp, new)?;
+    std::fs::rename(&tmp, &path)?;
+    command("wm-reload-config");
+    Ok(())
+}
+
 /// GlazeWM's config with workspaces 1..=`main` bound to the monitor workspace 1 is bound to and the
 /// rest to the monitor workspace 10 is bound to. None when the config has no such pair, or both
 /// are on one monitor (single screen), or nothing would change.
@@ -352,5 +403,23 @@ mod tests {
         apply(&mut wm, "query focused", &serde_json::json!({"focused": {"type": "window", "title": "T", "processName": "code"}}));
         assert_eq!(wm.window, Some(("T".into(), "code".into())));
         assert_eq!(wm.monitor_at(5, 0).map(|m| m.id.as_str()), Some("m1"));
+    }
+}
+
+#[cfg(test)]
+mod tiling_tests {
+    use super::*;
+    #[test]
+    fn switches_only_default_state_and_preserves_rules_and_workspaces() {
+        let yaml = "window_behavior:\r\n  initial_state: 'tiling' # default\r\n  state_defaults:\r\n    floating:\r\n      centered: false\r\nworkspaces:\r\n  - name: '1'\r\nwindow_rules:\r\n  - commands: ['set-floating']\r\n";
+        let floating = tiling_config(yaml, false).unwrap();
+        assert_eq!(floating, yaml.replace("initial_state: 'tiling'", "initial_state: 'floating'"));
+        assert_eq!(initial_tiling(&floating), Some(false));
+        assert_eq!(tiling_config(&floating, true).unwrap(), yaml);
+    }
+    #[test]
+    fn missing_or_unknown_state_fails_without_rewriting() {
+        assert!(tiling_config("workspaces: []\n", false).is_err());
+        assert!(tiling_config("window_behavior:\n  initial_state: other\n", false).is_err());
     }
 }

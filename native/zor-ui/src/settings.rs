@@ -192,6 +192,7 @@ pub struct Settings {
     models: Load<Vec<(String, String)>>,
     we_type: String,
     imgs: HashMap<String, Option<tiny_skia::Pixmap>>,
+    wallpaper_preview: Option<pages::WallpaperPreview>,
     bl: Option<Bl>,
     bl_focus: Option<String>,
     bl_geo: Vec<(String, R, Vec<(String, R)>)>,
@@ -200,6 +201,7 @@ pub struct Settings {
     index: Vec<(usize, String, String, String)>,
     /// The open page's section titles, for the jump chips under its title. Rebuilt every frame.
     sections: Vec<String>,
+    section_tabs: HashMap<usize, String>,
 }
 
 pub fn preview_path(name: &str) -> PathBuf {
@@ -264,7 +266,7 @@ impl Settings {
             nav_collapsed: false, page_scrolls: HashMap::new(), inbox: Inbox::default(), cfgc: Config::parse(""),
             over: HashMap::new(), glass_prev: None, buddy_sprites: Default::default(), creator_prev: None, creator_sprites: Default::default(), acts: vec![], fields: HashMap::new(), focus: None, keyboard: keyboard::Keyboard::default(), active: true, menu: None, picker: None, pick_path: None, sl: None, drag_val: None, toast: None, flash: None,
             busy: String::new(), info: Info::default(), wallpaper_draft: None, wallpaper_preview_cache: vec![], online: Load::Idle, local: Load::Idle, we: Load::Idle, we_list: Load::Idle, keys: Load::Idle, rec: None, claude: Load::Idle, claude_arm: None, mons: Load::Idle, wmons: Load::Idle,
-            models: Load::Idle, we_type: "all".into(), imgs: HashMap::new(), bl: None, bl_focus: None, bl_geo: vec![], rendering: env.is_some(), index: vec![], sections: vec![],
+            models: Load::Idle, we_type: "all".into(), imgs: HashMap::new(), wallpaper_preview: None, bl: None, bl_focus: None, bl_geo: vec![], rendering: env.is_some(), index: vec![], sections: vec![], section_tabs: HashMap::new(),
         };
         if std::env::var("ZORUI_RENDER_DEMO").is_ok() { s.demo(); }
         // `--render settings` has no pointer, so this opens the colour picker for the picture
@@ -332,7 +334,10 @@ impl Settings {
         match cfg.get(path) { Value::Null => default_for(path), v => v.clone() }
     }
     pub fn get(&self, cx: &Ctx, path: &str) -> Value { self.lookup(&cx.cfg, path) }
-    pub fn gb(&self, cx: &Ctx, path: &str) -> bool { self.get(cx, path).as_bool().unwrap_or(false) }
+    pub fn gb(&self, cx: &Ctx, path: &str) -> bool {
+        if path == "automaticTiling" { return crate::glaze::automatic_tiling(); }
+        self.get(cx, path).as_bool().unwrap_or(false)
+    }
     pub fn gn(&self, cx: &Ctx, path: &str) -> f64 { self.get(cx, path).as_f64().unwrap_or(0.0) }
     pub fn gs(&self, cx: &Ctx, path: &str) -> String { self.get(cx, path).as_str().unwrap_or("").to_string() }
     pub fn garr(&self, cx: &Ctx, path: &str) -> Vec<String> {
@@ -603,9 +608,24 @@ impl Settings {
     fn act(&mut self, cx: &mut Ctx, a: Act) {
         crate::log::line(&format!("settings: {}", a.label()));
         match a {
-            Act::Page(i) => { self.set_page(i); self.menu = None; self.bl_focus = None; }
+            Act::Control(_, a) => self.act(cx, *a),
+            Act::Page(i) => {
+                self.set_page(i);
+                self.keyboard.focus = Some(Act::Page(i).identity());
+                self.focus = None;
+                self.menu = None;
+                self.bl_focus = None;
+            }
+            Act::PageLink(i) => { self.set_page(i); self.menu = None; self.bl_focus = None; }
             Act::Switch(path) => {
                 let v = !self.gb(cx, &path);
+                if path == "automaticTiling" {
+                    match crate::glaze::set_automatic_tiling(v) {
+                        Ok(()) => self.toast("Updated for newly opened windows"),
+                        Err(e) => self.toast(&format!("Couldn't change automatic tiling: {e}")),
+                    }
+                    return;
+                }
                 self.set(&path, json!(v));
                 if path == "runOnStartup" {
                     if let Err(e) = write_startup_flag(v) { self.toast(&format!("Couldn't change startup: {e}. Re-run install.ps1 as admin once")); }
@@ -633,6 +653,15 @@ impl Settings {
     fn do_named(&mut self, cx: &mut Ctx, name: &'static str, arg: String) {
         let inbox = self.inbox.clone();
         match name {
+            "section-tab" => {
+                self.blur(cx);
+                self.section_tabs.insert(self.page, arg.clone());
+                self.scroll = Scroll::default();
+                self.menu = None;
+                self.bl_focus = None;
+                self.keyboard.focus = Some(Act::Do("section-tab", arg).identity());
+                self.keyboard.invalidate();
+            }
             "toggle-nav" => self.nav_collapsed = !self.nav_collapsed,
             "wall" => { self.wmons = Load::Idle; self.retheme(cx, &[], "wall") }
             // a Keybinds chip: start recording a combo for that key, or stop if it is the one recording
@@ -714,7 +743,9 @@ impl Settings {
             }
             "pick-image" => {
                 let slot = arg.clone();
-                store::bridge(cx, &inbox, "pick-image", vec![arg], move |s, r| {
+                // Generate a unique destination when invoked, keeping control identity stable across paints.
+                let destination = if arg.starts_with("buddy-") { format!("{arg}-{}", hub::now_ms() as i64) } else { arg };
+                store::bridge(cx, &inbox, "pick-image", vec![destination], move |s, r| {
                     if let (Some(f), Some(k)) = (r["file"].as_str(), slot.strip_prefix("buddy-").and_then(|r| r.split('-').next())) {
                         s.set(&format!("buddies.{k}.image"), json!(f));
                     } else if let Some(f) = r["file"].as_str() {
@@ -1219,7 +1250,7 @@ impl Settings {
         Some((side.clone(), items.iter().filter(|(i, _)| i != id).filter(|(_, r)| y >= r.y + r.h / 2.0).count()))
     }
 
-    fn act_at(&self, id: u32) -> Option<Act> { id.checked_sub(ACT0).and_then(|i| self.acts.get(i as usize)).cloned() }
+    fn act_at(&self, id: u32) -> Option<Act> { id.checked_sub(ACT0).and_then(|i| self.acts.get(i as usize)).map(|a| a.action().clone()) }
 }
 
 impl Drop for Settings {
@@ -1271,7 +1302,10 @@ impl View for Settings {
         let goto = hub::get(GOTO).and_then(|g| parse_goto(&g));
         if let Some((page, _, _)) = &goto {
             hub::set(GOTO, None);
-            if let Some(i) = registry::index_of_key(page) { self.set_page(i); }
+            if let Some(i) = registry::index_of_key(page) {
+                self.set_page(i);
+                if let Some((_, section, _)) = &goto { self.section_tabs.insert(i, section.clone()); }
+            }
         }
         let (w, h) = (c.w, c.h);
         self.keyboard_layout(c, cx);

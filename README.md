@@ -301,6 +301,7 @@ don't have Wallpaper Engine and want video wallpapers.
 | `-Wallpaper C:\path\wall.jpg` | Image (or video) to theme from. The default is your current wallpaper. |
 | `-UserName Anas` | Name shown in the greeting. |
 | `-Workspaces 10` | Number of workspace dots in the bar. |
+| `-NoTiling` | Float windows by default, keeping GlazeWM workspaces and shortcuts. |
 | `-SkipDeps` | Skip winget (if GlazeWM and Flow Launcher are already installed). |
 
 The installer:
@@ -423,7 +424,7 @@ drag freely).
 
 **Log.** Zor UI writes one line per user action and per preset or wallpaper step to `zorui.log` in its data folder
 (moved to `zorui.log.1` past 5 MB, with the ten newest old copies kept), so a silent failure can be traced afterwards.
-Frame-trace lines go to `zorui.frametrace.log`. The buddy's LinkedIn and X posts, with their exact text and how each
+The buddy's LinkedIn and X posts, with their exact text and how each
 ended, are listed under `history` in `social.json` in the same folder.
 
 **Presets.** Settings > Presets lists the community gallery. **Apply** downloads the preset's wallpaper and

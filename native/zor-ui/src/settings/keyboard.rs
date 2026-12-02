@@ -22,9 +22,7 @@ impl Keyboard {
         if let Some(id) = &self.focus { if !id.starts_with("page:") { self.pages.insert(page, id.clone()); } }
     }
     pub fn restore(&mut self, page: usize) {
-        if !self.focus.as_ref().is_some_and(|id| id.starts_with("page:")) {
-            self.focus = self.pages.get(&page).cloned().or_else(|| Some(Act::Page(page).identity()));
-        }
+        self.focus = self.pages.get(&page).cloned().or_else(|| Some(Act::Page(page).identity()));
         self.refresh = true;
     }
 }
@@ -88,10 +86,10 @@ impl Settings {
             let Some(i) = backwards.map_or(current, |backwards| next_index(current, targets.len(), backwards)) else { self.keyboard.focus = None; self.focus = None; continue; };
             let (a, r, nav) = &targets[i];
             self.keyboard.focus = Some(a.identity());
-            self.focus = match a { Act::Field(k) => Some(k.clone()), _ => None };
-            self.bl_focus = match a { Act::Do("bl", id) => Some(id.clone()), _ => None };
+            self.focus = match a.action() { Act::Field(k) => Some(k.clone()), _ => None };
+            self.bl_focus = match a.action() { Act::Do("bl", id) => Some(id.clone()), _ => None };
             if *nav {
-                if matches!(a, Act::Page(_)) {
+                if matches!(a.action(), Act::Page(_)) {
                     let (_, ch) = nav_list(list_top, c.h);
                     let vh = nav_list(list_top, c.h).0.h;
                     reveal(&mut self.nav_scroll, r.y - list_top, r.h, vh, ch);
@@ -105,7 +103,7 @@ impl Settings {
     pub(super) fn paint_keyboard_focus(&self, c: &mut Canvas, cx: &Ctx) {
         if !self.active || !self.keyboard.visible || self.picker.is_some() { return; }
         let Some(key) = &self.keyboard.focus else { return; };
-        let rect = c.hits.iter().find_map(|(r, id)| self.act_at(*id).filter(|a| a.identity() == *key).map(|_| *r));
+        let rect = c.hits.iter().find_map(|(r, id)| id.checked_sub(ACT0).and_then(|i| self.acts.get(i as usize)).filter(|a| a.identity() == *key).map(|_| *r));
         if let Some(r) = rect {
             c.outline(R::new(r.x + 1.0, r.y + 1.0, r.w - 2.0, r.h - 2.0), 6.0, 2.0, cx.theme.c("primary"));
         }
@@ -117,7 +115,7 @@ impl Settings {
                 self.keyboard.visible = false;
                 if self.picker.is_some() {
                     if matches!(*id, picker::SQ | picker::HUE | picker::HEX | picker::OK | picker::CANCEL) || (picker::PRESET0..picker::PRESET0 + picker::PRESETS.len() as u32).contains(id) { self.keyboard.picker = *id; }
-                } else if let Some(a) = self.act_at(*id) {
+                } else if let Some(a) = id.checked_sub(ACT0).and_then(|i| self.acts.get(i as usize)) {
                     self.keyboard.focus = Some(a.identity());
                     self.keyboard.picker = picker::HEX;
                 }
@@ -155,7 +153,13 @@ impl Settings {
             self.keyboard.visible = true;
             return true;
         }
+        if ctrl && matches!(vk, 0x21 | 0x22) {
+            self.blur(cx);
+            self.keyboard.visible = true;
+            return false;
+        }
         let Some(a) = self.acts.iter().find(|a| Some(a.identity()).as_ref() == self.keyboard.focus.as_ref()).cloned() else { return false; };
+        let a = a.action().clone();
         if ctrl || alt || matches!(a, Act::Field(_)) { return false; }
         if let Act::Slider(path, sl, r) = a {
             let value = self.gn(cx, &path);
@@ -253,6 +257,7 @@ mod tests {
         let mut cx = Ctx::new(false);
         let mut st = Settings::new((1100.0, 700.0)).on_page("bar");
         st.rendering = true;
+        st.section_tabs.insert(st.page, "Bar".into());
         for (w, h) in [(1100, 700), (700, 600)] {
             st.resize(w as f32, h as f32);
             st.keyboard.focus = None;
@@ -261,9 +266,9 @@ mod tests {
             let mut px = vec![0u8; w * h * 4];
             let mut c = Canvas::new(&g, &mut px, w as u32, h as u32, 1.0, 0).unwrap();
             st.paint(&mut c, &cx);
-            assert!(st.scroll.y > 0.0, "reverse Tab must reach the end of the long page");
+            assert!(st.scroll.y > 0.0, "reverse Tab must reach the end of the selected tab");
             let focus = st.keyboard.focus.as_ref().unwrap();
-            let rect = c.hits.iter().find_map(|(r, id)| st.act_at(*id).filter(|a| a.identity() == *focus).map(|_| *r)).expect("focused control must be rendered");
+            let rect = c.hits.iter().find_map(|(r, id)| id.checked_sub(ACT0).and_then(|i| st.acts.get(i as usize)).filter(|a| a.identity() == *focus).map(|_| *r)).expect("focused control must be rendered");
             assert!(rect.y >= crate::tokens::PAGE_Y - 1.0 && rect.y + rect.h <= h as f32 - 21.0, "focused control must fit inside the viewport");
             drop(c);
             // Keep real rendered captures for visual review of both window sizes.
@@ -280,12 +285,14 @@ mod tests {
     fn keyboard_activation_runs_one_action_and_dropdown_escape_preserves_trigger() {
         let mut st = Settings::new((1100.0, 700.0));
         let mut cx = Ctx::new(false);
-        let a = Act::Do("close", String::new());
+        let a = Act::Do("close", String::new()).scoped("Test controls");
         st.keyboard.focus = Some(a.identity());
         st.acts = vec![a];
         key(&mut st, &mut cx, 0x20, false);
         st.input(Input::Char(' '), &mut cx);
         assert_eq!(cx.actions.iter().filter(|a| matches!(a, Action::Close(n) if n == "settings")).count(), 1);
+        st.input(Input::Click(ACT0, Btn::Left), &mut cx);
+        assert_eq!(cx.actions.iter().filter(|a| matches!(a, Action::Close(n) if n == "settings")).count(), 2);
 
         let a = Act::Select("test".into(), R::new(50.0, 50.0, 100.0, 40.0), Rc::new(vec![(json!("a"), "A".into()), (json!("b"), "B".into())]));
         st.keyboard.focus = Some(a.identity());
@@ -296,6 +303,20 @@ mod tests {
         key(&mut st, &mut cx, 0x1B, false);
         assert!(st.menu.is_none());
         assert_eq!(st.keyboard.focus.as_deref(), Some("select:test"));
+        key(&mut st, &mut cx, 0x0D, false);
+        key(&mut st, &mut cx, 0x28, false);
+        key(&mut st, &mut cx, 0x0D, false);
+        assert_eq!(st.get(&cx, "test"), json!("b"));
+        assert!(st.menu.is_none());
+
+        let a = Act::Slider("test-slider".into(), Sl { min: 0.0, max: 1.0, step: 0.05, fmt: form::Fmt::Pct }, R::new(0.0, 0.0, 200.0, 40.0));
+        st.keyboard.focus = Some(a.identity());
+        st.acts = vec![a];
+        key(&mut st, &mut cx, 0x27, false);
+        assert_eq!(st.get(&cx, "test-slider"), json!(0.05));
+        key(&mut st, &mut cx, 0x23, false);
+        assert_eq!(st.get(&cx, "test-slider"), json!(1));
+        assert!(st.sl.is_none());
     }
 
     #[test]
@@ -313,5 +334,125 @@ mod tests {
         key(&mut st, &mut cx, 0x1B, false);
         assert!(st.picker.is_none());
         assert_eq!(st.keyboard.focus.as_ref(), Some(&trigger));
+    }
+
+    #[test]
+    fn every_page_has_a_complete_reversible_tab_cycle_at_both_widths() {
+        unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED); }
+        let g = Gfx::new(&conf::pack_dir().join(r"assets\fonts"), &std::env::temp_dir()).unwrap();
+        let mut cx = Ctx::new(false);
+        let mut count = 0;
+        for w in [1100, 700] {
+            for page in PAGES {
+                let mut st = Settings::new((w as f32, 700.0)).on_page(page.key);
+                st.rendering = true;
+                st.demo();
+                st.keyboard.focus = None;
+                st.keyboard.pending.clear();
+                let mut px = [0u8; 4];
+                let mut c = Canvas::new(&g, &mut px, 1, 1, 1.0, 0).unwrap();
+                c.w = w as f32; c.h = 700.0;
+                let mut seen = Vec::new();
+                for _ in 0..512 {
+                    key(&mut st, &mut cx, 0x09, false);
+                    c.hits.clear();
+                    st.paint(&mut c, &cx);
+                    let id = st.keyboard.focus.clone().expect("Tab must focus a control");
+                    if seen.first() == Some(&id) { break; }
+                    assert!(!seen.contains(&id), "{} at {w}: cycle repeats {id} before wrapping", page.key);
+                    let rect = c.hits.iter().find_map(|(r, hit)| hit.checked_sub(ACT0).and_then(|i| st.acts.get(i as usize)).filter(|a| a.identity() == id).map(|_| *r));
+                    let r = rect.unwrap_or_else(|| panic!("{} at {w}: {id} has no rendered hit at scroll {}", page.key, st.scroll.y));
+                    assert!(r.y >= 0.0 && r.y + r.h <= c.h, "{} at {w}: {id} is outside the window: y={} h={}", page.key, r.y, r.h);
+                    seen.push(id);
+                    count += 1;
+                }
+                assert!(seen.len() < 512, "{} at {w}: traversal never wraps", page.key);
+                for expected in seen.iter().rev() {
+                    key(&mut st, &mut cx, 0x09, true);
+                    c.hits.clear();
+                    st.paint(&mut c, &cx);
+                    assert_eq!(st.keyboard.focus.as_ref(), Some(expected), "{} at {w}: reverse traversal must undo forward traversal", page.key);
+                }
+                eprintln!("{} at {w}: {} controls traversed in both directions", page.key, seen.len());
+            }
+        }
+        eprintln!("Checked {count} focus stops across {} pages at two widths", PAGES.len());
+    }
+
+    #[test]
+    fn page_shortcuts_restore_the_previous_field_and_commit_its_edit() {
+        let mut st = Settings::new((1100.0, 700.0));
+        st.page = 0;
+        let mut cx = Ctx::new(false);
+        let field = "keyboard-test-field";
+        let mut f = Field::new(false);
+        f.kind = Kind::Text { list: false };
+        f.tb.set("edited");
+        st.fields.insert(field.into(), f);
+        st.focus = Some(field.into());
+        st.keyboard.focus = Some(Act::Field(field.into()).identity());
+        st.input(Input::Key { vk: 0x22, ctrl: true, shift: false, alt: false }, &mut cx);
+        assert_eq!(st.page, 1);
+        assert_eq!(st.get(&cx, field), json!("edited"));
+        st.input(Input::Key { vk: 0x21, ctrl: true, shift: false, alt: false }, &mut cx);
+        assert_eq!(st.page, 0);
+        assert_eq!(st.keyboard.focus, Some(Act::Field(field.into()).identity()));
+    }
+
+    #[test]
+    fn clicking_at_the_end_of_the_wake_word_allows_repeated_edits() {
+        unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED); }
+        let g = Gfx::new(&conf::pack_dir().join(r"assets\fonts"), &std::env::temp_dir()).unwrap();
+        let mut cx = Ctx::new(false);
+        cx.cfg = Config::parse(r#"{"buddies":{"listen":true,"wake":true,"wakeWord":"Zor"}}"#);
+        let mut st = Settings::new((700.0, 700.0)).on_page("voice");
+        st.rendering = true;
+        st.section_tabs.insert(st.page, "Voice commands".into());
+        let field = "buddies.wakeWord";
+        st.keyboard.focus = Some(Act::Field(field.into()).identity());
+        st.keyboard.invalidate();
+        let mut px = vec![0u8; 700 * 700 * 4];
+        let mut c = Canvas::new(&g, &mut px, 700, 700, 1.0, 0).unwrap();
+        st.paint(&mut c, &cx);
+        let (r, id) = c.hits.iter().copied().find(|(_, id)| matches!(st.act_at(*id), Some(Act::Field(k)) if k == field)).unwrap();
+        st.input(Input::Drag(id, r.x + r.w - 16.0, r.y + r.h / 2.0, Phase::Start), &mut cx);
+        st.paint(&mut c, &cx);
+        st.input(Input::Drag(id, r.x + r.w - 16.0, r.y + r.h / 2.0, Phase::End), &mut cx);
+        assert_eq!(st.fields[field].tb.caret, 3);
+        for _ in 0..3 { key(&mut st, &mut cx, 0x08, false); }
+        for ch in "Jarvis".chars() { st.input(Input::Char(ch), &mut cx); }
+        assert_eq!(st.fields[field].tb.text, "Jarvis");
+        key(&mut st, &mut cx, 0x0D, false);
+        assert_eq!(st.gs(&cx, field), "Jarvis");
+    }
+
+    #[test]
+    fn picker_cycles_both_directions_and_arrow_keys_adjust_only_the_focused_part() {
+        let mut st = Settings::new((1100.0, 700.0));
+        let mut cx = Ctx::new(false);
+        st.picker = Some(picker::Picker::new(0xFF123456, st.area));
+        st.pick_path = Some("visualizer.color".into());
+        let mut seen = vec![];
+        let first = st.keyboard.picker;
+        loop {
+            key(&mut st, &mut cx, 0x09, false);
+            if st.keyboard.picker == first { break; }
+            assert!(!seen.contains(&st.keyboard.picker));
+            seen.push(st.keyboard.picker);
+            assert!(seen.len() < 20);
+        }
+        assert_eq!(seen.len(), 18);
+        for expected in seen.iter().rev() {
+            key(&mut st, &mut cx, 0x09, true);
+            assert_eq!(st.keyboard.picker, *expected);
+        }
+        st.keyboard.picker = picker::HUE;
+        let before = st.picker.as_ref().unwrap().h;
+        key(&mut st, &mut cx, 0x27, false);
+        assert_eq!(st.picker.as_ref().unwrap().h, (before + 1.0).rem_euclid(360.0));
+        st.keyboard.picker = picker::SQ;
+        let before = st.picker.as_ref().unwrap().s;
+        key(&mut st, &mut cx, 0x25, false);
+        assert_eq!(st.picker.as_ref().unwrap().s, (before - 0.01).clamp(0.0, 1.0));
     }
 }

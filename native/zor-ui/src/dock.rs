@@ -24,10 +24,9 @@ use windows::{
     Win32::{
         Foundation::{HWND, POINT},
         UI::{
-            HiDpi::GetDpiForSystem,
             Input::KeyboardAndMouse::{keybd_event, GetAsyncKeyState, GetKeyState, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_CONTROL, VK_D, VK_LBUTTON, VK_LWIN, VK_SHIFT},
             Shell::ShellExecuteW,
-            WindowsAndMessaging::{FindWindowW, GetCursorPos, RegisterShellHookWindow, RegisterWindowMessageW, SW_SHOWNORMAL},
+            WindowsAndMessaging::{FindWindowW, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, RegisterShellHookWindow, RegisterWindowMessageW, SW_SHOWNORMAL},
         },
     },
 };
@@ -402,6 +401,8 @@ pub struct Dock {
     /// Auto-hide: the dock is drawn only while the pointer is at the bottom edge (or on the dock, plus a short grace).
     up: Cell<bool>,
     last_hit: Cell<Option<Instant>>,
+    /// Foreground changes can put another topmost window above a hovered dock.
+    foreground: Cell<isize>,
     /// The icon being pressed or dragged.
     held: Option<Held>,
     /// A drag just ended: the click that follows the release isn't a click.
@@ -426,9 +427,17 @@ pub struct Dock {
     scale: Cell<f32>,
 }
 
+/// Physical monitor bounds and this dock's DPI define both reveal and hover.
+fn pointer_in_zone(mon: [i32; 4], right: bool, up: bool, h: f32, scale: f32, x: i32, y: i32) -> bool {
+    let [l, t, r, b] = mon;
+    let zone = if up { (h * scale).ceil() as i32 + 4 } else { 2 };
+    x >= l && x < r && y >= t && y < b
+        && if right { x >= r - zone } else { y >= b - zone }
+}
+
 impl Dock {
     pub fn new(mon: [i32; 4], right: bool) -> Dock {
-        Dock { mon, right, sh: Default::default(), icons: HashMap::new(), slots: vec![], wins: vec![], hover: 0, tips: vec![], up: Cell::new(false), last_hit: Cell::new(None), held: None, dropped: false, pinned_spans: vec![],
+        Dock { mon, right, sh: Default::default(), icons: HashMap::new(), slots: vec![], wins: vec![], hover: 0, tips: vec![], up: Cell::new(false), last_hit: Cell::new(None), foreground: Cell::new(0), held: None, dropped: false, pinned_spans: vec![],
             mo: HashMap::new(), show: 0.0, span: 0.0, last: None, moving: Cell::new(false), menu_at: Cell::new(None), hover_at: None, badges: HashMap::new(), drag_over: None, tray_rect: Cell::new(R::default()), scale: Cell::new(1.0) }
     }
 
@@ -472,16 +481,28 @@ impl Dock {
     /// Updates `up` from the pointer: reveal at the monitor's bottom (or right) 2 px, stay up while over the dock.
     fn track(&self, h: f32) -> bool {
         let mut p = POINT::default();
-        let zone = if self.up.get() { (h * unsafe { GetDpiForSystem() } as f32 / 96.0) as i32 + 4 } else { 2 };
-        let [l, t, r, b] = self.mon;
-        let on = unsafe { GetCursorPos(&mut p) }.is_ok() && if self.right { p.y >= t && p.y < b && p.x >= r - zone } else { p.x >= l && p.x < r && p.y >= b - zone };
+        let on = unsafe { GetCursorPos(&mut p) }.is_ok()
+            && pointer_in_zone(self.mon, self.right, self.up.get(), h, self.scale.get(), p.x, p.y);
         // its own menu (a moment to open, then while its window exists) and its window previews keep it up too
         let menu = self.menu_at.get().is_some_and(|t| t.elapsed() < Duration::from_millis(500) || unsafe { FindWindowW(crate::win::CLASS, w!("Zor UI / menu")) }.is_ok_and(|h| !h.is_invalid()));
         if !menu && self.menu_at.get().is_some() { self.menu_at.set(None); log::line("dock: its menu closed, the dock may hide again"); }
         let hit = on || self.held.is_some() || menu || peek::showing(self.mon).is_some(); // a drag keeps the dock up
         if hit { self.last_hit.set(Some(Instant::now())); }
         let up = hit || self.last_hit.get().is_some_and(|t| t.elapsed() < Duration::from_millis(400));
+        let foreground = unsafe { GetForegroundWindow() };
+        let changed = self.foreground.replace(foreground.0 as isize) != foreground.0 as isize;
+        // Restore z-order after launch/restore/minimize without taking focus, or
+        // raising over our own menus and previews. Cursor presence, not focus,
+        // decides whether the dock remains visible.
         if up && !self.up.get() { raise_docks(); }
+        else if on && changed && !menu && peek::showing(self.mon).is_none() {
+            let mut pid = 0;
+            unsafe { GetWindowThreadProcessId(foreground, Some(&mut pid)); }
+            if pid != 0 && pid != std::process::id() {
+                log::line("dock: app focus changed under the pointer; keeping dock above it");
+                raise_docks();
+            }
+        }
         self.up.set(up);
         up
     }
@@ -594,7 +615,7 @@ impl Dock {
             }
             TRAY_ID => {
                 let r = self.tray_rect.get();
-                let (ox, oy) = self.origin(look(&Config(cx.cfg.0.clone())).h, self.scale.get());
+                let (ox, oy) = self.origin(look(&cx.cfg).h, self.scale.get());
                 let s = self.scale.get();
                 let at = if self.right { (ox + (r.x * s) as i32, oy + ((r.y + r.h / 2.0) * s) as i32) } else { (ox + ((r.x + r.w / 2.0) * s) as i32, oy + (r.y * s) as i32 - 4) };
                 log::line("dock: opening the tray flyout");
@@ -634,11 +655,11 @@ fn pill_rect(right: bool, cw: f32, ch: f32, n: usize, sep: bool, k: &Look, extra
 impl View for Dock {
     fn size(&self, _: &Gfx, cx: &Ctx, scale: f32) -> (f32, f32) {
         let [l, t, r, b] = self.mon;
-        let h = look(&Config(cx.cfg.0.clone())).h;
+        let h = look(&cx.cfg).h;
         if self.right { (h, (b - t) as f32 / scale) } else { ((r - l) as f32 / scale, h) }
     }
 
-    fn key(&self, cx: &Ctx) -> String { self.track(look(&Config(cx.cfg.0.clone())).h).to_string() }
+    fn key(&self, cx: &Ctx) -> String { self.track(look(&cx.cfg).h).to_string() }
 
     /// 16 ms frames while something moves, 50 ms while up (hover dwell, clock). Hidden and still: no paints, only `poll_ms`.
     fn frame_ms(&self) -> u32 { if self.moving.get() { 16 } else if self.up.get() || self.show > 0.0 { 50 } else { 0 } }
@@ -678,7 +699,7 @@ impl View for Dock {
         let clock = !cx.native("bar"); // no bar to hold the tray and clock: the dock does, as the taskbar does
         let extra = extras_len(clock, ver);
         let sep0 = list.iter().position(|g| !g.pinned).filter(|&i| i > 0);
-        let k = fit(look(&Config(cx.cfg.0.clone())), list.len(), sep0.is_some(), extra, if ver { c.h } else { c.w } - 2.0 * EDGE_ROOM);
+        let k = fit(look(&cx.cfg), list.len(), sep0.is_some(), extra, if ver { c.h } else { c.w } - 2.0 * EDGE_ROOM);
         let (item, icon, n) = (k.item, k.icon, list.len());
         let along = |r: R| if ver { r.y } else { r.x };
         let length = |r: R| if ver { r.h } else { r.w };
@@ -997,6 +1018,19 @@ pub fn sync(app: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dock_hover_uses_its_own_dpi_and_stays_inside_its_monitor() {
+        let mon = [0, 0, 1920, 1080];
+        assert!(pointer_in_zone(mon, false, true, 80.0, 1.5, 960, 970));
+        assert!(!pointer_in_zone(mon, false, true, 80.0, 1.0, 960, 970));
+        assert!(!pointer_in_zone(mon, false, false, 80.0, 1.5, 960, 970));
+        assert!(pointer_in_zone(mon, false, false, 80.0, 1.5, 960, 1079));
+        assert!(!pointer_in_zone(mon, false, true, 80.0, 1.5, 960, 1080));
+        assert!(pointer_in_zone(mon, true, true, 80.0, 1.5, 1810, 540));
+        assert!(!pointer_in_zone(mon, true, true, 80.0, 1.5, 1920, 540));
+        assert!(pointer_in_zone([-1920, -1080, 0, 0], false, true, 80.0, 1.5, -960, -110));
+    }
+
     fn win(id: &str, p: &str, focus: bool) -> GWin { GWin { id: id.into(), process: p.into(), focus, ..Default::default() } }
 
     #[test]

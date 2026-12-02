@@ -17,7 +17,11 @@ pub use crate::tokens::{DIVIDER_Y, ROW_GAP};
 
 #[derive(Clone)]
 pub enum Act {
+    /// Stable control identity, separate from its reusable action.
+    Control(String, Box<Act>),
     Page(usize),
+    /// A page shortcut in the content, distinct from the same page in the rail.
+    PageLink(usize),
     Switch(String),
     Seg(String, Value),
     /// path, delta, min, max
@@ -32,10 +36,18 @@ pub enum Act {
 }
 
 impl Act {
+    pub fn action(&self) -> &Act { match self { Self::Control(_, a) => a.action(), _ => self } }
+    pub fn scoped(self, section: &str) -> Act {
+        if section.is_empty() { return self; }
+        Act::Control(format!("section:{section}:{}", self.identity()), Box::new(self))
+    }
+
     /// Stable across layout, clipping and page changes.
     pub fn identity(&self) -> String {
         match self {
+            Self::Control(id, _) => id.clone(),
             Self::Page(i) => format!("page:{i}"),
+            Self::PageLink(i) => format!("page-link:{i}"),
             Self::Switch(p) => format!("switch:{p}"),
             Self::Seg(p, v) => format!("seg:{p}:{v}"),
             Self::Step(p, d, ..) => format!("step:{p}:{d}"),
@@ -50,7 +62,8 @@ impl Act {
     /// What the log says about this action (a value is left out: a field may hold a key).
     pub fn label(&self) -> String {
         match self {
-            Act::Page(i) => format!("page {i}"),
+            Act::Control(_, a) => a.label(),
+            Act::Page(i) | Act::PageLink(i) => format!("page {i}"),
             Act::Switch(p) => format!("switch {p}"),
             Act::Seg(p, v) => format!("set {p} = {v}"),
             Act::Step(p, d, ..) => format!("step {p} {d:+}"),
@@ -113,6 +126,8 @@ pub struct Pen<'p, 'a> {
     pub measured: Vec<f32>,
     pub acts: Vec<Act>,
     first: bool,
+    pub section_filter: Option<String>,
+    hidden_section: Option<(f32, bool)>,
     pub t: f32,
     /// Each `h2` title and its y (measuring pass), for "open Settings at this section".
     pub heads: Vec<(String, f32)>,
@@ -130,16 +145,17 @@ pub struct Pen<'p, 'a> {
 
 impl<'p, 'a> Pen<'p, 'a> {
     pub fn new(c: &'p mut Canvas<'a>, cx: &'p Ctx, x: f32, y: f32, w: f32, lo: f32, hi: f32) -> Pen<'p, 'a> {
-        Pen { c, cx, x, w, y, lo, hi, dry: false, measured: vec![], acts: vec![], first: true, heads: vec![], index: vec![], tags: vec![], flash: None, flash_row: None, sect: String::new(), y0: y, t: (crate::hub::now_ms() % 100_000.0) as f32 / 1000.0 }
+        Pen { c, cx, x, w, y, lo, hi, dry: false, measured: vec![], acts: vec![], first: true, section_filter: None, hidden_section: None, heads: vec![], index: vec![], tags: vec![], flash: None, flash_row: None, sect: String::new(), y0: y, t: (crate::hub::now_ms() % 100_000.0) as f32 / 1000.0 }
     }
     /// Records a control for search (before `row`, which hides rows in the measuring pass).
     pub fn tag(&mut self, label: &str, sub: &str) {
+        if self.hidden_section.is_some() { return; }
         if self.dry { self.index.push((self.sect.clone(), label.into(), sub.into())); self.tags.push((self.sect.clone(), label.into(), self.y)); }
         else if let Some((s, l, a)) = &self.flash { if *s == self.sect && l == label { self.flash_row = Some(*a); } }
     }
     pub fn col(&self, name: &str) -> Color { self.cx.theme.c(name) }
-    pub fn show(&self, h: f32) -> bool { !self.dry && self.y + h > self.lo && self.y < self.hi }
-    pub fn act(&mut self, a: Act) -> u32 { self.acts.push(a); ACT0 + self.acts.len() as u32 - 1 }
+    pub fn show(&self, h: f32) -> bool { !self.dry && self.hidden_section.is_none() && self.y + h > self.lo && self.y < self.hi }
+    pub fn act(&mut self, a: Act) -> u32 { self.acts.push(a.scoped(&self.sect)); ACT0 + self.acts.len() as u32 - 1 }
     /// Space between a card's children.
     /// A hairline sits in the gap so each setting reads as its own row.
     fn lead(&mut self) {
@@ -190,6 +206,7 @@ impl<'p, 'a> Pen<'p, 'a> {
 
     /// A group of rows with no box around it: a hairline between rows, a little air above the first and below the last.
     pub fn card(&mut self, body: impl FnOnce(&mut Pen)) {
+        if self.hidden_section.is_some() { return; }
         use crate::tokens::{SECTION_INSET, SECTION_PAD};
         let (x, w, y0) = (self.x, self.w, self.y);
         (self.x, self.w, self.y, self.first) = (x + SECTION_INSET, w - 2.0 * SECTION_INSET, y0 + SECTION_PAD, true);
@@ -200,8 +217,22 @@ impl<'p, 'a> Pen<'p, 'a> {
         self.y += 10.0;
     }
 
+    /// Discard the layout of a section outside the selected tab.
+    pub fn finish_section(&mut self) {
+        if let Some((y, first)) = self.hidden_section.take() {
+            self.y = y;
+            self.first = first;
+        }
+    }
+
     /// `h2`: a plain accent icon and a 17 px title.
     pub fn h2(&mut self, icon: &str, title: &str, extra: &str) {
+        self.finish_section();
+        self.sect = title.into();
+        if self.section_filter.as_deref().is_some_and(|selected| selected != title) {
+            self.hidden_section = Some((self.y, self.first));
+            return;
+        }
         self.y += if self.y > self.y0 + 1.0 { 20.0 } else { 6.0 };
         self.sect = title.into();
         if self.dry { self.heads.push((title.to_string(), self.y)); self.index.push((title.into(), title.into(), String::new())); }
@@ -358,7 +389,7 @@ impl Settings {
                 let sel = *v == cur;
                 c.rect(b, 6.0, if sel { p.cx.theme.c("primary") } else { p.cx.theme.c("surfaceContainer") });
                 let id = ACT0 + p.acts.len() as u32;
-                p.acts.push(Act::Seg(path.into(), json!(v)));
+                p.acts.push(Act::Seg(path.into(), json!(v)).scoped(&p.sect));
                 if c.hit(b, id) && !sel { c.rect(b, 6.0, alpha(p.cx.theme.c("onSurface"), 0.08)); }
                 c.text(l, R::new(b.x + 14.0, y, *w - 28.0, 36.0), txt(12.5, 400), p.cx.theme.c(if sel { "onPrimary" } else { "onSurface" }), Align::Center);
                 x += w + 2.0;

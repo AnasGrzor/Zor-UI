@@ -81,6 +81,7 @@ struct Ui {
     combo: HWND,
     hide: HWND,
     lively: HWND,
+    no_tiling: HWND,
     name: HWND,
     wall: HWND,
     step: HWND,
@@ -157,6 +158,7 @@ impl Ui {
         let browse = ctl(w!("BUTTON"), "Browse...", WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), none, ui_font, ID_BROWSE, 408, 213, 104, 26);
         let hide = check("Hide the Windows taskbar (auto-hide, only the Zor UI bar stays)", 28, 258, 484);
         let lively = check("Also install Lively Wallpaper (video wallpapers)", 28, 284, 484);
+        let no_tiling = check("Disable automatic tiling (keep workspaces and shortcuts)", 28, 310, 484);
         // page 2: progress
         let step = label("Starting...", 28, 76, 484, 22);
         let bar = ctl(PROGRESS_CLASSW, "", WINDOW_STYLE(if install { PBS_SMOOTH } else { PBS_MARQUEE }), none, ui_font, 0, 28, 104, 484, 18);
@@ -168,13 +170,14 @@ impl Ui {
             hwnd,
             mode,
             page: 0,
-            pages: [vec![welcome], vec![l1, combo, l2, name, l3, wall, browse, hide, lively], vec![step, bar, log], vec![done]],
+            pages: [vec![welcome], vec![l1, combo, l2, name, l3, wall, browse, hide, lively, no_tiling], vec![step, bar, log], vec![done]],
             title,
             next,
             cancel,
             combo,
             hide,
             lively,
+            no_tiling,
             name,
             wall,
             step,
@@ -222,6 +225,7 @@ impl Ui {
                     win_key: SendMessageW(self.combo, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0 == 1,
                     hide_taskbar: checked(self.hide),
                     lively: checked(self.lively),
+                    no_tiling: checked(self.no_tiling),
                     user: plan::user_arg(&text(self.name), &self.windows_user),
                     wallpaper: wall,
                 };

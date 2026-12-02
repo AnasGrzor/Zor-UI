@@ -1,0 +1,22 @@
+# Project instructions
+
+Read and follow `CLAUDE.md` for the project's existing rules.
+
+## Verify every change before reporting completion
+
+Every change requires fresh verification after the final edit. Do not report completion based only on compilation, passing tests, an old build, or checks run before the last edit.
+
+For changes to the application:
+
+1. Add or update tests that exercise the changed behavior and would catch the original problem. Run them against the final code, along with the relevant regression tests.
+2. Produce a new build containing the final changes. Verify the executable path and build freshness so you cannot accidentally run an older copy.
+3. Run that new build and exercise the changed feature through the same path the user uses. A build command, unit tests, or a static screenshot alone does not verify an interaction.
+4. Inspect the actual result. For UI changes, check the rendered layout and interactions, including switching tabs, editing controls, keyboard navigation, and affected window sizes where relevant. For other changes, check the real inputs, outputs, and side effects.
+5. Read the logs from that run and investigate errors or unexpected behavior. Follow the existing headless-process rule when choosing how to run verification.
+6. Fix failures and repeat the affected tests, build, and runtime checks after any further code change. Evidence from an earlier version does not verify the final version.
+
+Before returning to the user, state what you ran and what you observed in the new build. "It compiles" and "tests pass" are supporting evidence only; neither is an acceptable completion claim by itself. Never claim runtime verification you did not perform.
+
+If verification is blocked, continue any checks you can perform and report the specific blocker and unverified behavior. Do not call the task complete or substitute a claim that tests passed.
+
+For changes that do not affect an executable, such as project instructions, verify the saved artifact directly and check that its contents implement the request. Do not claim to have verified application behavior through a documentation edit.

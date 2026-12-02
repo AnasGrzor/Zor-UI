@@ -52,6 +52,8 @@ A feature isn't done until its log shows what happened. The log is how the user 
 
 ## Verify the work in the real app
 
+Follow `AGENTS.md` for the mandatory verification procedure. Every application change requires relevant new or updated tests, a fresh build after the final edit, and a runtime check of the changed behavior in that exact build before reporting completion. Repeat verification after further edits. Compilation and passing tests alone do not satisfy this rule.
+
 "Tests pass" and "it compiles" are not proof that a feature works, and a report may not use them as proof. Before saying a feature works, run it and watch it work.
 
 `.claude/verify-gate.js` (a Stop hook in `.claude/settings.json`) enforces this. If the app's code under `native/` changed during a turn, the agent can't finish until the installed app is the new release build, the real program has run since the last change, and zorui.log has been read since that run.

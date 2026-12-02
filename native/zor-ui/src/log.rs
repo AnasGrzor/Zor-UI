@@ -1,7 +1,6 @@
 //! zorui.log in the data folder: one timestamped line per user action and per preset / wallpaper step, so a
 //! silent failure can be traced afterwards. Past `MAX` the file moves to zorui.log.1, the older copies move up one
-//! (zorui.log.2 ...), and only the one past `KEEP` is dropped. Frame-trace lines go to their own file, so their rate can't
-//! push the real lines out.
+//! (zorui.log.2 ...), and only the one past `KEEP` is dropped.
 
 use std::{io::Write, path::Path};
 
@@ -12,9 +11,6 @@ const KEEP: u32 = 10;
 
 /// Appends `msg` to zorui.log.
 pub fn line(msg: &str) { write_to(&path(), msg); }
-
-/// Appends a TEMP frametrace line to zorui.frametrace.log, which rotates on its own.
-pub fn trace(msg: &str) { write_to(&path().with_extension("frametrace.log"), msg); }
 
 /// The real zorui.log in the data folder.
 fn real_path() -> std::path::PathBuf { crate::conf::data_dir().join("zorui.log") }
@@ -107,7 +103,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(old(&p, 1)).unwrap(), format!("gen {newest}"), "the newest copy is .1");
         assert_eq!(std::fs::read_to_string(old(&p, KEEP)).unwrap(), format!("gen {}", newest + 1 - KEEP), "KEEP copies survive");
         assert!(!old(&p, KEEP + 1).exists(), "nothing past KEEP");
-        assert_eq!(old(&p.with_extension("frametrace.log"), 2).file_name().unwrap(), "zorui.frametrace.log.2");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -11,7 +11,12 @@ use crate::{
     ui::{self, IconKind, LH},
 };
 use serde_json::{json, Value};
-use std::{collections::HashMap, path::PathBuf, sync::OnceLock};
+use std::{collections::HashMap, path::{Path, PathBuf}, sync::OnceLock, time::SystemTime};
+
+pub(super) struct WallpaperPreview {
+    modified: SystemTime,
+    image: tiny_skia::Pixmap,
+}
 
 /// World clock cities: (time zone, name).
 pub const CITIES: [(&str, &str); 20] = [
@@ -150,7 +155,7 @@ fn screen_model_choices(models: &[(String, String)], current: &str) -> Vec<(Valu
     v
 }
 /// Fewest sections that get jump chips; a page with fewer fits on screen or nearly.
-const JUMP_MIN: usize = 3;
+const JUMP_MIN: usize = 2;
 fn shows_jump(sections: usize) -> bool { sections >= JUMP_MIN }
 
 fn px(min: f64, max: f64, step: f64) -> Sl { Sl { min, max, step, fmt: Fmt::Px } }
@@ -164,7 +169,13 @@ impl Settings {
             let d = registry::def_of(self.current_page());
             p.title_cat(d.title, d.blurb, category_of_page(self.page));
             self.jump_chips(p);
-            self.body(p)
+            if shows_jump(self.sections.len()) {
+                p.section_filter = self.section_tabs.get(&self.page)
+                    .filter(|s| self.sections.contains(s))
+                    .cloned().or_else(|| self.sections.first().cloned());
+            }
+            self.body(p);
+            p.finish_section();
         } else { self.results(p) }
     }
 
@@ -177,10 +188,12 @@ impl Settings {
         dry.heads.into_iter().map(|h| h.0).collect()
     }
 
-    /// One chip per section under the page title, each scrolling to its section. Short pages get none.
+    /// Section tabs under the page title. Only the selected section is laid out.
     fn jump_chips(&mut self, p: &mut Pen) {
         if !shows_jump(self.sections.len()) { return; }
-        let items = self.sections.iter().map(|s| (s.clone(), None, false, Act::Goto(self.page, s.clone(), String::new()))).collect();
+        let selected = self.section_tabs.get(&self.page).filter(|s| self.sections.contains(s))
+            .or_else(|| self.sections.first());
+        let items = self.sections.iter().map(|s| (s.clone(), None, Some(s) == selected, Act::Do("section-tab", s.clone()))).collect();
         p.lead_gap(crate::tokens::JUMP_PAD);
         p.chips(items);
         p.lead_gap(crate::tokens::JUMP_PAD);
@@ -193,7 +206,7 @@ impl Settings {
     pub fn body(&mut self, p: &mut Pen) {
         use registry::Page;
         match self.current_page() {
-            Page::Quick => self.quick(p),
+            Page::Quick => self.quick(p, &conf::pack_dir().join("wallpaper.jpg")),
             Page::Keys => self.keys(p),
             Page::Wallpapers => self.wallpapers(p),
             Page::Presets => self.presets(p),
@@ -491,7 +504,7 @@ impl Settings {
         });
     }
 
-    fn quick(&mut self, p: &mut Pen) {
+    fn quick(&mut self, p: &mut Pen, wallpaper: &Path) {
         let (mode, scheme) = self.wallpaper_draft.as_ref().map(|d| (d.mode.clone(), d.scheme.clone())).unwrap_or_else(|| (self.info.mode.clone(), self.info.scheme.clone()));
         p.h2("wallpaper", "Wallpaper & colors", "");
         p.card(|p| {
@@ -499,8 +512,9 @@ impl Settings {
                 let lw = ((r.w - 10.0) * 1.4 / 2.4).floor();
                 let img = R::new(r.x, r.y, lw, r.h);
                 p.c.rect(img, 23.0, p.col("surfaceContainer"));
-                let wall = conf::pack_dir().join("wallpaper.jpg");
-                self.picture(p, &wall, img, 23.0);
+                if let Some(preview) = self.wallpaper_preview(p.c.g, p.c.scale, wallpaper, img) {
+                    p.c.clip_round(img, 23.0, |c| c.image(preview, img, 1.0));
+                }
                 if self.info.live {
                     let id = 0;
                     ui::chip(p.c, p.cx, img.x + 10.0, img.y + 10.0, id, Some("movie"), "Live wallpaper", false);
@@ -508,7 +522,7 @@ impl Settings {
                 let by = img.y + img.h - 46.0;
                 let bx = img.x + img.w - 10.0 - 36.0 * 3.0 - 12.0;
                 for (i, (ic, kind, act)) in [("image", IconKind::Filled, Act::Do("wall", String::new())), ("shuffle", IconKind::Tonal, Act::Do("random-online", String::new())),
-                    ("animated_images", IconKind::Tonal, Act::Page(registry::index_of(registry::Page::Wallpapers)))].into_iter().enumerate() {
+                    ("animated_images", IconKind::Tonal, Act::PageLink(registry::index_of(registry::Page::Wallpapers)))].into_iter().enumerate() {
                     let id = p.act(act);
                     ui::icon_btn(p.c, p.cx, R::new(bx + i as f32 * 42.0, by, 36.0, 36.0), id, ic, kind, 20.0, false);
                 }
@@ -901,6 +915,7 @@ impl Settings {
         });
         p.h2("toolbar", "Bar", "");
         p.card(|p| {
+            self.sw(p, "automaticTiling", "Automatic window tiling", "Arrange new windows automatically. Off: windows float; workspaces and shortcuts stay active. Existing windows keep their state", "grid_view");
             self.num(p, "workspaces", "Workspaces shown", 1, 20, "grid_view");
             self.num(p, "workspacesMain", "Workspaces on the main monitor", 1, 9, "monitor");
             self.sw(p, "workspacesRebind", "Rebind GlazeWM to match", "Changing the number above also edits and reloads GlazeWM's config. Off: only the bar changes", "sync_alt");
@@ -1101,7 +1116,7 @@ impl Settings {
                 p.left(r, "image", "Your picture", if image.is_empty() { "A PNG, JPG or WebP of the character. A plain background is fine, step 2 removes it" } else { "Picture chosen" }, w1 + w2 + 24.0);
                 let mut x = r.x + r.w;
                 if !image.is_empty() { x -= w2; let a = p.act(Act::Do("clear-buddy-image", "make".into())); ui::chip(p.c, p.cx, x, r.y + 4.0, a, Some("close"), "Clear", false); x -= 12.0; }
-                x -= w1; let a = p.act(Act::Do("pick-image", format!("buddy-make-{}", crate::hub::now_ms() as i64)));
+                x -= w1; let a = p.act(Act::Do("pick-image", "buddy-make".into()));
                 ui::chip(p.c, p.cx, x, r.y + 4.0, a, Some("folder_open"), "Choose", false);
             }
         });
@@ -1168,7 +1183,7 @@ impl Settings {
                     p.left(r, "image", "Use a picture", sub, 130.0 + w1 + w2 + 24.0);
                     let mut x = r.x + r.w;
                     if !img.is_empty() { x -= w2; let a = p.act(Act::Do("clear-buddy-image", k.into())); ui::chip(p.c, p.cx, x, r.y + 4.0, a, Some("close"), "Clear", false); x -= 12.0; }
-                    x -= w1; let a = p.act(Act::Do("pick-image", format!("buddy-{k}-{}", crate::hub::now_ms() as i64)));
+                    x -= w1; let a = p.act(Act::Do("pick-image", format!("buddy-{k}")));
                     ui::chip(p.c, p.cx, x, r.y + 4.0, a, Some("folder_open"), "Choose", false);
                 }
                 }
@@ -1817,6 +1832,21 @@ impl Settings {
 
     // ------------------------------------------------------------ pieces
 
+    /// The theme script overwrites the preview at the same path when the wallpaper changes.
+    fn wallpaper_preview(&mut self, g: &crate::gfx::Gfx, scale: f32, path: &Path, r: R) -> Option<&tiny_skia::Pixmap> {
+        let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
+        let w = (r.w * scale).round() as u32;
+        let h = (r.h * scale).round() as u32;
+        if !self.wallpaper_preview.as_ref().is_some_and(|preview| {
+            preview.modified == modified && preview.image.width() == w && preview.image.height() == h
+        }) {
+            // A paint can race with the writer. Retry failed decodes on the next paint.
+            let image = g.load_image(path, w, h)?;
+            self.wallpaper_preview = Some(WallpaperPreview { modified, image });
+        }
+        self.wallpaper_preview.as_ref().map(|preview| &preview.image)
+    }
+
     /// The cover-cropped picture at `path` decoded for a `w` x `h` CSS px box (cached), if it exists and decodes.
     pub fn pic(&mut self, g: &crate::gfx::Gfx, scale: f32, path: &std::path::Path, w: f32, h: f32) -> Option<&tiny_skia::Pixmap> {
         let (pw, ph) = ((w * scale).round() as u32, (h * scale).round() as u32);
@@ -1987,6 +2017,43 @@ mod tests {
         let _ = std::fs::remove_file(&f);
     }
 
+    #[test]
+    fn quick_repaints_wallpaper_replaced_at_the_same_path() {
+        use crate::{app::Ctx, gfx::{Canvas, Gfx}};
+        use std::{fs, time::Duration};
+
+        unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED); }
+        let dir = std::env::temp_dir().join(format!("zor-quick-preview-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("wallpaper.jpg");
+        let g = Gfx::new(&conf::pack_dir().join(r"assets\fonts"), &dir).unwrap();
+        let cx = Ctx::new(true);
+        let mut st = Settings::new((700.0, 480.0));
+        let write_preview = |color, modified| {
+            let mut image = tiny_skia::Pixmap::new(8, 8).unwrap();
+            image.fill(color);
+            fs::write(&path, crate::creator::encode_png(&image).unwrap()).unwrap();
+            fs::OpenOptions::new().write(true).open(&path).unwrap().set_modified(modified).unwrap();
+        };
+        let mut paint_preview = || {
+            let mut pixels = vec![0; 700 * 480 * 4];
+            let mut canvas = Canvas::new(&g, &mut pixels, 700, 480, 1.0, 0).unwrap();
+            let mut p = Pen::new(&mut canvas, &cx, 0.0, 0.0, 700.0, 0.0, 480.0);
+            st.quick(&mut p, &path);
+            let offset = (120 * 700 + 120) * 4;
+            <[u8; 4]>::try_from(&pixels[offset..offset + 4]).unwrap()
+        };
+
+        let now = SystemTime::now();
+        write_preview(tiny_skia::Color::from_rgba8(255, 0, 255, 255), now - Duration::from_secs(2));
+        let before = paint_preview();
+        write_preview(tiny_skia::Color::from_rgba8(0, 255, 0, 255), now);
+        let after = paint_preview();
+        fs::remove_file(path).unwrap();
+        assert_eq!(before, [255, 0, 255, 255]);
+        assert_eq!(after, [0, 255, 0, 255]);
+    }
+
     use super::*;
 
     fn model_list() -> Vec<(String, String)> {
@@ -2124,7 +2191,23 @@ mod page_header_tests {
         let names = st.section_names(&mut c, &cx, 600.0);
         assert!(shows_jump(names.len()), "the Bar page has many sections: {names:?}");
         assert!(names.iter().any(|n| n == "Bar"), "{names:?}");
-        assert!(!shows_jump(2) && shows_jump(3));
+        assert!(!shows_jump(1) && shows_jump(2));
+        st.sections = names;
+        st.section_tabs.insert(st.page, "Bar".into());
+        let mut p = Pen::new(&mut c, &cx, 0.0, 0.0, 600.0, 0.0, 800.0);
+        p.dry = true;
+        st.page(&mut p);
+        assert_eq!(p.heads.iter().map(|h| h.0.as_str()).collect::<Vec<_>>(), vec!["Bar"]);
+        assert!(!p.tags.is_empty());
+        assert!(p.tags.iter().all(|t| t.0 == "Bar"));
+        let selected_height = p.y;
+        st.section_tabs.insert(st.page, "Pomodoro".into());
+        let mut p = Pen::new(&mut c, &cx, 0.0, 0.0, 600.0, 0.0, 800.0);
+        p.dry = true;
+        st.page(&mut p);
+        assert_eq!(p.heads.iter().map(|h| h.0.as_str()).collect::<Vec<_>>(), vec!["Pomodoro"]);
+        assert!(p.tags.iter().all(|t| t.0 == "Pomodoro"));
+        assert!(p.y < selected_height, "hidden sections must not occupy space");
     }
 
     #[test]

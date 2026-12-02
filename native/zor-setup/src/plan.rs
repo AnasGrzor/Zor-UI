@@ -7,6 +7,7 @@ pub struct Options {
     pub win_key: bool,
     pub hide_taskbar: bool,
     pub lively: bool,
+    pub no_tiling: bool,
     pub user: String,
     pub wallpaper: String,
 }
@@ -20,6 +21,9 @@ impl Options {
         }
         if self.hide_taskbar {
             a.push("-HideTaskbar".into());
+        }
+        if self.no_tiling {
+            a.push("-NoTiling".into());
         }
         if self.lively {
             a.push("-WithLively".into());
@@ -85,10 +89,10 @@ mod tests {
 
     #[test]
     fn every_option_becomes_its_parameter() {
-        let o = Options { win_key: true, hide_taskbar: true, lively: true, user: "Ana".into(), wallpaper: r"C:\p\w.jpg".into() };
+        let o = Options { win_key: true, hide_taskbar: true, lively: true, no_tiling: true, user: "Ana".into(), wallpaper: r"C:\p\w.jpg".into() };
         assert_eq!(
             o.script_args(),
-            ["-Mod", "win", "-HideTaskbar", "-WithLively", "-Wallpaper", r"C:\p\w.jpg", "-UserName", "Ana"]
+            ["-Mod", "win", "-HideTaskbar", "-NoTiling", "-WithLively", "-Wallpaper", r"C:\p\w.jpg", "-UserName", "Ana"]
         );
     }
 

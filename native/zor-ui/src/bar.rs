@@ -1084,6 +1084,9 @@ impl View for Bar {
     // bar ~0.2 px at a time or with the same levels: ~400 ms of UI time a second.
     fn frame_ms(&self) -> u32 { if self.island.moving() || self.di_fade.is_some() { 16 } else if self.scrolling || self.viz_loud { 33 } else if self.eq || self.mic_live { 50 } else if self.pulsing { 100 } else { 0 } }
 
+    // A quiet visualizer needs to detect sound resuming even while the bar is still.
+    fn poll_ms(&self) -> u32 { if self.viz_stream.is_some() { 50 } else { 0 } }
+
     fn paint(&mut self, c: &mut Canvas, cx: &Ctx) {
         self.mic_live = false; // island() turns it back on
         self.eq = false; // island() turns it back on; off when the island isn't on this bar

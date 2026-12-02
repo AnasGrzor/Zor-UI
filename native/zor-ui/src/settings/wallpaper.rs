@@ -428,11 +428,11 @@ mod tests {
                 );
                 let mut p = Pen::new(&mut c, &cx, 12.0, 8.0, width as f32 - 24.0, 0.0, 1600.0);
                 s.wallpaper_palettes(&mut p);
-                assert!(p.acts.iter().any(|a| matches!(a, Act::Do("wall-apply", _))));
+                assert!(p.acts.iter().any(|a| matches!(a.action(), Act::Do("wall-apply", _))));
                 assert!(p
                     .acts
                     .iter()
-                    .any(|a| matches!(a, Act::Do("wall-cancel", _))));
+                    .any(|a| matches!(a.action(), Act::Do("wall-cancel", _))));
             }
             for px in pixels.as_chunks_mut::<4>().0.iter_mut() {
                 px.swap(0, 2);

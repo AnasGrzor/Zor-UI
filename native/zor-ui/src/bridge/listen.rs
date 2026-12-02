@@ -173,6 +173,7 @@ fn wake(args: &[String], out: &Sink) {
 /// `wav` (a test stand-in for the mic) is heard as the only phrase.
 fn spot(k: Spotter, words: &[String], dir: &str, mic: &str, wav: &str, clean: Clean, out: &Sink) {
     let never = std::env::temp_dir().join("zorui-wake-never"); // nobody writes it: only dropping the stream ends the loop
+    let listen_for_zor = crate::assist::wakes_on_zor(words);
     let mut once = false;
     while !out.stopped() && !once {
         once = !wav.is_empty();
@@ -189,7 +190,7 @@ fn spot(k: Spotter, words: &[String], dir: &str, mic: &str, wav: &str, clean: Cl
                     out.emit(&json!({ "heard": quick }));
                     continue;
                 }
-                if named.is_none() && !greeted(&quick) {
+                if named.is_none() && !greeted(&quick) && !(listen_for_zor && possible_zor(&quick)) {
                     crate::log::line(&format!("wake: {secs:.1} s of sound, the small model heard {quick:?}, no wake word {words:?} in it"));
                     continue;
                 }
@@ -198,14 +199,21 @@ fn spot(k: Spotter, words: &[String], dir: &str, mic: &str, wav: &str, clean: Cl
                 crate::log::line(&format!("wake: {secs:.1} s of sound, the small model heard {quick:?}, the full model loaded and heard {text:?} in {} ms",
                     t0.elapsed().as_millis()));
                 match text {
-                    Ok(t) if !t.trim().is_empty() => { out.emit(&json!({ "heard": t.trim() })); }
-                    Ok(_) => {}
+                    Ok(t) if crate::assist::after_wake(&t, words).is_some() => { out.emit(&json!({ "heard": t.trim() })); }
+                    Ok(_) => crate::log::line(&format!("wake: the full model did not confirm a wake word {words:?}")),
                     Err(e) => { out.emit(&json!({ "error": e })); }
                 }
             }
             Ok(_) => {}
         }
     }
+}
+
+/// How the small model has transcribed "Zor" and "Hey Zor". The full model must confirm these.
+fn possible_zor(text: &str) -> bool {
+    let mut words = text.split_whitespace();
+    matches!((words.next(), words.next()),
+        (Some("HAYS" | "HIS"), Some("OR")) | (Some("HIS"), Some("ART")) | (Some("SURE"), None))
 }
 
 /// `text` starts with a word people say before a name ("hey", "ok") and has more after it, so it may hold a wake word the
@@ -879,6 +887,15 @@ mod tests {
         assert!(!greeted("I NEED TO GET TO THE STORE"));
         assert!(!greeted(""));
         assert!(!greeted("A"), "a greeting with no name after it");
+    }
+
+    #[test]
+    fn zor_sound_alikes_get_checked_by_the_full_model() {
+        for heard in ["HAYS OR", "HIS OR", "HIS ART OPEN SETTINGS", "SURE"] {
+            assert!(possible_zor(heard));
+        }
+        assert!(!possible_zor("SURE I CAN DO THAT"));
+        assert!(!possible_zor("HEY SAM"));
     }
 
     #[test]

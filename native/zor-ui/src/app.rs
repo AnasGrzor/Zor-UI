@@ -156,7 +156,7 @@ pub struct App {
     netmon: sys::NetMon,
     ticks: u64,
     msg: HWND,
-    frame: u32,
+    frame: FrameSchedule,
     /// timeBeginPeriod(1) is active: without it a 16 ms timer fires every 15.6 or 31 ms.
     hires: bool,
     /// Game mode: the windows that were showing when a full-screen app took over (None = shell is live).
@@ -185,6 +185,22 @@ static PACE: (Mutex<u32>, std::sync::Condvar) = (Mutex::new(0), std::sync::Condv
 static PACE_THREAD: OnceLock<()> = OnceLock::new();
 const PACE_MAX: u32 = 50;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FrameSchedule {
+    ms: u32,
+    paced: bool,
+}
+
+impl FrameSchedule {
+    fn include(&mut self, animation: u32, poll: u32) {
+        for (ms, paced) in [(animation, animation <= PACE_MAX), (poll, false)] {
+            if ms != 0 && (self.ms == 0 || ms < self.ms || (ms == self.ms && paced)) {
+                *self = Self { ms, paced };
+            }
+        }
+    }
+}
+
 /// Paces FRAME at `ms` (0: off).
 fn pace_set(ms: u32, msg: HWND) {
     let mut g = lock_pace();
@@ -205,11 +221,20 @@ fn pace_set(ms: u32, msg: HWND) {
                         *g
                     };
                     let t = std::time::Instant::now();
-                    unsafe { let _ = windows::Win32::Graphics::Dwm::DwmFlush(); }
-                    // DwmFlush returns at once when composition is off: don't spin
-                    if let Some(rest) = std::time::Duration::from_millis(1).checked_sub(t.elapsed()) { std::thread::sleep(rest); }
-                    vsync = (vsync * 7 + t.elapsed()) / 8;
-                    if pace_due(ms, posted.elapsed(), vsync) {
+                    let flushed = unsafe { windows::Win32::Graphics::Dwm::DwmFlush().is_ok() };
+                    let elapsed = t.elapsed();
+                    let ready = if !flushed || elapsed < std::time::Duration::from_millis(1) {
+                        // DWM can return immediately when composition is unavailable.
+                        let remaining = std::time::Duration::from_millis(ms as u64).saturating_sub(posted.elapsed());
+                        let guard = lock_pace();
+                        let (guard, _) = PACE.1.wait_timeout_while(guard, remaining, |current| *current == ms)
+                            .unwrap_or_else(|e| e.into_inner());
+                        *guard == ms
+                    } else {
+                        vsync = (vsync * 7 + elapsed) / 8;
+                        pace_due(ms, posted.elapsed(), vsync) && *lock_pace() == ms
+                    };
+                    if ready {
                         posted = std::time::Instant::now();
                         unsafe { let _ = PostMessageW(HWND(msg as *mut _), WM_TIMER, WPARAM(FRAME), LPARAM(0)); }
                     }
@@ -225,46 +250,6 @@ fn pace_due(ms: u32, since: std::time::Duration, vsync: std::time::Duration) -> 
 }
 
 fn lock_pace() -> std::sync::MutexGuard<'static, u32> { PACE.0.lock().unwrap_or_else(|e| e.into_inner()) }
-
-// TEMP frametrace: per-second FRAME rate, handler time and per-window update counts into zorui.frametrace.log. Remove with the measurement.
-#[derive(Default)]
-struct Trace { ticks: u32, busy_ns: u128, max_ns: u128, since: Option<std::time::Instant>, ms16: u32, parts: std::collections::BTreeMap<String, (u32, u32, u128)> }
-static TRACE: Mutex<Option<Trace>> = Mutex::new(None);
-
-/// One window's update in a FRAME tick: `due` = it painted, otherwise it only checked for changes.
-fn trace_part(part: &str, due: bool, busy: std::time::Duration) {
-    let Ok(mut g) = TRACE.lock() else { return };
-    let t = g.get_or_insert_with(Trace::default);
-    let e = t.parts.entry(part.to_string()).or_insert((0, 0, 0));
-    if due { e.0 += 1; } else { e.1 += 1; }
-    e.2 += busy.as_nanos();
-}
-
-/// TEMP frametrace: which message bumped the shared ver (counted in the summary as `ver<-msg/wp`).
-fn trace_bump(msg: u32, wp: usize) {
-    let Ok(mut g) = TRACE.lock() else { return };
-    let t = g.get_or_insert_with(Trace::default);
-    t.parts.entry(format!("ver<-{msg:x}/{wp}")).or_insert((0, 0, 0)).0 += 1;
-}
-
-fn trace_frame(busy: std::time::Duration, frame_ms: u32) {
-    let Ok(mut g) = TRACE.lock() else { return };
-    let t = g.get_or_insert_with(Trace::default);
-    let now = std::time::Instant::now();
-    let since = *t.since.get_or_insert(now);
-    t.ticks += 1;
-    t.busy_ns += busy.as_nanos();
-    t.max_ns = t.max_ns.max(busy.as_nanos());
-    if frame_ms == 16 { t.ms16 += 1; }
-    let secs = now.duration_since(since).as_secs_f64();
-    if secs >= 1.0 {
-        let n = t.ticks as f64;
-        let parts: Vec<String> = t.parts.iter().map(|(k, (due, idle, ns))| format!("{k}: paint {due} check {idle} {:.2}ms", *ns as f64 / 1e6)).collect();
-        crate::log::trace(&format!("[frametrace] {:.1} fps (16 ms views {}/{} ticks), handler avg {:.2} ms, max {:.2} ms over {:.2} s | {}",
-            n / secs, t.ms16, t.ticks, t.busy_ns as f64 / n / 1e6, t.max_ns as f64 / 1e6, secs, parts.join("; ")));
-        *t = Trace::default();
-    }
-}
 
 const HOVER: usize = 3;
 /// While the tray flyout is open: watches for a click outside it, the only thing that closes it.
@@ -291,7 +276,7 @@ impl App {
             cfg_file: Watched::new(pack.join("config.json")),
             ws_main: None,
             theme_file: Watched::new(pack.join("theme.json")),
-            cpu: util::Cpu::new(), netmon: sys::NetMon::default(), ticks: 0, msg, frame: 0, hires: false, game: None, game_votes: 0, started: false, _streams: vec![],
+            cpu: util::Cpu::new(), netmon: sys::NetMon::default(), ticks: 0, msg, frame: FrameSchedule::default(), hires: false, game: None, game_votes: 0, started: false, _streams: vec![],
         };
         app.reload();
         assist::wake_sync(&app.cx.cfg);
@@ -470,18 +455,27 @@ impl App {
     /// Keeps a fast timer running while any view animates.
     fn frames(&mut self) {
         if self.game.is_some() { return; }
-        let ms = self.bars.iter().chain(self.wins.iter()).chain(self.pops.iter().map(|p| &p.win)).chain(self.closing.iter()).chain(self.menu.iter().map(|m| &m.0)).map(|w| if w.gliding { 16 } else { [w.view.frame_ms(), w.view.poll_ms()].into_iter().filter(|&m| m > 0).min().unwrap_or(0) }).chain(self.cx.theme.animating().then_some(16)).filter(|&m| m > 0).min().unwrap_or(0);
-        // a 16 ms view counts as gliding too: its frames need the 1 ms timer resolution (the island spring never set gliding)
-        let glide = self.bars.iter().chain(self.wins.iter()).chain(self.pops.iter().map(|p| &p.win)).chain(self.closing.iter()).chain(self.menu.iter().map(|m| &m.0)).any(|w| w.gliding || w.view.frame_ms() == 16);
-        if glide != self.hires {
-            unsafe { if glide { windows::Win32::Media::timeBeginPeriod(1); } else { windows::Win32::Media::timeEndPeriod(1); } }
-            self.hires = glide;
+        let mut schedule = FrameSchedule::default();
+        for w in self.bars.iter().chain(self.wins.iter()).chain(self.pops.iter().map(|p| &p.win)).chain(self.closing.iter()).chain(self.menu.iter().map(|m| &m.0)) {
+            schedule.include(w.animation_ms(), w.view.poll_ms());
         }
-        if ms != self.frame {
-            let pace = ms > 0 && ms <= PACE_MAX;
-            pace_set(if pace { ms } else { 0 }, self.msg);
-            unsafe { if ms > 0 && !pace { SetTimer(self.msg, FRAME, ms, None); } else { let _ = KillTimer(self.msg, FRAME); } }
-            self.frame = ms;
+        if self.cx.theme.animating() { schedule.include(16, 0); }
+        self.set_frame_schedule(schedule);
+    }
+
+    fn set_frame_schedule(&mut self, schedule: FrameSchedule) {
+        let hires = schedule.paced && schedule.ms == 16;
+        if hires != self.hires {
+            unsafe { if hires { windows::Win32::Media::timeBeginPeriod(1); } else { windows::Win32::Media::timeEndPeriod(1); } }
+            self.hires = hires;
+        }
+        if schedule != self.frame {
+            pace_set(if schedule.paced { schedule.ms } else { 0 }, self.msg);
+            unsafe {
+                if schedule.ms > 0 && !schedule.paced { SetTimer(self.msg, FRAME, schedule.ms, None); }
+                else { let _ = KillTimer(self.msg, FRAME); }
+            }
+            self.frame = schedule;
         }
     }
 
@@ -535,9 +529,7 @@ impl App {
         (self.menu, self.popup, self.pending, self.shown) = (None, None, None, None);
         let hid = self.bars.iter().chain(self.wins.iter()).filter(|w| w.visible()).map(|w| { w.hide(); w.hwnd }).collect();
         self.game = Some(hid);
-        pace_set(0, self.msg);
-        unsafe { let _ = KillTimer(self.msg, FRAME); }
-        self.frame = 0;
+        self.set_frame_schedule(FrameSchedule::default());
     }
 
     fn resume(&mut self) {
@@ -892,10 +884,8 @@ impl App {
     }
 
     fn on(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) {
-        let ver = self.cx.ver; // TEMP frametrace
         self.dispatch(hwnd, msg, wp, lp);
         self.run_actions();
-        if self.cx.ver != ver { trace_bump(msg, wp.0); } // TEMP frametrace
     }
 
     fn dispatch(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) {
@@ -910,24 +900,17 @@ impl App {
                     if !hide { if let Some(front) = tray::raise_taskbar() { crate::log::line(&format!("taskbar lost topmost; raised it (window in front: {front:?})")); } }
                 }
                 (WM_TIMER, FRAME) => {
-                    let t0 = std::time::Instant::now(); // TEMP frametrace
+                    if self.frame.ms == 0 { return; }
                     if self.cx.theme.advance() { self.cx.ver += 1; }
-                    // each view paints at its own rate: a tile that wants 33 ms frames must not drag the
-                    // bar, the desk cards and the island down to 30 fps with it
                     let now = std::time::Instant::now();
                     for w in self.bars.iter_mut().chain(self.wins.iter_mut()).chain(self.pops.iter_mut().map(|p| &mut p.win)) {
-                        let ms = if w.gliding { 16 } else { w.view.frame_ms() };
-                        let due = ms > 0 && w.due(now, ms);
-                        let tu = std::time::Instant::now(); // TEMP frametrace
-                        w.update(&self.g, &self.cx, due);
-                        trace_part(w.part_name(), due, tu.elapsed()); // TEMP frametrace
+                        w.update_frame(&self.g, &self.cx, now);
                     }
                     // a closing panel repaints every frame (its key doesn't change while it shrinks), then goes
                     for w in self.closing.iter_mut() { w.update(&self.g, &self.cx, true); }
                     self.closing.retain(|w| self.cx.motion && !w.shrunk());
                     self.menu_check();
                     self.frames();
-                    trace_frame(t0.elapsed(), self.frame); // TEMP frametrace
                 }
                 (WM_TIMER, HOVER) => self.show_popup(),
                 (WM_TIMER, OUTSIDE) => self.outside_check(),
@@ -1112,6 +1095,75 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn frame_updates_skip_static_windows_and_keep_polling_and_animation_live() {
+        use super::*;
+        use std::{cell::Cell, rc::Rc, time::{Duration, Instant}};
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+
+        #[derive(Default)]
+        struct State {
+            key: Cell<u32>,
+            checks: Cell<u32>,
+            paints: Cell<u32>,
+            animation: Cell<u32>,
+            poll: Cell<u32>,
+        }
+        struct Probe(Rc<State>);
+        impl win::View for Probe {
+            fn size(&self, _: &Gfx, _: &Ctx, _: f32) -> (f32, f32) { (16.0, 16.0) }
+            fn key(&self, _: &Ctx) -> String {
+                self.0.checks.set(self.0.checks.get() + 1);
+                self.0.key.get().to_string()
+            }
+            fn paint(&mut self, _: &mut crate::gfx::Canvas, _: &Ctx) {
+                self.0.paints.set(self.0.paints.get() + 1);
+            }
+            fn frame_ms(&self) -> u32 { self.0.animation.get() }
+            fn poll_ms(&self) -> u32 { self.0.poll.get() }
+        }
+
+        unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
+        win::register(Some(wndproc));
+        let g = Gfx::new(&conf::pack_dir().join("assets/fonts"), &std::env::temp_dir()).unwrap();
+        let mut cx = Ctx::new(false);
+        let state = Rc::new(State::default());
+        let mut w = Win::new(Box::new(Probe(state.clone())), "Zor UI / frame test", 0, 0, win::Z::Normal, true).unwrap();
+        w.update(&g, &cx, true);
+        assert!(!w.visible());
+        w.update_frame(&g, &cx, Instant::now());
+        assert_eq!((state.checks.get(), state.paints.get()), (1, 1));
+
+        cx.ver += 1;
+        w.update_frame(&g, &cx, Instant::now());
+        assert_eq!(state.paints.get(), 2);
+
+        state.poll.set(50);
+        w.update_frame(&g, &cx, Instant::now());
+        assert_eq!((state.checks.get(), state.paints.get()), (3, 2));
+        state.key.set(1);
+        w.update_frame(&g, &cx, Instant::now());
+        assert_eq!(state.paints.get(), 3);
+
+        state.poll.set(0);
+        state.animation.set(16);
+        w.update_frame(&g, &cx, Instant::now() + Duration::from_millis(16));
+        assert_eq!(state.paints.get(), 4);
+    }
+
+    #[test]
+    fn polling_alone_does_not_start_the_compositor_pacer() {
+        use super::FrameSchedule;
+        let mut schedule = FrameSchedule::default();
+        schedule.include(0, 50);
+        schedule.include(100, 0);
+        assert_eq!(schedule, FrameSchedule { ms: 50, paced: false });
+        schedule.include(50, 0);
+        assert_eq!(schedule, FrameSchedule { ms: 50, paced: true });
+        schedule.include(16, 50);
+        assert_eq!(schedule, FrameSchedule { ms: 16, paced: true });
+    }
+
     #[test]
     fn the_pacer_runs_33_ms_views_at_30_fps() {
         let fps = |ms: u32, hz: f64| {

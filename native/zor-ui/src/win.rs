@@ -317,7 +317,7 @@ impl Win {
     /// Mouse input goes through the window: it is fading out and must not take clicks.
     pub fn pass_mouse(&self) { unsafe { let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE); SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex | WS_EX_TRANSPARENT.0 as isize); } }
     pub fn visible(&self) -> bool { unsafe { IsWindowVisible(self.hwnd).as_bool() } }
-    pub fn part_name(&self) -> &str { &self.part } // TEMP frametrace
+    pub fn part_name(&self) -> &str { &self.part }
 
     pub fn pos(&self) -> (i32, i32) {
         let mut r = RECT::default();
@@ -357,6 +357,18 @@ impl Win {
         now.duration_since(self.painted) >= std::time::Duration::from_millis((ms - ms / 4) as u64)
     }
 
+    pub fn animation_ms(&self) -> u32 {
+        if self.gliding { 16 } else { self.view.frame_ms() }
+    }
+
+    /// Static windows still update on input, data changes and the regular clock tick.
+    pub fn update_frame(&mut self, g: &Gfx, cx: &Ctx, now: std::time::Instant) {
+        let ms = self.animation_ms();
+        if ms != 0 || self.view.poll_ms() != 0 || self.last.0 != cx.ver {
+            self.update(g, cx, ms != 0 && self.due(now, ms));
+        }
+    }
+
     /// Repaints if the view's picture could have changed (data version, time key, hover, DPI).
     pub fn update(&mut self, g: &Gfx, cx: &Ctx, force: bool) {
         let _preview = (self.part != "settings").then(crate::conf::hide_preview);
@@ -373,7 +385,6 @@ impl Win {
         let px = ((w * s).ceil() as i32, (h * s).ceil() as i32);
         let now = (cx.ver, key, self.hover, px);
         if !force && now == self.last { return; }
-        if !force { let why = if self.last.0 != now.0 { "ver" } else if self.last.1 != now.1 { "key" } else if self.last.2 != now.2 { "hover" } else { "px" }; crate::log::trace(&format!("[frametrace-why] {} {why}", self.part)); } // TEMP frametrace
         self.last = now;
         unsafe {
             if px != self.px || self.bits.is_null() {

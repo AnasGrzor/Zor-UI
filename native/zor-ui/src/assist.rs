@@ -1200,19 +1200,30 @@ pub fn wake_names(cfg: &Config) -> Vec<String> {
 /// Words said before a name to call the buddy. "a" and "hay" are how recognizers often write "hey".
 pub const WAKE_GREETINGS: [&str; 8] = ["hey", "hi", "hello", "ok", "okay", "yo", "a", "hay"];
 
+fn wake_spelling(word: &str) -> String {
+    word.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+pub fn wakes_on_zor(names: &[String]) -> bool {
+    names.iter().any(|name| wake_spelling(name) == "zor")
+}
+
 /// The request after the wake word in `heard` ("Hey Gojo, play woh" gives "play woh", "Gojo" gives ""), or None when there is none.
 /// The name counts at the start, or anywhere right after a greeting. Recognizers split names and get a letter wrong, so
 /// "Go Jo" and "Gojoe" count too.
 pub fn after_wake(heard: &str, names: &[String]) -> Option<String> {
-    let bare = |w: &str| w.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
     let words: Vec<&str> = heard.split_whitespace().collect();
-    let greeting = |i: usize| WAKE_GREETINGS.contains(&bare(words[i]).as_str());
+    // Both recognizers can join "Hey Zor" into one word.
+    if wakes_on_zor(names) && words.first().is_some_and(|word| matches!(wake_spelling(word).as_str(), "hazor" | "heyzor" | "hayzor")) {
+        return Some(words[1..].join(" "));
+    }
+    let greeting = |i: usize| WAKE_GREETINGS.contains(&wake_spelling(words[i]).as_str());
     let starts = std::iter::once(usize::from(!words.is_empty() && greeting(0))).chain((0..words.len()).filter(|&i| greeting(i)).map(|i| i + 1));
     for at in starts {
-        for name in names.iter().map(|n| bare(n)).filter(|n| !n.is_empty()) {
+        for name in names.iter().map(|n| wake_spelling(n)).filter(|n| !n.is_empty()) {
             for n in 1..=3 {
                 let Some(said) = words.get(at..at + n) else { break };
-                if close(&said.iter().map(|w| bare(w)).collect::<String>(), &name) { return Some(words[at + n..].join(" ")); }
+                if close(&said.iter().map(|w| wake_spelling(w)).collect::<String>(), &name) { return Some(words[at + n..].join(" ")); }
             }
         }
     }
@@ -1276,6 +1287,16 @@ mod tests {
         assert_eq!(wake_words(&c), ["Satoru", "Geto"], "no wake word set: the names wake them");
         let c = cfg(serde_json::json!({ "buddies": { "wakeWord": " Jarvis ", "a": { "character": "gojo", "name": "Satoru" } } }));
         assert_eq!(wake_words(&c), ["Jarvis"], "a wake word set takes the place of the names");
+    }
+
+    #[test]
+    fn zor_accepts_a_joined_greeting_without_accepting_unrelated_words() {
+        let names = ["Zor".into()];
+        assert_eq!(after_wake("Hazor.", &names).as_deref(), Some(""));
+        assert_eq!(after_wake("HAZOR WHAT TIME IS IT", &names).as_deref(), Some("WHAT TIME IS IT"));
+        assert_eq!(after_wake("Sure", &names), None);
+        assert_eq!(after_wake("His art is on display", &names), None);
+        assert_eq!(after_wake("Hazor", &["Jarvis".into()]), None);
     }
 
     #[test]

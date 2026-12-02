@@ -17,6 +17,8 @@
   Image to theme from. Defaults to your current Windows wallpaper.
 .PARAMETER UserName
   Name shown in the greeting and sidebar. Defaults to your Windows user name.
+.PARAMETER NoTiling
+  Float windows by default while keeping GlazeWM workspaces and shortcuts.
 .PARAMETER WithLively
   Also install Lively Wallpaper for video (live) wallpapers. Not needed if you have Wallpaper Engine:
   Zor UI uses Wallpaper Engine automatically when it's installed through Steam.
@@ -28,7 +30,8 @@ param(
   [string]$Wallpaper = '',
   [string]$UserName = '',
   [int]$Workspaces = 10,
-  [switch]$WithLively
+  [switch]$WithLively,
+  [switch]$NoTiling
 )
 
 $ErrorActionPreference = 'Stop'
@@ -229,6 +232,9 @@ $mainIdx = [Math]::Max(0, [array]::IndexOf($screens, ($screens | Where-Object Pr
 $secondIdx = if ($screens.Count -gt 1) { @(0..($screens.Count - 1) | Where-Object { $_ -ne $mainIdx })[0] } else { 1 }
 $yaml = $yaml.Replace('{{MOD}}', $modKey).Replace('{{OVERVIEW}}', $overview)
 $yaml = $yaml.Replace('{{MAIN}}', $mainIdx).Replace('{{SECOND}}', $secondIdx)
+if ($NoTiling) {
+  $yaml = $yaml.Replace("initial_state: 'tiling'", "initial_state: 'floating'").Replace('centered: true', 'centered: false')
+}
 Write-Text $glazeCfg $yaml
 Info "modifier key: $modKey"
 

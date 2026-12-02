@@ -226,7 +226,9 @@ impl Scroll {
     }
     /// Like `wheel`, but `y` eases to the new spot: call `ease` once per frame while `moving`.
     pub fn glide(&mut self, d: i32, content_h: f32, view_h: f32) {
-        self.tgt = Some(self.tgt.unwrap_or(self.y) - d as f32 / 120.0 * 48.0);
+        let step = -d as f32 / 120.0 * 48.0;
+        let base = self.tgt.filter(|t| (*t - self.y) * step >= 0.0).unwrap_or(self.y);
+        self.tgt = Some(base + step);
         self.clamp(content_h, view_h);
     }
     /// Glides to offset `y` (clamped to the content).
@@ -236,13 +238,13 @@ impl Scroll {
         if let Some(v) = self.pend.take() { self.y = v; self.tgt = None; self.at = None; self.clamp(content_h, view_h); }
     }
     pub fn moving(&self) -> bool { self.tgt.is_some() }
-    /// Moves `y` toward the target by elapsed time (about 70 ms time constant), so the glide takes
+    /// Moves `y` toward the target by elapsed time (about 35 ms time constant), so the glide takes
     /// the same time at any frame rate.
     pub fn ease(&mut self) {
         let Some(t) = self.tgt else { self.at = None; return };
         let now = std::time::Instant::now();
         let dt = self.at.replace(now).map_or(0.016, |a| (now - a).as_secs_f32().clamp(0.001, 0.05));
-        if (t - self.y).abs() > 0.5 { self.y += (t - self.y) * (1.0 - (-dt / 0.07).exp()); } else { self.y = t; self.tgt = None; self.at = None; }
+        if (t - self.y).abs() > 0.5 { self.y += (t - self.y) * (1.0 - (-dt / 0.035).exp()); } else { self.y = t; self.tgt = None; self.at = None; }
     }
     /// Draws `body(canvas, top)` clipped to `r`, where `top` is the y of the content's first pixel
     /// (r.y - scroll), plus a thin scrollbar. Skip items outside the view yourself: hit spots ignore the clip.
@@ -317,11 +319,13 @@ impl TextBox {
 
     /// Deletes the selection, leaving the caret where it was. True if something was deleted.
     fn take(&mut self) -> bool {
-        let Some((s, e)) = self.range() else { return false };
-        self.text.replace_range(s..e, "");
-        self.caret = s;
+        let range = self.range();
+        // A click can leave the anchor at the caret. Clear it before any edit moves the caret.
         self.anchor = None;
         self.all_selected = false;
+        let Some((s, e)) = range else { return false };
+        self.text.replace_range(s..e, "");
+        self.caret = s;
         true
     }
 
@@ -611,12 +615,26 @@ mod tests {
         assert_eq!(s.y, 0.0); // nothing moves until a frame eases it
         assert!(s.moving());
         s.ease();
-        assert!(s.y >= 0.0 && s.y < 48.0);
+        assert!(s.y > 16.0 && s.y < 48.0); // respond visibly on the first frame
         while s.moving() { s.ease() }
         assert_eq!((s.y, s.moving()), (48.0, false));
         s.wheel(-120, 40.0, 200.0); // content shorter than the view: clamped to 0, settles at once
         while s.moving() { s.ease() }
         assert_eq!(s.y, 0.0);
+    }
+
+    #[test]
+    fn reversing_wheel_discards_pending_travel() {
+        let mut s = Scroll::default();
+        s.y = 100.0;
+        s.wheel(-120, 1000.0, 200.0);
+        s.wheel(-120, 1000.0, 200.0);
+        assert_eq!(s.tgt, Some(196.0));
+        s.wheel(120, 1000.0, 200.0);
+        s.ease();
+        assert!(s.y < 100.0, "the first frame must follow the new direction");
+        while s.moving() { s.ease() }
+        assert_eq!(s.y, 52.0);
     }
 
     #[test]

@@ -1,0 +1,74 @@
+name: Windows CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows tests and release packaging
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      ZORUI_PUBLIC: '1'
+
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Run Node tests
+        run: node --experimental-test-module-mocks --test 'tests/*.test.mjs'
+
+      - name: Install MinGW build tools
+        id: msys2
+        uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: mingw-w64-ucrt-x86_64-gcc
+
+      - name: Set up Rust for Windows GNU
+        env:
+          MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
+        run: |
+          Join-Path $env:MSYS2_LOCATION 'ucrt64\bin' >> $env:GITHUB_PATH
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          'RUSTUP_TOOLCHAIN=stable-x86_64-pc-windows-gnu' >> $env:GITHUB_ENV
+
+      - name: Test the public app and service
+        run: cargo test --locked --features discord --manifest-path native/zor-ui/Cargo.toml
+
+      - name: Test the installer
+        run: cargo test --locked --manifest-path native/zor-setup/Cargo.toml
+
+      - name: Build the release candidate
+        if: github.ref_type == 'tag'
+        run: .\scripts\build-release.ps1
+
+      - name: Verify the release candidate
+        if: github.ref_type == 'tag'
+        run: python .github/scripts/verify-release.py
+
+      - name: Upload the release candidate for review
+        if: github.ref_type == 'tag'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: zor-ui-${{ github.ref_name }}-windows-x64
+          if-no-files-found: error
+          compression-level: 0
+          path: |
+            dist/ZorUI-Setup.exe
+            dist/zorui-app.zip
+            dist/SHA256SUMS.txt

@@ -84,6 +84,18 @@ GlazeWM starts it (`startup_commands`) and ignores its windows (`window_rules`).
 
 `zorui.exe --all` draws every part whatever `"native"` says.
 
+## CI and releases
+
+The [Windows CI workflow](../../.github/workflows/windows.yml) runs the public app and service tests,
+installer tests, and Node tests on pull requests and pushes to `main`. A pushed `v*` tag also runs
+the [release build script](../../scripts/build-release.ps1) after the tests pass.
+
+Download the verified `ZorUI-Setup.exe`, `zorui-app.zip`, and `SHA256SUMS.txt` from the tagged Actions
+run. Check a fresh install and an upgrade from the previous release on a disposable Windows VM.
+Confirm that the app starts and the upgrade preserves `config.json`. Upload those three files to the
+GitHub release and publish it after the checks pass. The in-app updater uses the latest release's
+`zorui-app.zip`.
+
 ## How it draws
 
 - `gfx.rs`: tiny-skia for shapes and pictures, DirectWrite for text (variable font weights, Material Symbols

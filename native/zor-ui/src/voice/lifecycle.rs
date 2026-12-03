@@ -3,7 +3,7 @@
 //! anything is written, so a model is either fully installed or not at all. What is installed is recorded in
 //! a small JSON file.
 
-use super::manifest::{Download, Manifest, ModelSpec, FILE};
+use super::manifest::{Download, Manifest, ModelFile, ModelSpec, FILE};
 use super::sha256;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -62,7 +62,19 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), InstallError> {
     std::fs::rename(&part, path).map_err(|e| InstallError::Io(e.to_string()))
 }
 
+/// Where the record of an unpacked archive lives: `<model folder>/<archive name>.sha256`.
+fn stamp(dir: &Path, f: &ModelFile) -> PathBuf { dir.join(format!("{}.sha256", f.file)) }
+
+/// Whether `f` is in `dir` as the manifest says: a plain file with the exact size and hash, or an archive
+/// whose stamp names the expected hash.
+fn file_ok(dir: &Path, f: &ModelFile) -> bool {
+    if f.unpack { return std::fs::read_to_string(stamp(dir, f)).is_ok_and(|s| s.trim() == f.download.sha256); }
+    std::fs::read(dir.join(&f.file)).is_ok_and(|bytes|
+        bytes.len() as u64 == f.download.size_bytes && sha256::hex(&bytes) == f.download.sha256)
+}
+
 /// Downloads and verifies every file of `model`, then writes them all into `models_root/<provider>/<model>/`.
+/// Archives (`unpack`) are unpacked there by `extract` and deleted; their stamp is written last.
 pub fn install_model(
     store: &mut Store,
     models_root: &Path,
@@ -70,6 +82,7 @@ pub fn install_model(
     model: &ModelSpec,
     approval: &Approval,
     fetch: &dyn Fn(&str) -> Option<Vec<u8>>,
+    extract: &dyn Fn(&Path, &Path) -> Result<(), String>,
 ) -> Result<PathBuf, InstallError> {
     Approval::find(std::slice::from_ref(approval), &model.id, model.size_bytes())?;
     let fetched: Vec<(String, Vec<u8>)> = model.files.iter()
@@ -77,7 +90,16 @@ pub fn install_model(
         .collect::<Result<_, _>>()?;
     let dir = models_root.join(provider).join(&model.id);
     std::fs::create_dir_all(&dir).map_err(|e| InstallError::Io(e.to_string()))?;
-    for (file, bytes) in &fetched { write_atomic(&dir.join(file), bytes)?; }
+    for (f, (file, bytes)) in model.files.iter().zip(&fetched) {
+        let path = dir.join(file);
+        write_atomic(&path, bytes)?;
+        if f.unpack {
+            let unpacked = extract(&path, &dir).map_err(InstallError::Io);
+            std::fs::remove_file(&path).ok();
+            unpacked?;
+            std::fs::write(stamp(&dir, f), &f.download.sha256).map_err(|e| InstallError::Io(e.to_string()))?;
+        }
+    }
     store.models.retain(|m| !(m.provider == provider && m.id == model.id));
     store.models.push(InstalledModel { provider: provider.into(), id: model.id.clone(), dir: dir.clone(), sha256: model.files[0].download.sha256.clone() });
     Ok(dir)
@@ -140,17 +162,14 @@ pub fn install_manifest(
     }
     for model in &m.models {
         let dir = models_root.join(&m.id).join(&model.id);
-        let verified = model.files.iter().all(|f| {
-            std::fs::read(dir.join(&f.file)).is_ok_and(|bytes|
-                bytes.len() as u64 == f.download.size_bytes && sha256::hex(&bytes) == f.download.sha256)
-        });
+        let verified = model.files.iter().all(|f| file_ok(&dir, f));
         if verified {
             store.models.retain(|entry| !(entry.provider == m.id && entry.id == model.id));
             store.models.push(InstalledModel { provider: m.id.clone(), id: model.id.clone(), dir, sha256: model.files[0].download.sha256.clone() });
             continue;
         }
         let a = approvals.iter().find(|a| a.what == model.id).cloned().ok_or_else(|| InstallError::NotApproved(model.id.clone()))?;
-        install_model(store, models_root, &m.id, model, &a, fetch)?;
+        install_model(store, models_root, &m.id, model, &a, fetch, extract)?;
     }
     std::fs::write(provider_dir.join(FILE), raw.to_string()).map_err(|e| InstallError::Io(e.to_string()))?;
     Ok(())
@@ -245,9 +264,12 @@ mod tests {
             files: files.iter().map(|(name, payload)| ModelFile {
                 file: name.to_string(),
                 download: Download { url: format!("https://example.com/{name}"), sha256: sha256::hex(payload), size_bytes: payload.len() as u64 },
+                unpack: false,
             }).collect(),
         }
     }
+
+    fn no_unpack(_: &Path, _: &Path) -> Result<(), String> { panic!("nothing here is an archive") }
 
     /// Serves the payload registered for each URL; anything else fails the fetch.
     fn serve(table: Vec<(String, Vec<u8>)>) -> impl Fn(&str) -> Option<Vec<u8>> {
@@ -266,9 +288,9 @@ mod tests {
         let m = model(&files);
         let mut store = Store::default();
         let wrong = Approval { what: "other".into(), size_bytes: m.size_bytes() };
-        assert!(matches!(install_model(&mut store, &root, "p", &m, &wrong, &serve(table(&m, &files))), Err(InstallError::NotApproved(_))));
+        assert!(matches!(install_model(&mut store, &root, "p", &m, &wrong, &serve(table(&m, &files)), &no_unpack), Err(InstallError::NotApproved(_))));
         let stale = Approval { what: "voice-a".into(), size_bytes: m.files[0].download.size_bytes };
-        assert!(matches!(install_model(&mut store, &root, "p", &m, &stale, &serve(table(&m, &files))), Err(InstallError::NotApproved(_))), "the approval shows the total, not one file");
+        assert!(matches!(install_model(&mut store, &root, "p", &m, &stale, &serve(table(&m, &files)), &no_unpack), Err(InstallError::NotApproved(_))), "the approval shows the total, not one file");
         assert!(store.models.is_empty() && !root.join("p").exists(), "nothing written without approval");
         std::fs::remove_dir_all(&root).ok();
     }
@@ -280,7 +302,7 @@ mod tests {
         let m = model(&files);
         let mut store = Store::default();
         let ok = Approval { what: "voice-a".into(), size_bytes: m.size_bytes() };
-        let dir = install_model(&mut store, &root, "p", &m, &ok, &serve(table(&m, &files))).unwrap();
+        let dir = install_model(&mut store, &root, "p", &m, &ok, &serve(table(&m, &files)), &no_unpack).unwrap();
         assert_eq!(std::fs::read(dir.join("a.onnx")).unwrap(), b"model");
         assert_eq!(std::fs::read(dir.join("a.onnx.json")).unwrap(), b"{}");
         assert_eq!(store.models.len(), 1);
@@ -299,10 +321,54 @@ mod tests {
             ("https://example.com/a.onnx".to_string(), b"model".to_vec()),
             ("https://example.com/a.onnx.json".to_string(), b"XX".to_vec()),
         ];
-        let r = install_model(&mut store, &root, "p", &m, &ok, &serve(served));
+        let r = install_model(&mut store, &root, "p", &m, &ok, &serve(served), &no_unpack);
         assert!(matches!(r, Err(InstallError::Corrupt(_))));
         assert!(!root.join("p").join("voice-a").join("a.onnx").exists(), "the valid file is not left behind");
         assert!(store.models.is_empty());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn an_archive_model_is_unpacked_stamped_and_not_fetched_again() {
+        let root = temp("unpack");
+        let files: [(&str, &[u8]); 1] = [("m.tar.bz2", b"archive")];
+        let mut m = model(&files);
+        m.files[0].unpack = true;
+        let mut raw = manifest::sample();
+        raw["package"] = Value::Null;
+        raw["models"] = json!([{ "id": "voice-a", "files": [{ "file": "m.tar.bz2", "url": "https://example.com/m.tar.bz2",
+            "sha256": m.files[0].download.sha256, "size_bytes": 7, "unpack": true }] }]);
+        let parsed = manifest::parse(&raw).unwrap();
+        let unpack = |archive: &Path, dest: &Path| -> Result<(), String> {
+            assert_eq!(std::fs::read(archive).unwrap(), b"archive", "the verified archive is what gets unpacked");
+            std::fs::create_dir_all(dest.join("inner")).map_err(|e| e.to_string())?;
+            std::fs::write(dest.join("inner").join("model.onnx"), b"onnx").map_err(|e| e.to_string())
+        };
+        let approvals = vec![Approval { what: "voice-a".into(), size_bytes: 7 }];
+        let mut store = Store::default();
+        install_manifest(&mut store, &root.join("p"), &root.join("m"), &parsed, &raw, &approvals, &serve(table(&m, &files)), &unpack).unwrap();
+        let dir = root.join("m").join("kitten-local").join("voice-a");
+        assert!(dir.join("inner").join("model.onnx").is_file(), "unpacked into the model folder");
+        assert!(!dir.join("m.tar.bz2").exists(), "the archive is deleted after unpacking");
+        assert_eq!(store.models.len(), 1);
+        install_manifest(&mut store, &root.join("p"), &root.join("m"), &parsed, &raw, &approvals,
+            &|url| panic!("unexpected repeat download: {url}"), &|_, _| panic!("unpacked again")).unwrap();
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_failed_unpack_leaves_no_stamp_so_the_next_install_tries_again() {
+        let root = temp("badunpack");
+        let files: [(&str, &[u8]); 1] = [("m.tar.bz2", b"archive")];
+        let mut m = model(&files);
+        m.files[0].unpack = true;
+        let ok = Approval { what: "voice-a".into(), size_bytes: 7 };
+        let mut store = Store::default();
+        let r = install_model(&mut store, &root, "p", &m, &ok, &serve(table(&m, &files)), &|_, _| Err("bad archive".into()));
+        assert_eq!(r, Err(InstallError::Io("bad archive".into())));
+        let dir = root.join("p").join("voice-a");
+        assert!(!file_ok(&dir, &m.files[0]) && store.models.is_empty());
+        assert!(!dir.join("m.tar.bz2").exists());
         std::fs::remove_dir_all(&root).ok();
     }
 
@@ -313,7 +379,7 @@ mod tests {
         let m = model(&files);
         let ok = Approval { what: "voice-a".into(), size_bytes: m.size_bytes() };
         let mut store = Store::default();
-        let r = install_model(&mut store, &root, "p", &m, &ok, &|_: &str| None);
+        let r = install_model(&mut store, &root, "p", &m, &ok, &|_: &str| None, &no_unpack);
         assert!(matches!(r, Err(InstallError::Download(_))));
         std::fs::remove_dir_all(&root).ok();
     }

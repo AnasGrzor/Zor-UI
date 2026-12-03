@@ -24,14 +24,14 @@ const LINE_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { m.lock().unwrap_or_else(|p| p.into_inner()) }
 
-/// A running Piper process. Dropping it kills the process.
+/// A running voice process (Piper, or the Kokoro child). Dropping it kills the process.
 pub struct Session {
     id: u64,
-    key: String,
+    pub(super) key: String,
     child: Child,
     stdin: ChildStdin,
     lines: mpsc::Receiver<String>,
-    last_used: Instant,
+    pub(super) last_used: Instant,
 }
 
 impl Session {
@@ -47,9 +47,9 @@ impl Session {
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
             .spawn()
-            .map_err(|e| ProviderError::ModelLoad(format!("could not start Piper: {e}")))?;
-        let stdin = child.stdin.take().ok_or_else(|| ProviderError::Other("no stdin on Piper".into()))?;
-        let stdout = child.stdout.take().ok_or_else(|| ProviderError::Other("no stdout on Piper".into()))?;
+            .map_err(|e| ProviderError::ModelLoad(format!("could not start {}: {e}", exe.display())))?;
+        let stdin = child.stdin.take().ok_or_else(|| ProviderError::Other("no stdin on the voice process".into()))?;
+        let stdout = child.stdout.take().ok_or_else(|| ProviderError::Other("no stdout on the voice process".into()))?;
         let (tx, lines) = mpsc::channel();
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
@@ -63,7 +63,7 @@ impl Session {
     /// Sends one request and waits for the reply naming `out`. Cancel returns Cancelled; the caller drops the session.
     pub fn request(&mut self, line: &str, out: &str, cancel: &Cancel, timeout: Duration) -> Result<(), ProviderError> {
         writeln!(self.stdin, "{line}").and_then(|_| self.stdin.flush())
-            .map_err(|_| ProviderError::Other("Piper stopped".into()))?;
+            .map_err(|_| ProviderError::Other("the voice process stopped".into()))?;
         let deadline = Instant::now() + timeout;
         loop {
             if cancel.is_cancelled() { return Err(ProviderError::Cancelled); }
@@ -71,9 +71,9 @@ impl Session {
                 Ok(reply) if reply.trim() == out => return Ok(()),
                 Ok(_) => {}
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if Instant::now() > deadline { return Err(ProviderError::Other("Piper did not finish the line".into())); }
+                    if Instant::now() > deadline { return Err(ProviderError::Other("the voice process did not finish the line".into())); }
                 }
-                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(ProviderError::Other("Piper stopped".into())),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(ProviderError::Other("the voice process stopped".into())),
             }
         }
     }
@@ -107,7 +107,7 @@ pub fn expired(last_used: Instant, idle: Duration) -> bool { last_used.elapsed()
 
 /// Stops the session in `slot` once it has been idle for `idle`. Ends early if the slot holds another session
 /// (a restart replaced this one) or is empty. Synthesis holds the slot's lock, so it is never stopped mid-line.
-fn watch(slot: Arc<Mutex<Option<Session>>>, id: u64, idle: Duration) {
+pub(super) fn watch(slot: Arc<Mutex<Option<Session>>>, id: u64, idle: Duration) {
     let tick = (idle / 4).clamp(Duration::from_millis(10), Duration::from_millis(500));
     std::thread::spawn(move || loop {
         std::thread::sleep(tick);
@@ -117,6 +117,7 @@ fn watch(slot: Arc<Mutex<Option<Session>>>, id: u64, idle: Duration) {
             _ => return,
         };
         if stop {
+            crate::log::line(&format!("voice: stopped the idle voice process ({}) after {} s with nothing to say", g.as_ref().map_or("", |s| s.key.as_str()), idle.as_secs()));
             *g = None;
             return;
         }

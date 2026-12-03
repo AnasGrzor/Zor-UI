@@ -13,11 +13,13 @@ pub struct Download {
     pub size_bytes: u64,
 }
 
-/// One file of a model, placed at `<model folder>/<file>`.
+/// One file of a model, placed at `<model folder>/<file>`. An `unpack` file is an archive: it is unpacked into the
+/// model folder and deleted, and a `<file>.sha256` stamp records which archive was unpacked there.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModelFile {
     pub file: String,
     pub download: Download,
+    pub unpack: bool,
 }
 
 /// A model is one or more files (Piper needs the .onnx and its .json). Its size is the total.
@@ -40,6 +42,8 @@ pub enum Adapter {
     JsonSidecar,
     /// The Piper command line: text in on stdin, a WAV file out (src/voice/piper.rs).
     PiperCli,
+    /// sherpa-onnx's C API running Kokoro in a child of this app (src/voice/kokoro.rs). `command` is the dll.
+    Kokoro,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -70,6 +74,7 @@ pub fn parse(v: &Value) -> Result<Manifest, String> {
     let adapter = match v.get("adapter").and_then(Value::as_str).unwrap_or("json") {
         "json" => Adapter::JsonSidecar,
         "piper" => Adapter::PiperCli,
+        "kokoro" => Adapter::Kokoro,
         other => return Err(format!("unknown adapter '{other}'")),
     };
     let caps = v.get("capabilities").unwrap_or(&Value::Null);
@@ -89,7 +94,8 @@ pub fn parse(v: &Value) -> Result<Manifest, String> {
         for f in m.get("files").and_then(Value::as_array).into_iter().flatten() {
             let file = f.get("file").and_then(Value::as_str).unwrap_or("").to_string();
             if !safe_file(&file) { return Err(format!("model '{mid}' file '{file}' must be a plain file name")); }
-            files.push(ModelFile { file, download: download(f)? });
+            let unpack = f.get("unpack").and_then(Value::as_bool).unwrap_or(false);
+            files.push(ModelFile { file, download: download(f)?, unpack });
         }
         if files.is_empty() { return Err(format!("model '{mid}' has no files")); }
         models.push(ModelSpec {
@@ -181,6 +187,10 @@ mod tests {
         assert_eq!(m.models[0].files.len(), 2, "a model keeps all its files");
         assert_eq!(m.models[0].size_bytes(), 5500, "the approval shows the total");
         assert!(m.package.is_some());
+        assert!(!m.models[0].files[0].unpack, "plain files by default");
+        let mut v = sample();
+        v["models"][0]["files"][0]["unpack"] = true.into();
+        assert!(parse(&v).unwrap().models[0].files[0].unpack);
     }
 
     #[test]
@@ -188,6 +198,8 @@ mod tests {
         let mut v = sample();
         v["adapter"] = "piper".into();
         assert_eq!(parse(&v).unwrap().adapter, Adapter::PiperCli);
+        v["adapter"] = "kokoro".into();
+        assert_eq!(parse(&v).unwrap().adapter, Adapter::Kokoro);
         v["adapter"] = "exe-of-doom".into();
         assert!(parse(&v).is_err());
     }

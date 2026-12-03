@@ -53,8 +53,37 @@ pub fn piper() -> Value {
     })
 }
 
+// sherpa-onnx's C API only (the -lib build, no tools). The MT build carries its own C runtime, so it needs no
+// Visual C++ redistributable. Sizes and hashes are GitHub's published digests for these release assets.
+const SHERPA_LIB_URL: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.3/sherpa-onnx-v2.0.3-win-x64-shared-MT-Release-lib.tar.bz2";
+const SHERPA_LIB_SHA: &str = "61a0b0371b54554c65068f994c83de482e78928fa9d0b7dfb7c35a451595e7fb";
+const SHERPA_LIB_SIZE: u64 = 8_551_938;
+// Full precision: the int8 file is smaller (132 MB) but ran at 1.5x real time on a 12-thread CPU, against 0.37x here.
+const KOKORO_URL: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-multi-lang-v1_0.tar.bz2";
+const KOKORO_SHA: &str = "60703707bc05ccd48d60e1eb723f38b07d6e474795a0b6a588d7220400e0f7a4";
+const KOKORO_SIZE: u64 = 349_886_476;
+pub const KOKORO_MODEL_ID: &str = "kokoro-multi-lang-v1_0";
+
+/// Kokoro v1.0 through sherpa-onnx: the engine dll and the model archive, unpacked on install.
+pub fn kokoro() -> Value {
+    json!({
+        "id": "kokoro",
+        "name": "Kokoro (local voices)",
+        "version": "1.0-sherpa-2.0.3",
+        "adapter": "kokoro",
+        "command": "sherpa-onnx-v2.0.3-win-x64-shared-MT-Release-lib/lib/sherpa-onnx-c-api.dll",
+        "capabilities": { "speed": true },
+        "package": { "url": SHERPA_LIB_URL, "sha256": SHERPA_LIB_SHA, "size_bytes": SHERPA_LIB_SIZE },
+        "models": [{
+            "id": KOKORO_MODEL_ID,
+            "name": "Kokoro v1.0 (28 English voices)",
+            "files": [{ "file": "kokoro-multi-lang-v1_0.tar.bz2", "url": KOKORO_URL, "sha256": KOKORO_SHA, "size_bytes": KOKORO_SIZE, "unpack": true }]
+        }]
+    })
+}
+
 /// Every provider the app can install, by id.
-pub fn entries() -> Vec<Value> { vec![piper()] }
+pub fn entries() -> Vec<Value> { vec![piper(), kokoro()] }
 
 pub fn find(id: &str) -> Option<Value> { entries().into_iter().find(|v| v["id"] == id) }
 
@@ -81,8 +110,21 @@ mod tests {
     }
 
     #[test]
-    fn find_knows_piper_and_nothing_else() {
+    fn the_kokoro_entry_is_the_engine_dll_and_one_archive_model() {
+        let m = manifest::parse(&kokoro()).unwrap();
+        assert_eq!(m.adapter, Adapter::Kokoro);
+        assert!(m.command.ends_with("lib/sherpa-onnx-c-api.dll"));
+        assert_eq!(m.package.as_ref().unwrap().size_bytes, 8_551_938);
+        assert_eq!(m.models.len(), 1);
+        assert!(m.models[0].files[0].unpack, "the model ships as an archive");
+        assert_eq!(m.models[0].size_bytes(), 349_886_476);
+        assert!(m.capabilities.voice.speed);
+    }
+
+    #[test]
+    fn find_knows_piper_and_kokoro_and_nothing_else() {
         assert!(find("piper").is_some());
+        assert!(find("kokoro").is_some());
         assert!(find("nope").is_none());
     }
 }

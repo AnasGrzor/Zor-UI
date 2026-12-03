@@ -99,7 +99,7 @@ fn settings_json(s: &SpeechSettings) -> Value {
 }
 
 /// The characters the app ships with. Each has a binding per provider: the Windows voice (as before this
-/// platform existed, so Buddy sounds the same), Piper's Lessac voice and OpenAI's alloy.
+/// platform existed, so Buddy sounds the same), Piper's Lessac voice, OpenAI's alloy and Kokoro's Michael.
 pub const BUILTIN_CHARACTERS: [&str; 4] = ["neutral", "gojo", "geto", "yuji"];
 
 /// Profile id of a built-in character voice, e.g. `builtin:gojo`.
@@ -123,6 +123,7 @@ pub fn builtin_profiles() -> Vec<VoiceProfile> {
             ProviderBinding { provider: "windows".into(), voice: "male".into(), model: None, ext: json!({ "v": EXT_VERSION }) },
             ProviderBinding { provider: "piper".into(), voice: "en_US-lessac-medium".into(), model: None, ext: json!({ "v": EXT_VERSION }) },
             ProviderBinding { provider: "openai".into(), voice: "alloy".into(), model: Some("tts-1".into()), ext: json!({ "v": EXT_VERSION }) },
+            ProviderBinding { provider: "kokoro".into(), voice: "am_michael".into(), model: None, ext: json!({ "v": EXT_VERSION }) },
         ],
     }).collect();
     profiles.push(VoiceProfile {
@@ -134,6 +135,10 @@ pub fn builtin_profiles() -> Vec<VoiceProfile> {
         reference: None,
         bindings: vec![ProviderBinding {
             provider: "piper".into(), voice: super::catalog::JARVIS_ID.into(),
+            model: None, ext: json!({ "v": EXT_VERSION }),
+        }, ProviderBinding {
+            // the nearest Kokoro voice: British English, male
+            provider: "kokoro".into(), voice: "bm_george".into(),
             model: None, ext: json!({ "v": EXT_VERSION }),
         }],
     });

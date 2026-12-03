@@ -205,7 +205,8 @@ const AUTO_KEY: &str = "buddies.autoMode";
 
 /// Whether auto mode lets this call skip its question: auto mode is on, the request was made at the PC (a chat still asks), and
 /// the call is consequential. Destructive calls (sleep, restart, shut down, sign out) always ask.
-pub fn auto_skips(call: &Call, auto: bool, at_pc: bool) -> bool { auto && at_pc && risk_of(call) == Risk::Consequential }
+// a raw PowerShell command is not one of the buddy's tools, so it always asks, even in auto mode
+pub fn auto_skips(call: &Call, auto: bool, at_pc: bool) -> bool { auto && at_pc && risk_of(call) == Risk::Consequential && !matches!(call, Call::RunCommand(_)) }
 
 /// Auto mode for a request made at the PC, for the browser's first-step question.
 fn auto_here(cfg: &Config) -> bool { cfg.bool(AUTO_KEY) && super::at_pc() }
@@ -293,9 +294,10 @@ mod tests {
     #[test]
     fn auto_mode_skips_only_consequential_questions_at_the_pc() {
         let cmd = Call::RunCommand("dir".into());
-        assert!(auto_skips(&cmd, true, true));
+        assert!(auto_skips(&Call::WriteFile { path: "a.txt".into(), text: "x".into() }, true, true), "a typed tool skips the question in auto mode");
         assert!(!auto_skips(&cmd, false, true), "off: asks");
         assert!(!auto_skips(&cmd, true, false), "a chat still asks");
+        assert!(!auto_skips(&cmd, true, true), "a raw command is not a tool: it asks even in auto mode");
         assert!(!auto_skips(&Call::Power("shutdown".into()), true, true), "destructive always asks");
         assert!(auto_skips(&Call::TakeOver("x".into()), true, true));
     }

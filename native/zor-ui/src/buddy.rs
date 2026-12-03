@@ -265,8 +265,8 @@ pub struct Sprites { key: (String, u64), h: u32, map: HashMap<String, Option<tin
 
 impl Sprites {
     /// The picture of `p` to draw for the state `want` ("stand", "walk", ...) at `t` seconds, `h_css` CSS px tall, loaded
-    /// and kept: its file name and whether it is a real animation (more than one frame of its own state), which switches
-    /// off the breathing squash. None when the file can't be read, so the drawn figure stands in and the failure isn't
+    /// and kept: its file name and whether it was drawn for this moment (see `own_frames`), which switches off the
+    /// breathing, talking and walking motion the app adds to a lone picture. None when the file can't be read, so the drawn figure stands in and the failure isn't
     /// retried every frame.
     pub fn pick(&mut self, g: &Gfx, scale: f32, p: &Pack, want: &str, t: f32, h_css: f32) -> Option<(String, bool)> {
         let h = (h_css * scale).round() as u32;
@@ -281,7 +281,7 @@ impl Sprites {
             g.image_size(&path).filter(|&(w, h)| w > 0 && h > 0)
                 .and_then(|(iw, ih)| g.load_image(&path, ((h as f32 * iw as f32 / ih as f32).round() as u32).clamp(1, max_w), h))
         });
-        img.is_some().then(|| (file.clone(), exact && frames.len() > 1))
+        img.is_some().then(|| (file.clone(), own_frames(m, exact, frames.len())))
     }
 
     /// The decoded picture of a file `pick` returned.
@@ -1125,7 +1125,8 @@ fn draw_body(c: &mut Canvas, look: &Look<'_>, pose: Pose, sprite: Option<(&tiny_
         // own for this moment breathes, squashes when it sits and pulses while it talks
         Some((img, animated)) => {
             let (sx, sy) = if animated { (1.0, 1.0) } else { pack::squash(t, look.sit, talking) };
-            c.sprite_scaled(img, pose.ox, pose.oy + 4.0 * look.sit, pose.dir, pose.rot + sway, sx, sy);
+            // a picture with walk frames of its own already steps; rocking it as well makes it waddle
+            c.sprite_scaled(img, pose.ox, pose.oy + 4.0 * look.sit, pose.dir, pose.rot + sprite_sway(sway, animated), sx, sy);
             ((img.width() as f32 / c.scale / 2.0 * 0.8).max(8.0), img.height() as f32 / c.scale)
         }
         None => {
@@ -1135,6 +1136,14 @@ fn draw_body(c: &mut Canvas, look: &Look<'_>, pose: Pose, sprite: Option<(&tiny_
         }
     }
 }
+
+/// Whether the picture for state `m` was drawn for this very moment: a state of its own (`exact`) that is animated or is a
+/// pose other than standing (talk, sit, sleep, walk...). Such a picture moves by itself, so the app adds no bob, tilt,
+/// squash or talking pulse; on top of real poses those make him shake.
+fn own_frames(m: &str, exact: bool, frames: usize) -> bool { exact && (frames > 1 || m != "stand") }
+
+/// The walking tilt a picture gets: none when it has frames of its own for this moment, the figure's `sway` otherwise.
+fn sprite_sway(sway: f32, animated: bool) -> f32 { if animated { 0.0 } else { sway } }
 
 /// One buddy for the Settings preview with his feet at (`x`, `y`) CSS px, `stance` "stand", "walk" or "sit", `t` seconds in; a
 /// picture is at most `max_h` tall. The same drawing as on the bar.
@@ -1190,7 +1199,10 @@ impl View for Gojo {
         // The gait follows the ground he covers, not the clock: his legs never skate, and at walking
         // speed they swing about once a second instead of running away from his 28 px/s crawl.
         let walk = (self.mode == Mode::Walk).then_some(self.x * 0.22);
-        let bob = walk.map_or(0.0, |w| (w * 2.0).cos().abs() * 0.8);
+        let sprite = self.pick_sprite(c);
+        // a picture with walk frames of its own steps by itself; the drawn figure's bounce on top of it is a shiver
+        let own = sprite.as_ref().is_some_and(|s| s.1);
+        let bob = if own { 0.0 } else { walk.map_or(0.0, |w| (w * 2.0).cos().abs() * 0.8) };
         let held = self.mode == Mode::Held;
         let flying = self.mode == Mode::Point && self.job.as_ref().is_some_and(|j| t - j.t0 < j.fly);
         let rot = if held { (t * 4.0).sin() * 0.18 } else if flying { lean(self.fly_v, c.scale) } else if self.mode == Mode::Sleep { 0.07 } else { 0.0 };
@@ -1205,7 +1217,6 @@ impl View for Gojo {
         let pose = Pose { ox: FX, oy: fy - hop.max(0.0) - bob, dir: self.dir, rot };
         self.sit_k = ease_toward(self.sit_k, if self.sitting() { 1.0 } else { 0.0 }, (t - self.k_t).clamp(0.0, 0.1));
         self.k_t = t;
-        let sprite = self.pick_sprite(c);
         let talking = self.talking();
         let look = Look {
             walk, sit: self.sit_k, swing: t * if self.mode == Mode::Sleep { 1.2 } else { 1.5 }, peek: self.peek.clamp(0.0, 1.0), arm,
@@ -2100,5 +2111,21 @@ mod tests {
         assert!(g.queued.is_some(), "after the cooldown");
         g.queued = None; g.watch = false; g.focus_said.1 = -9999.0; g.t = 2000.0; g.watch_focus(&cx);
         assert!(g.queued.is_none(), "switch off");
+    }
+
+    #[test]
+    fn a_pose_drawn_for_the_moment_moves_by_itself() {
+        assert!(own_frames("walk", true, 4), "walk frames step by themselves");
+        assert!(own_frames("talk", true, 1), "a talk picture doesn't also pulse");
+        assert!(own_frames("sit", true, 1), "a sit picture isn't squashed");
+        assert!(!own_frames("stand", true, 1), "a lone standing picture still breathes");
+        assert!(!own_frames("stand", false, 1), "standing in for walk: the app moves it");
+        assert!(!own_frames("walk", false, 4), "not this state's own frames");
+    }
+
+    #[test]
+    fn a_picture_that_walks_on_its_own_frames_is_not_rocked() {
+        assert_eq!(sprite_sway(0.05, true), 0.0, "own walk frames: no waddle");
+        assert_eq!(sprite_sway(0.05, false), 0.05, "a single picture still rocks as it walks");
     }
 }

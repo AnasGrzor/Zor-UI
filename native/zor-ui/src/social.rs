@@ -185,16 +185,13 @@ pub fn clean(reply: &str, max: usize) -> String {
     developer::redact(reply.trim()).trim().trim_matches('"').trim().chars().take(max).collect()
 }
 
-/// The id in a page list line, as in `- button "Post" [ref=e12]`.
-fn ref_of(line: &str) -> Option<&str> { line.split("[ref=").nth(1).and_then(|r| r.split(']').next()) }
-
-/// The id of the page's enabled "Post" button.
+/// The id of the page's enabled "Post" button. A disabled one reads `[disabled, ref=e9]`.
 pub fn post_button(page: &str) -> Option<&str> {
-    page.lines().map(str::trim).find(|l| l.starts_with("- button \"Post\"") && !l.contains("[disabled]")).and_then(ref_of)
+    page.lines().map(str::trim).find(|l| l.starts_with("- button \"Post\"") && !l.contains("[disabled")).and_then(browse::ref_of)
 }
 
 /// The id of the first text box, for when the site didn't fill the post in from its address.
-pub fn text_box(page: &str) -> Option<&str> { page.lines().map(str::trim).find(|l| l.starts_with("- textbox")).and_then(ref_of) }
+pub fn text_box(page: &str) -> Option<&str> { page.lines().map(str::trim).find(|l| l.starts_with("- textbox")).and_then(browse::ref_of) }
 
 /// Posts `text` on `site` in the buddy's browser. You already said yes to this exact text, so the gate's questions are
 /// answered yes. Ok(false): Post was pressed but the page didn't show that it went out. Err: nothing was sent.
@@ -245,9 +242,7 @@ const LOGGED_OUT: &str = "no post box";
 /// own browser is closed first, since both can't use the profile at once. The child exits when you close the window.
 fn login(site: &Site) -> Result<std::process::Child, String> {
     browse::close_now();
-    let edge = ["ProgramFiles(x86)", "ProgramFiles"].iter().filter_map(std::env::var_os)
-        .map(|d| Path::new(&d).join("Microsoft\\Edge\\Application\\msedge.exe")).find(|p| p.is_file())
-        .ok_or("Microsoft Edge isn't installed")?;
+    let edge = browse::edge().ok_or("Microsoft Edge isn't installed")?;
     // visible on purpose: you type your login in this window. The no-window flag only hides consoles, and Edge has none.
     crate::bridge::common::hidden(edge).arg(format!("--user-data-dir={}", browse::profile_dir().display())).arg(site.login)
         .spawn().map_err(|e| e.to_string())
@@ -303,6 +298,8 @@ mod tests {
         let page = "- dialog:\n  - button \"Post to Anyone\" [ref=e3]\n  - textbox \"Text editor\" [ref=e4]\n  - button \"Post\" [ref=e9]";
         assert_eq!(post_button(page), Some("e9"));
         assert_eq!(post_button("- button \"Post\" [disabled] [ref=e9]"), None, "an empty post can't go out");
+        assert_eq!(post_button("- button \"Post\" [disabled, ref=e9]"), None, "agent-browser's way of saying it");
+        assert_eq!(post_button("- button \"Post\" [level=1, ref=e9]"), Some("e9"));
         assert_eq!(post_button("- button \"Post to Anyone\" [ref=e3]"), None);
         assert_eq!(text_box(page), Some("e4"));
         assert_eq!(text_box("- button \"Post\" [ref=e9]"), None);

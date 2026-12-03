@@ -7,7 +7,7 @@ import subprocess
 import zipfile
 
 
-root = Path(__file__).resolve().parents[2]
+root = Path.cwd()
 dist = root / "dist"
 installer = dist / "ZorUI-Setup.exe"
 updater = dist / "zorui-app.zip"

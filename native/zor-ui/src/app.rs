@@ -485,6 +485,7 @@ impl App {
         let on = cx.island_shown() && cx.cfg.get("island.privacy").as_bool() != Some(false);
         let new = if on { privacy::read() } else { Default::default() };
         if new == cx.privacy { return; }
+        crate::log::line(&format!("privacy: mic {:?} (from {}), camera {:?}; was mic {:?}, camera {:?}{}", new.mic, if new.mic_from.is_empty() { "-" } else { new.mic_from }, new.cam, cx.privacy.mic, cx.privacy.cam, if on { "" } else { " (island or its privacy dot is off)" }));
         if let Some((icon, text)) = privacy::notice(&cx.privacy, &new) {
             cx.osd = Some(Osd { icon, value: None, text, until: hub::now_ms() + 4000.0 });
         }
@@ -718,6 +719,7 @@ impl App {
         if w.panel_motion.is_some() { w.panel_motion = Some(crate::anim::PanelMotion::open()); }
         // the clock starts when it shows: the paints and placing before it took ~60 ms of the 260
         if let Some(g) = &mut w.grow { g.0 = std::time::Instant::now(); }
+        if name == "island-panel" { crate::island::remember_focus(); }
         w.focus();
         w.view.input(Input::Focus(true), &mut self.cx);
         w.update(&self.g, &self.cx, true);
@@ -920,12 +922,11 @@ impl App {
                     WM_RBUTTONUP | WM_CONTEXTMENU => {
                         let mut p = POINT::default();
                         unsafe { let _ = GetCursorPos(&mut p); }
-                        let hwnd = self.msg;
                         self.show_menu(vec![
                             menu::Item::new("settings", "Settings", |cx| cx.actions.push(Action::open("settings"))),
                             menu::Item::new("visibility", "Recover hidden windows", |_| { std::thread::spawn(|| { crate::log::line(&format!("rescue: uncloaked {} windows", crate::rescue::uncloak_all())); }); }),
                             menu::Item::new("restart_alt", "Restart", |_| restart()),
-                            menu::Item::new("close", "Quit", move |_| { crate::tray::show_taskbar("quit"); crate::taskband::release("quit"); crate::appicon::remove(hwnd); crate::voice::shutdown(); std::process::exit(0); }),
+                            menu::Item::new("close", "Quit", |_| quit(false)),
                         ], (p.x, p.y));
                     }
                     _ => {}
@@ -1033,6 +1034,27 @@ fn restart_script(exe: &str) -> String { format!("Start-Sleep 1; Start-Process -
 /// True when the bars on screen (`have`: their positions) are the ones wanted (`want`) on the same edge.
 fn bars_current(have: &[(i32, i32)], want: &[(i32, i32)], same_edge: bool) -> bool {
     same_edge && have.len() == want.len() && want.iter().all(|w| have.contains(w))
+}
+
+/// Exits zorui; with `glaze`, asks GlazeWM to exit first and waits up to 2 s for it to go.
+pub fn quit(glaze: bool) {
+    crate::log::line(&format!("quit: requested (glazewm too: {glaze}, linked: {})", crate::glaze::connected()));
+    if glaze {
+        if crate::glaze::connected() {
+            crate::glaze::command("wm-exit");
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while crate::glaze::connected() && std::time::Instant::now() < until { std::thread::sleep(std::time::Duration::from_millis(50)); }
+            crate::log::line(if crate::glaze::connected() { "quit: glazewm still linked after 2 s, exiting zorui anyway" } else { "quit: glazewm exited" });
+        } else {
+            crate::log::line("quit: glazewm not linked, nothing to exit");
+        }
+    }
+    crate::tray::show_taskbar("quit");
+    crate::taskband::release("quit");
+    crate::appicon::remove(HWND(MSG_HWND.load(Ordering::Relaxed) as *mut _));
+    crate::voice::shutdown();
+    crate::log::line("quit: zorui exiting");
+    std::process::exit(0);
 }
 
 /// Starts a new zorui and exits this one (once, however many messages ask).

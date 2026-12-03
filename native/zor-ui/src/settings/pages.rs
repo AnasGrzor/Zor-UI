@@ -1827,6 +1827,11 @@ impl Settings {
                 p.left(r, "", "Config file", if p.cx.cfg.str("scriptsDir").is_empty() { "" } else { "%USERPROFILE%\\.glzr\\zor-ui\\config.json" }, w);
                 p.chip_right(r, Some("edit"), "Edit", Act::Do("editcfg", String::new()));
             }
+            if let Some(r) = p.row(40.0) {
+                let w = chip_w(p.c, "Quit", true);
+                p.left(r, "", "Quit", "Exit Zor UI and GlazeWM", w);
+                p.chip_right(r, Some("power_settings_new"), "Quit", Act::Do("quit", String::new()));
+            }
         });
     }
 

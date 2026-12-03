@@ -1,0 +1,48 @@
+#!/bin/sh
+# Zor UI local CI hook
+set -eu
+
+hooks_dir=$(cd "$(dirname "$0")" && pwd -P)
+git_dir=$(git rev-parse --path-format=absolute --git-common-dir)
+runner=$(cygpath -w "$hooks_dir/zor-ui-ci/check-ci.ps1")
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$git_dir/zor-ui-ci-target}"
+
+run_checks() (
+    commit=$1
+    shift
+    temporary_dir=$(mktemp -d "${TMPDIR:-/tmp}/zor-ui-ci.XXXXXXXX")
+    temporary_dir=$(cd "$temporary_dir" && pwd -P)
+    checkout="$temporary_dir/checkout"
+    trap 'if [ -d "$checkout" ]; then git worktree remove --force "$checkout"; fi; rmdir "$temporary_dir"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    git -c core.hooksPath=/dev/null worktree add --quiet --detach "$checkout" "$commit"
+    (
+        cd "$checkout"
+        for git_variable in $(git rev-parse --local-env-vars); do
+            unset "$git_variable"
+        done
+        if [ -f .github/scripts/check-ci.ps1 ]; then
+            runner=$(cygpath -w "$checkout/.github/scripts/check-ci.ps1")
+        fi
+        powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$runner" "$@"
+    ) </dev/null
+)
+
+# Each input line describes a ref Git intends to send. Deletions have no local object.
+checked=' '
+while read -r local_ref local_oid remote_ref remote_oid; do
+    [ "$local_ref" != '(delete)' ] || continue
+    case "$remote_ref" in
+        refs/tags/v*) set -- -Release ;;
+        refs/heads/*) set -- ;;
+        *) continue ;;
+    esac
+    commit=$(git rev-parse --verify "$local_oid^{commit}")
+    case "$checked" in
+        *" $commit:$* "*) continue ;;
+    esac
+    printf 'Running Windows CI for %s (%s)\n' "$remote_ref" "$commit"
+    run_checks "$commit" "$@"
+    checked="$checked$commit:$* "
+done

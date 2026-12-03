@@ -722,6 +722,7 @@ impl Settings {
             }
             "winsettings" => proc::run_bg(&cx.cfg, "toggles", &["-Action", "settings", "-Value", ""]),
             "editcfg" => proc::run_bg(&cx.cfg, "toggles", &["-Action", "editconfig"]),
+            "quit" => crate::app::quit(true),
             "update" => {
                 self.toast("Checking for updates...");
                 let inbox = self.inbox.clone();

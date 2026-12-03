@@ -323,11 +323,35 @@ fn collect(v: &Value, ws: &str, out: &mut Vec<GWin>) {
     let s = |v: &Value| v.as_str().unwrap_or("").to_string();
     for c in v["children"].as_array().into_iter().flatten() {
         if c["type"] == "window" {
-            out.push(GWin { id: s(&c["id"]), title: s(&c["title"]), process: s(&c["processName"]), focus: c["hasFocus"].as_bool() == Some(true),
+            out.push(GWin { id: s(&c["id"]), title: s(&c["title"]), process: full_process(c["handle"].as_i64().unwrap_or(0) as isize, s(&c["processName"])), focus: c["hasFocus"].as_bool() == Some(true),
                 floating: c["state"]["type"] == "floating", minimized: c["state"]["type"] == "minimized", ws: ws.into(), hwnd: c["handle"].as_i64().unwrap_or(0) as isize,
                 maximized: c["state"]["type"] == "fullscreen" && c["state"]["maximized"].as_bool() == Some(true) });
         } else { collect(c, ws, out); }
     }
+}
+
+/// GlazeWM cuts a process name at its first dot ("Battle" for Battle.net.exe), so its icon and pins never match.
+/// The window's own exe stem puts the rest back.
+fn full_process(hwnd: isize, glaze: String) -> String {
+    use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::GetWindowThreadProcessId};
+    if hwnd == 0 { return glaze; }
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(HWND(hwnd as _), Some(&mut pid)); }
+    let stem = crate::bridge::sys::exe_of(pid).and_then(|e| std::path::Path::new(&e).file_stem().map(|s| s.to_string_lossy().into_owned()));
+    match stem.filter(|r| cut_off(&glaze, r)) {
+        Some(r) => {
+            static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            if !seen.contains(&r) { crate::log::line(&format!("glaze: GlazeWM named {r}.exe \"{glaze}\"; using \"{r}\"")); seen.push(r.clone()); }
+            r
+        }
+        None => glaze,
+    }
+}
+
+/// `glaze` is `real` cut at a dot.
+fn cut_off(glaze: &str, real: &str) -> bool {
+    !glaze.is_empty() && real.len() > glaze.len() && real.is_char_boundary(glaze.len()) && real[..glaze.len()].eq_ignore_ascii_case(glaze) && real[glaze.len()..].starts_with('.')
 }
 
 fn monitors(d: &Value) -> Vec<Monitor> {
@@ -345,6 +369,16 @@ fn monitors(d: &Value) -> Vec<Monitor> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_name_glazewm_cut_at_a_dot_is_put_back() {
+        assert!(super::cut_off("Battle", "Battle.net"));
+        assert!(super::cut_off("battle", "Battle.net"), "case differs");
+        assert!(!super::cut_off("msedge", "msedge"), "already whole");
+        assert!(!super::cut_off("Bat", "Battle.net"), "not cut at a dot");
+        assert!(!super::cut_off("", "Battle.net"));
+        assert!(!super::cut_off("Discord", "Update"), "another exe");
+    }
+
     #[test]
     fn rebinds_workspaces_between_monitors() {
         let ws = |m: &[&str]| (1..=10).map(|i| format!("  - name: '{i}'\r\n    bind_to_monitor: {}\r\n", m[(i > 5) as usize])).collect::<String>();

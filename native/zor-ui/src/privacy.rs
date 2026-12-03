@@ -13,9 +13,9 @@ const STORE: &str = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccess
 /// 100 ns ticks in a day. A key whose Stop was never written (a crashed app) older than this is ignored.
 const DAY: u64 = 864_000_000_000;
 
-/// The app that started most recently, for each device.
+/// The app that started most recently, for each device, and where the mic answer came from (for the log).
 #[derive(Clone, Default, PartialEq, Debug)]
-pub struct Privacy { pub mic: Option<String>, pub cam: Option<String> }
+pub struct Privacy { pub mic: Option<String>, pub cam: Option<String>, pub mic_from: &'static str }
 
 /// True when an app holds the device: it started, and either never stopped or stopped before it started.
 /// `now` and the times are FILETIME (100 ns since 1601).
@@ -117,10 +117,66 @@ fn entries(device: &str) -> Vec<(String, u64, u64)> {
     out
 }
 
-/// Reads the store: about 100 registry calls, cheap enough for once a second.
+/// File stem of an exe path: "Discord" from `C:\...\Discord.exe`.
+fn exe_stem(path: &str) -> String {
+    std::path::Path::new(path).file_stem().map_or_else(|| path.to_string(), |s| s.to_string_lossy().into_owned())
+}
+
+/// The apps with an active capture session on any working microphone, in the order Windows lists them.
+/// Skipped: the system's own session (pid 0) and zorui itself, whose wake-word listener holds the mic all
+/// the time and would keep the dot on for good (the buddy shows its own listening). Needs COM on the calling thread.
+pub fn mic_sessions() -> windows::core::Result<Vec<String>> {
+    use windows::{
+        core::Interface,
+        Win32::{Media::Audio::{eCapture, AudioSessionStateActive, IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE_ACTIVE}, System::Com::{CoCreateInstance, CLSCTX_ALL}},
+    };
+    let mut out = vec![];
+    let me = std::env::current_exe().ok().map(|p| p.to_string_lossy().to_lowercase());
+    unsafe {
+        let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let devs = en.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)?;
+        for d in 0..devs.GetCount()? {
+            // one mic that won't open must not hide an app on another
+            let Ok(m) = devs.Item(d).and_then(|d| d.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None)) else { continue };
+            let Ok(list) = m.GetSessionEnumerator() else { continue };
+            for i in 0..list.GetCount().unwrap_or(0) {
+                let Ok(c) = list.GetSession(i) else { continue };
+                if c.GetState().ok() != Some(AudioSessionStateActive) { continue; }
+                let pid = c.cast::<IAudioSessionControl2>().and_then(|c| c.GetProcessId()).unwrap_or(0);
+                if pid == 0 { continue; }
+                let exe = crate::bridge::sys::exe_of(pid);
+                if exe.as_ref().is_some_and(|e| Some(e.to_lowercase()) == me) { continue; }
+                let name = exe.map_or_else(|| format!("process {pid}"), |e| exe_stem(&e));
+                if !out.contains(&name) { out.push(name); }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Who holds the mic: an active audio session wins, the consent store's times are the fallback.
+/// Windows 11 25H2 (26200.9974, KB5132061 on 2026-11-17) stopped writing those times here, so the store alone
+/// never saw a mic in use again.
+fn pick_mic(sessions: Option<Vec<String>>, store: impl FnOnce() -> Option<String>) -> (Option<String>, &'static str) {
+    if let Some(n) = sessions.and_then(|s| s.into_iter().next()) { return (Some(n), "audio session"); }
+    match store() { Some(n) => (Some(n), "consent store"), None => (None, "") }
+}
+
+static SESSIONS_FAILING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Reads the audio sessions and the store: a few COM calls and about 100 registry calls, cheap enough for once a second.
 pub fn read() -> Privacy {
+    use std::sync::atomic::Ordering::Relaxed;
     let now = filetime_now();
-    Privacy { mic: newest(&entries("microphone"), now), cam: newest(&entries("webcam"), now) }
+    let sessions = match mic_sessions() {
+        Ok(s) => { if SESSIONS_FAILING.swap(false, Relaxed) { crate::log::line("privacy: mic audio sessions readable again"); } Some(s) }
+        Err(e) => {
+            if !SESSIONS_FAILING.swap(true, Relaxed) { crate::log::line(&format!("privacy: could not read mic audio sessions ({e}), using the consent store only")); }
+            None
+        }
+    };
+    let (mic, mic_from) = pick_mic(sessions, || newest(&entries("microphone"), now));
+    Privacy { mic, cam: newest(&entries("webcam"), now), mic_from }
 }
 
 #[cfg(test)]
@@ -134,6 +190,23 @@ mod tests {
         assert!(!in_use(NOW - 20_000_000, NOW - 10_000_000, NOW)); // stopped after it started
         assert!(!in_use(0, 0, NOW)); // never used
         assert!(in_use(NOW - 10_000_000, NOW - 20_000_000, NOW)); // restarted after its last stop
+    }
+
+    #[test]
+    fn an_audio_session_wins_over_the_store() {
+        let s = |v: &[&str]| Some(v.iter().map(|n| n.to_string()).collect::<Vec<_>>());
+        assert_eq!(pick_mic(s(&["Discord", "obs64"]), || Some("Old".into())), (Some("Discord".into()), "audio session"));
+        assert_eq!(pick_mic(s(&[]), || Some("Old".into())), (Some("Old".into()), "consent store"));
+        assert_eq!(pick_mic(None, || Some("Old".into())), (Some("Old".into()), "consent store"));
+        assert_eq!(pick_mic(s(&[]), || None), (None, ""));
+        assert_eq!(exe_stem(r"C:\Users\x\AppData\Local\Discord\app-1.0.9270\Discord.exe"), "Discord");
+    }
+
+    #[test]
+    #[ignore] // live: run with --ignored while an app records, it prints who Windows says holds the mic
+    fn live_mic_sessions() {
+        unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED); }
+        println!("sessions: {:?}", mic_sessions());
     }
 
     #[test]
@@ -162,11 +235,11 @@ mod tests {
     #[test]
     fn announces_only_a_new_user() {
         let none = Privacy::default();
-        let mic = Privacy { mic: Some("Discord".into()), cam: None };
+        let mic = Privacy { mic: Some("Discord".into()), ..Default::default() };
         assert_eq!(notice(&none, &mic), Some(("mic", "Discord is using the microphone".into())));
         assert_eq!(notice(&mic, &mic), None);
         assert_eq!(notice(&mic, &none), None); // stopping is silent: the dot just goes
-        let both = Privacy { mic: Some("Discord".into()), cam: Some("Zoom".into()) };
+        let both = Privacy { mic: Some("Discord".into()), cam: Some("Zoom".into()), ..Default::default() };
         assert_eq!(notice(&mic, &both), Some(("videocam", "Zoom is using the camera".into())));
     }
 

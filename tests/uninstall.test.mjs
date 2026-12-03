@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 
 test('uninstall.ps1 stops zorui.exe before deleting its folder', () => {
@@ -61,6 +62,49 @@ test('install.ps1 cleans up a leftover Zebar and moves settings out of its old f
   assert.match(inst, /CurrentVersion\\Run/)
   assert.match(inst, /Where-Object \{ \$_\.TaskName -match 'zebar' \} \| Unregister-ScheduledTask/)
   assert.ok(inst.indexOf('Move-Item $op $Pack') < inst.indexOf("Move-Item $zebarDir"))
+})
+
+test('install.ps1 opts out of GlazeWM’s bundled Zebar and checks for leftovers after WinGet installs', () => {
+  const inst = readFileSync(new URL('../install.ps1', import.meta.url), 'utf8')
+  assert.match(inst, /if \(\$id -eq 'glzr-io\.glazewm'\)\s*\{[^}]*'--custom', 'Custom_InstallZebar=0'/)
+  assert.match(inst, /winget install --id \$id [^\n]+ @installerArgs/)
+  assert.ok(inst.indexOf('winget install --id $id') < inst.indexOf('winget list --id glzr-io.zebar'))
+  assert.ok(inst.indexOf('winget uninstall --id glzr-io.zebar') < inst.indexOf("Step 'Starting GlazeWM"))
+})
+
+test('WinGet receives the Zebar opt-out only for GlazeWM and removes a leftover', { skip: process.platform !== 'win32' }, () => {
+  const inst = readFileSync(new URL('../install.ps1', import.meta.url), 'utf8')
+  const start = inst.indexOf('if (-not $SkipDeps) {', inst.indexOf('1. apps'))
+  const end = inst.indexOf('Get-ChildItem ([Environment]::GetFolderPath', start)
+  assert.ok(start >= 0 && end > start, 'WinGet phase boundaries')
+  const phase = inst.slice(start, end)
+  const script = `
+    $ErrorActionPreference = 'Stop'
+    $calls = [System.Collections.Generic.List[object]]::new()
+    function Invoke-Native([scriptblock]$block) { & $block }
+    function Step($message) {}
+    function Info($message) {}
+    function Refresh-Path {}
+    function Get-Process {}
+    function Stop-Process {}
+    function winget {
+      $calls.Add(@($args))
+      $global:LASTEXITCODE = 0
+      if ($args[0] -eq 'list' -and $args[2] -ne 'glzr-io.zebar') { $global:LASTEXITCODE = 1 }
+    }
+    ${phase}
+    ConvertTo-Json -InputObject $calls -Compress
+  `
+  const result = spawnSync('powershell.exe', [
+    '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')
+  ], { encoding: 'utf8', windowsHide: true })
+  assert.equal(result.status, 0, result.stderr)
+  const calls = JSON.parse(result.stdout)
+  const install = calls.filter(args => args[0] === 'install')
+  assert.deepEqual(install.map(args => args[2]), ['glzr-io.glazewm', 'Flow-Launcher.Flow-Launcher', 'DEVCOM.JetBrainsMonoNerdFont'])
+  assert.deepEqual(install[0].slice(-2), ['--custom', 'Custom_InstallZebar=0'])
+  assert.ok(install.slice(1).every(args => !args.includes('--custom')))
+  assert.deepEqual(calls.slice(-2).map(args => [args[0], args[2]]), [['list', 'glzr-io.zebar'], ['uninstall', 'glzr-io.zebar']])
 })
 
 test('uninstall.ps1 removes the settings folder and leaves Zebar alone', () => {

@@ -291,6 +291,49 @@ fn read_clips() -> Value {
     r
 }
 
+/// The window that had the focus before the island panel took it: a clipboard row pastes back into it, as Win+V does.
+static PASTE_TO: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// Called by App::open just before the island panel takes the focus.
+pub fn remember_focus() {
+    let h = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+    PASTE_TO.store(h.0 as isize, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Ctrl+V: Ctrl down, V down, V up, Ctrl up.
+fn paste_keys() -> Vec<windows::Win32::UI::Input::KeyboardAndMouse::INPUT> {
+    let (down, up) = crate::drive::combo_inputs(&[0x11, 0x56]);
+    down.into_iter().chain(up).collect()
+}
+
+/// Puts history item `pos` on the clipboard, gives the focus back to the window from before the panel, and sends Ctrl+V.
+/// Runs off the UI thread: the copy starts a child process and the focus change waits on Windows.
+fn paste_clip(cfg: &Config, pos: usize) {
+    use windows::Win32::{Foundation::HWND, UI::{Input::KeyboardAndMouse::{keybd_event, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP}, WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW, IsWindow, SetForegroundWindow}}};
+    let log = |m: String| crate::log::line(&format!("clipboard paste: {m}"));
+    log(format!("item {pos} picked"));
+    let r = crate::proc::run(cfg, "toggles", &["-Action", "clipboard-set", "-Value", &pos.to_string()]);
+    if r["ok"] != true { return log(format!("item {pos} was not copied ({r}), nothing pasted")); }
+    let h = HWND(PASTE_TO.load(std::sync::atomic::Ordering::Relaxed) as _);
+    if h.is_invalid() || !unsafe { IsWindow(h) }.as_bool() { return log(format!("no window to paste into, item {pos} is on the clipboard")); }
+    let mut buf = [0u16; 128];
+    let n = unsafe { GetWindowTextW(h, &mut buf) } as usize;
+    let title = String::from_utf16_lossy(&buf[..n]);
+    unsafe {
+        // F24 first: Windows lets only the process that got the last input change the foreground (as Win::focus does)
+        keybd_event(0x87, 0, KEYBD_EVENT_FLAGS(0), 0);
+        keybd_event(0x87, 0, KEYEVENTF_KEYUP, 0);
+        let _ = SetForegroundWindow(h);
+    }
+    let start = std::time::Instant::now();
+    while unsafe { GetForegroundWindow() } != h {
+        if start.elapsed().as_millis() > 500 { return log(format!("\"{title}\" did not take the focus back, item {pos} is on the clipboard, not pasted")); }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(50)); // the window handles its activation before the keys arrive
+    if crate::drive::send(&paste_keys()) { log(format!("item {pos} pasted into \"{title}\"")) } else { log(format!("Ctrl+V could not be sent to \"{title}\", item {pos} is on the clipboard")) }
+}
+
 fn clip_cut(s: &str, n: usize) -> String {
     if s.chars().count() > n { format!("{}…", s.chars().take(n).collect::<String>()) } else { s.to_string() }
 }
@@ -1183,7 +1226,7 @@ impl Island {
         if let Ok(n) = serde_json::from_str::<Value>(&t) { self.notif_open = Some(n); self.body_scroll = Default::default(); }
     }
 
-    /// The clipboard history: Win+V items as rows (text, or a thumbnail for an image), a click copies one back.
+    /// The clipboard history: Win+V items as rows (text, or a thumbnail for an image), a click pastes one (`paste_clip`).
     fn clips_sec(&mut self, c: &mut Canvas, cx: &Ctx, x: f32, y: f32, list: &[Value], note: &str) {
         let (t, w) = (&cx.theme, self.width.get() - 2.0 * PAD);
         let hh = if list.is_empty() { 16.0 } else { 22.0 };
@@ -1390,9 +1433,10 @@ impl View for Island {
                     }
                 }
                 i if (CLIP..CLIP + CLIP_MAX as u32).contains(&i) => {
-                    let pos = (i - CLIP).to_string();
+                    let pos = (i - CLIP) as usize;
                     let cfg = Config(cx.cfg.0.clone());
-                    std::thread::spawn(move || { crate::proc::run(&cfg, "toggles", &["-Action", "clipboard-set", "-Value", &pos]); });
+                    std::thread::spawn(move || paste_clip(&cfg, pos));
+                    cx.actions.push(Action::Close("island-panel".into()));
                 }
                 i if (TAB..TAB + 4).contains(&i) => { self.tab = (i - TAB) as u8; self.notif_open = None; }
                 i if (FILTER..FILTER + 3).contains(&i) => {
@@ -1662,6 +1706,13 @@ mod tests {
         assert_eq!(ask_h(one * 30.0), one * ASK_MAX_LINES, "past the cap it scrolls");
         assert_eq!(ask_section_h(one * 30.0) - ask_section_h(one * ASK_MAX_LINES), 0.0);
         assert!(ask_section_h(one * 3.0) > ask_section_h(one), "the panel grows with the question");
+    }
+
+    #[test]
+    fn a_clipboard_row_pastes_with_ctrl_v() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::KEYEVENTF_KEYUP;
+        let k: Vec<(u16, bool)> = paste_keys().iter().map(|i| unsafe { (i.Anonymous.ki.wVk.0, i.Anonymous.ki.dwFlags == KEYEVENTF_KEYUP) }).collect();
+        assert_eq!(k, [(0x11, false), (0x56, false), (0x56, true), (0x11, true)]);
     }
 
     #[test]

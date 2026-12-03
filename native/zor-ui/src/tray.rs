@@ -504,14 +504,15 @@ mod standin_tests {
     #[test]
     fn a_visible_window_of_ours_with_that_class_is_hidden_and_others_are_left() {
         unsafe {
-            let make = |class: windows::core::PCWSTR| CreateWindowExW(WINDOW_EX_STYLE(0), class, w!("standin test"), WS_POPUP | WS_VISIBLE, 0, 0, 10, 10, None, None, None, None).unwrap();
-            let (button, edit): (HWND, HWND) = (make(w!("BUTTON")), make(w!("EDIT")));
-            assert!(IsWindowVisible(button).as_bool() && IsWindowVisible(edit).as_bool());
-            assert!(hide_ours("BUTTON") >= 1);
-            assert!(!IsWindowVisible(button).as_bool(), "the one with the class is hidden");
+            let make = |class: windows::core::PCWSTR| CreateWindowExW(WINDOW_EX_STYLE(0), class, w!("standin test"), WS_POPUP | WS_VISIBLE, -32000, -32000, 10, 10, None, None, None, None).unwrap();
+            // The veil test runs in parallel and enumerates BUTTON windows.
+            let (list, edit): (HWND, HWND) = (make(w!("LISTBOX")), make(w!("EDIT")));
+            assert!(IsWindowVisible(list).as_bool() && IsWindowVisible(edit).as_bool());
+            assert!(hide_ours("LISTBOX") >= 1);
+            assert!(!IsWindowVisible(list).as_bool(), "the one with the class is hidden");
             assert!(IsWindowVisible(edit).as_bool(), "a window of another class is not touched");
-            assert_eq!(hide_ours("BUTTON"), 0, "nothing left to hide");
-            let _ = DestroyWindow(button);
+            assert_eq!(hide_ours("LISTBOX"), 0, "nothing left to hide");
+            let _ = DestroyWindow(list);
             let _ = DestroyWindow(edit);
         }
     }
@@ -519,7 +520,7 @@ mod standin_tests {
     #[test]
     fn a_veiled_window_is_transparent_and_click_through_and_others_are_left() {
         unsafe {
-            let make = |class: windows::core::PCWSTR| CreateWindowExW(WINDOW_EX_STYLE(0), class, w!("veil test"), WS_POPUP | WS_VISIBLE, 0, 0, 10, 10, None, None, None, None).unwrap();
+            let make = |class: windows::core::PCWSTR| CreateWindowExW(WINDOW_EX_STYLE(0), class, w!("veil test"), WS_POPUP | WS_VISIBLE, -32000, -32000, 10, 10, None, None, None, None).unwrap();
             let (button, edit): (HWND, HWND) = (make(w!("BUTTON")), make(w!("EDIT")));
             assert!(veil_ours("BUTTON") >= 1);
             let (mut alpha, style) = (255u8, GetWindowLongPtrW(button, GWL_EXSTYLE));

@@ -1,4 +1,4 @@
-//! A small client for the Model Context Protocol (MCP) over stdio, so the app can start a tool server (Playwright's) as a child process and call its tools.
+//! A small client for the Model Context Protocol (MCP) over stdio, so the app can start a tool server (agent-browser's) as a child process and call its tools.
 //! The protocol is JSON-RPC 2.0 with one JSON object per line. Lines that are not JSON, notifications and replies to other ids are skipped while waiting.
 
 use serde_json::{json, Value};
@@ -177,7 +177,8 @@ impl Server {
 }
 
 impl Drop for Server {
-    /// Ends the server and everything it started (the launcher starts node, which starts the browser): `taskkill /PID <pid> /T /F`, hidden, when there is a child.
+    /// Ends the server and everything in its process tree (the launcher starts node, which starts the server): `taskkill /PID <pid> /T /F`,
+    /// hidden, when there is a child. A process the server detached from its tree, such as agent-browser's daemon, is not ended here.
     fn drop(&mut self) {
         if let Some(child) = self.child.as_mut() {
             let _ = Command::new("taskkill")

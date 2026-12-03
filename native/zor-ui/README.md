@@ -96,6 +96,20 @@ Confirm that the app starts and the upgrade preserves `config.json`. Upload thos
 GitHub release and publish it after the checks pass. The in-app updater uses the latest release's
 `zorui-app.zip`.
 
+On Windows, run this from the repository root to install or refresh the pre-push hook for your clone
+and its worktrees.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .github/scripts/install-ci-hook.ps1
+```
+
+The hook runs the same checks as GitHub Actions on the commits being pushed. Rust tests use a temporary
+Windows profile. A failed check blocks the push. It needs Git for Windows, Node 24, the stable Rust GNU
+toolchain, and MinGW on `PATH`. Version tags
+also need Python 3.11 or newer for package verification. Re-run the installer when the hook changes.
+To check the current working tree without pushing, run
+`powershell -NoProfile -ExecutionPolicy Bypass -File .github/scripts/check-ci.ps1` from the repository root.
+
 ## How it draws
 
 - `gfx.rs`: tiny-skia for shapes and pictures, DirectWrite for text (variable font weights, Material Symbols

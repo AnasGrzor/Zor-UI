@@ -47,8 +47,8 @@ Hermes sources: the GitHub README and the docs pages on messaging, skills, memor
 | `delegate_task` runs isolated subagents in parallel, each with its own model and limits | Planner with up to 8 steps and replanning (`agent/plan.rs`), plus a summarizer call | No subagents, no parallel runs |
 | `execute_code`: Python scripts that call tools over RPC | None | Missing |
 | Six terminal backends (local, Docker, SSH, Modal, Daytona, Vercel Sandbox), PTY, background `process` tool | `run_check` allows only cargo check, test, build and clippy (`agent/developer.rs`) | No general shell. This matches the policy design. |
-| Connects any MCP server, `/reload-mcp` | stdio MCP client, used only for Playwright (`mcp.rs`, `browse.rs:24`) | Done on `integration-all`: `mcp.servers` in config.json (`mcp_user.rs`). Every call asks first unless the tool is listed as safe. No Settings UI yet. |
-| CDP browser tools | Edge through Playwright MCP, 11 browser tools (`browse.rs`) | Same feature |
+| Connects any MCP server, `/reload-mcp` | stdio MCP client, used only for agent-browser (`mcp.rs`, `browse.rs`) | Done on `integration-all`: `mcp.servers` in config.json (`mcp_user.rs`). Every call asks first unless the tool is listed as safe. No Settings UI yet. |
+| CDP browser tools | Headless Edge through agent-browser's MCP server, 11 browser tools (`browse.rs`) | Same feature |
 | Many providers through `hermes model` | 8 providers, strong-model routing, fallback chain (`agent/routing.rs`, `bridge/web.rs`) | Same feature |
 | Approval for dangerous commands | Four-level policy that fails closed on unknown tools (`agent/policy.rs`) | Buddy is stricter |
 

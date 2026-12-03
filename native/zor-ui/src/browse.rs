@@ -1,5 +1,6 @@
-//! The buddy's browser. The AI drives a real Edge window you can watch, through Playwright's tool server (`mcp.rs`), for tasks
-//! on websites that need clicking, typing or a login. It reads each page as a list of named elements, not as a picture.
+//! The buddy's browser. The AI drives a headless Edge through agent-browser's tool server (`agent-browser mcp`, over
+//! `mcp.rs`), for tasks on websites that need clicking, typing or a login. It reads each page as a list of named elements, not
+//! as a picture. The AI's tool names (`TOOLS`) are our own; `translate` turns each into agent-browser's tool.
 //!
 //! Off unless "Let the buddy use a browser" is on in Settings, Voice. The browser has its own profile
 //! (%LOCALAPPDATA%\zor-ui\browser-profile), so it never touches your everyday browser's logins; you log in to a site once in
@@ -21,7 +22,11 @@ use std::{path::PathBuf, sync::{atomic::{AtomicBool, Ordering}, Mutex}, time::{D
 pub const MAX_STEPS: usize = 30;
 pub const MAX_SECS: u64 = 300;
 /// The tool server, at one exact version: a newer one is not picked up by itself.
-const PKG: &str = "@playwright/mcp@0.0.84";
+const PKG: &str = "agent-browser@0.45.0";
+/// agent-browser's session name: its daemon and tabs for the buddy, apart from any other agent-browser use on this PC.
+const SESSION: &str = "zor-ui";
+/// Milliseconds `browser_wait_for` waits for its text.
+const WAIT_MS: u64 = 10_000;
 /// Seconds without a browser step before the server and the browser are closed.
 pub const IDLE_SECS: u64 = 120;
 /// Characters of one page the AI gets.
@@ -32,9 +37,10 @@ const START_SECS: u64 = 180;
 
 pub const OFF: &str = "The browser is off. Turn on \"Let the buddy use a browser\" in Settings, Voice.";
 const NO_NODE: &str = "The browser needs Node.js. Install it from nodejs.org, then ask again.";
+const NO_EDGE: &str = "The browser needs Microsoft Edge, and it isn't installed.";
 
 /// The browser tools the AI may use, each with how it is told to call it. The server has more (run a script, upload a
-/// file, read network traffic); those are never passed on.
+/// file, read network traffic); `translate` has no way to reach those.
 pub const TOOLS: [(&str, &str); 11] = [
     ("browser_navigate", "{\"url\":\"https://...\"} opens a page"),
     ("browser_snapshot", "{} shows the current page again"),
@@ -107,11 +113,16 @@ fn watch_esc() {
     });
 }
 
+/// The element id of a page list line, from its bracketed attributes: `- button "Go" [ref=e12]` or
+/// `- heading "A" [level=1, ref=e3]` (agent-browser puts the other attributes first).
+pub fn ref_of(line: &str) -> Option<&str> {
+    line.split('[').skip(1).filter_map(|s| s.split(']').next()).flat_map(|attrs| attrs.split(", ")).find_map(|a| a.strip_prefix("ref="))
+}
+
 /// The line of the page list that holds element `target` ("e12"), which is what the page itself calls it.
 pub fn ref_line<'a>(page: &'a str, target: &str) -> Option<&'a str> {
     if target.is_empty() { return None; }
-    let key = format!("[ref={target}]");
-    page.lines().find(|l| l.contains(&key)).map(str::trim)
+    page.lines().find(|l| ref_of(l) == Some(target)).map(str::trim)
 }
 
 /// A field for a password or a one-time code. Whole words for the short ones, so "shopping" and "pinterest" are not a "pin".
@@ -148,39 +159,51 @@ pub fn home() -> PathBuf { PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap
 /// The buddy's browser profile, where its logins live (`social::login` opens it visibly).
 pub fn profile_dir() -> PathBuf { home().join("browser-profile") }
 
-/// The file a result names for its page list, as in "- [Snapshot](browser-output\page-1.yml)". The server writes the list
-/// to a file and answers with this link. Only a .yml below the server's folder is accepted: the path comes from the server.
-pub fn snapshot_link(text: &str) -> Option<&str> {
-    let rest = &text[text.find("[Snapshot](")? + "[Snapshot](".len()..];
-    let path = &rest[..rest.find(')')?];
-    (path.ends_with(".yml") && !path.contains("..") && !path.contains(':') && !path.starts_with(['\\', '/'])).then_some(path)
+/// Microsoft Edge's program file. The buddy's browser and `social::login` both run it, on the same profile.
+pub fn edge() -> Option<PathBuf> {
+    ["ProgramFiles(x86)", "ProgramFiles"].iter().filter_map(std::env::var_os)
+        .map(|d| PathBuf::from(d).join("Microsoft\\Edge\\Application\\msedge.exe")).find(|p| p.is_file())
 }
 
-/// The result with the page list read in from its file, which is then deleted. Unchanged when there is no link or no file.
-fn with_snapshot(text: String, dir: &std::path::Path) -> String {
-    let Some(link) = snapshot_link(&text).map(str::to_string) else { return text };
-    let file = dir.join(&link);
-    let Ok(list) = std::fs::read_to_string(&file) else { return text };
-    let _ = std::fs::remove_file(&file);
-    text.replace(&format!("- [Snapshot]({link})"), &list)
-}
-
-/// The command line for the tool server: headless Edge, so the buddy's browser has no window.
+/// The command line for the tool server. agent-browser runs headless unless told `--headed`, so it is never told that.
 fn server_args(lead: &[&'static str]) -> Vec<&'static str> {
     let mut args = lead.to_vec();
-    args.extend([PKG, "--browser", "msedge", "--headless", "--user-data-dir", "browser-profile", "--output-dir", "browser-output"]);
+    args.extend([PKG, "mcp", "--tools", "core,tabs"]);
     args
+}
+
+/// The tool server's settings. They go in its environment, not on cmd's command line, so the paths' spaces need no quoting.
+/// The daemon that holds the browser outlives the server (killing the server leaves it), so it also ends itself a minute
+/// after our own idle close, in case the app quit without closing it.
+fn server_env(edge: &std::path::Path, profile: &std::path::Path) -> Vec<(&'static str, String)> {
+    vec![
+        ("COREPACK_ENABLE_DOWNLOAD_PROMPT", "0".into()),
+        ("AGENT_BROWSER_SESSION", SESSION.into()),
+        ("AGENT_BROWSER_EXECUTABLE_PATH", edge.display().to_string()),
+        ("AGENT_BROWSER_PROFILE", profile.display().to_string()),
+        ("AGENT_BROWSER_IDLE_TIMEOUT_MS", ((IDLE_SECS + 60) * 1000).to_string()),
+    ]
 }
 
 /// Starts the tool server with Edge and the buddy's own profile.
 fn start() -> Result<mcp::Server, String> {
     let (program, lead) = pick(works).ok_or(NO_NODE)?;
+    let edge = edge().ok_or_else(|| { crate::log::line("browser: Microsoft Edge isn't installed, so the browser can't start"); NO_EDGE.to_string() })?;
     let dir = home();
     let _ = std::fs::create_dir_all(&dir);
-    // the folders are named relative to `dir`, so no argument holds a path with spaces for cmd to split
     let args = server_args(lead);
-    crate::log::line(&format!("browser: starting {program} {}", args.join(" ")));
-    mcp::Server::start(program, &args, &dir, &[("COREPACK_ENABLE_DOWNLOAD_PROMPT", "0")], Duration::from_secs(START_SECS))
+    let env = server_env(&edge, &profile_dir());
+    crate::log::line(&format!("browser: starting {program} {} (session {SESSION}, {})", args.join(" "), edge.display()));
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    mcp::Server::start(program, &args, &dir, &env, Duration::from_secs(START_SECS))
+}
+
+/// Closes the browser through the server, so Edge saves its profile. Dropping the server alone would leave agent-browser's
+/// daemon and Edge running.
+fn close(server: &mut mcp::Server) {
+    if let Err(e) = server.call("agent_browser_close", &serde_json::json!({}), Duration::from_secs(10)) {
+        crate::log::line(&format!("browser: close failed, {}; the daemon ends itself when idle", assist::short(&e, 120)));
+    }
 }
 
 /// The running server and when it was last used.
@@ -192,7 +215,7 @@ static REAPER: AtomicBool = AtomicBool::new(false);
 /// Closes the browser now, at the end of a request: asks the server to close its page, then drops the server.
 pub fn close_now() {
     let Ok(mut live) = LIVE.lock() else { return };
-    if let Some((server, _)) = live.as_mut() { let _ = server.call("browser_close", &serde_json::json!({}), Duration::from_secs(10)); }
+    if let Some((server, _)) = live.as_mut() { close(server); }
     *live = None;
 }
 
@@ -214,8 +237,7 @@ fn reaper() {
             match live.as_ref() {
                 Some((_, used)) if !idle(*used, Instant::now()) => {}
                 _ => {
-                    // asked to close first, so Edge saves its profile; dropping the server then ends whatever is left
-                    if let Some((server, _)) = live.as_mut() { let _ = server.call("browser_close", &serde_json::json!({}), Duration::from_secs(10)); }
+                    if let Some((server, _)) = live.as_mut() { close(server); }
                     *live = None;
                     break;
                 }
@@ -244,6 +266,62 @@ pub fn run(_permit: &policy::Cleared, cfg: &Config, tool: &str, args: &Value, co
     exec(permit)
 }
 
+/// The page list with every element and its text, not only the ones you can click.
+fn snapshot_args() -> Value { serde_json::json!({ "interactive": false }) }
+
+/// agent-browser's tool and arguments for one of ours. Element ids become "@e12" selectors. `browser_snapshot` and
+/// `browser_find` both read the page (`exec` cuts the list for find), and `browser_type`'s submit is an Enter `exec` sends after.
+pub fn translate(tool: &str, args: &Value) -> (&'static str, Value) {
+    use serde_json::json;
+    let s = |k: &str| args[k].as_str().unwrap_or("").to_string();
+    let target = || format!("@{}", s("target"));
+    match tool {
+        "browser_navigate" => ("agent_browser_open", json!({ "url": s("url") })),
+        "browser_click" => ("agent_browser_click", json!({ "selector": target() })),
+        "browser_type" => ("agent_browser_fill", json!({ "selector": target(), "text": s("text") })),
+        "browser_press_key" => ("agent_browser_press", json!({ "key": s("key") })),
+        "browser_select_option" => ("agent_browser_select", json!({ "selector": target(), "values": args["values"] })),
+        "browser_navigate_back" => ("agent_browser_back", json!({})),
+        "browser_wait_for" if args["text"].is_string() => ("agent_browser_wait_for_text", json!({ "text": s("text"), "waitTimeoutMs": WAIT_MS })),
+        // capped below CALL_SECS, so a long wait can't look like a hung server
+        "browser_wait_for" => ("agent_browser_wait_ms", json!({ "ms": (args["time"].as_f64().unwrap_or(1.0).clamp(0.0, 30.0) * 1000.0) as u64 })),
+        "browser_handle_dialog" if args["accept"].as_bool() == Some(true) => ("agent_browser_dialog_accept", json!({})),
+        "browser_handle_dialog" => ("agent_browser_dialog_dismiss", json!({})),
+        "browser_close" => ("agent_browser_close", json!({})),
+        _ => ("agent_browser_snapshot", snapshot_args()),
+    }
+}
+
+/// `browser_find`'s answer: the lines of the page list that hold `text`, case ignored.
+pub fn find_lines(page: &str, text: &str) -> String {
+    let t = text.to_lowercase();
+    let hits: Vec<&str> = page.lines().filter(|l| l.to_lowercase().contains(&t)).collect();
+    if hits.is_empty() { format!("\"{text}\" is not on this page.") } else { hits.join("\n") }
+}
+
+/// One of our tools on the server: its agent-browser tool, then the page list, since agent-browser answers an action with a
+/// status, not the page. A page that can't be read after the action (a dialog waiting for an answer) says why instead.
+fn step(server: &mut mcp::Server, tool: &str, args: &Value) -> Result<String, String> {
+    let wait = Duration::from_secs(CALL_SECS);
+    let (name, call) = translate(tool, args);
+    crate::log::line(&format!("browser {tool}: as {name}"));
+    let out = server.call(name, &call, wait)?;
+    if tool == "browser_type" && args["submit"].as_bool() == Some(true) { server.call("agent_browser_press", &serde_json::json!({ "key": "Enter" }), wait)?; }
+    if name == "agent_browser_snapshot" || name == "agent_browser_close" { return Ok(out); }
+    // a click or Enter that opens a page: without this the list can still be the old page's. A dialog the action opened
+    // stalls the wait, so it is skipped then.
+    let dialog = serde_json::from_str::<Value>(&out).is_ok_and(|v| v["data"]["dialogOpened"] == true);
+    if dialog { crate::log::line("browser: the step opened a dialog"); }
+    else if let Err(e) = server.call("agent_browser_wait_for_load", &serde_json::json!({ "state": "load", "waitTimeoutMs": WAIT_MS }), wait) {
+        crate::log::line(&format!("browser: the page didn't finish loading, reading it anyway: {}", assist::short(&e, 120)));
+    }
+    match server.call("agent_browser_snapshot", &snapshot_args(), wait) {
+        Ok(page) => Ok(page),
+        Err(e) if e.contains("dialog") => { crate::log::line(&format!("browser: a dialog is open, {}", assist::short(&e, 120))); Ok(format!("{e}\nAnswer it with browser_handle_dialog.")) }
+        Err(e) => { crate::log::line(&format!("browser: the step ran but the page can't be read, {}", assist::short(&e, 120))); Ok(format!("Done, but the page can't be read: {e}")) }
+    }
+}
+
 /// Runs a step that the policy let through, in the buddy's own browser.
 fn exec(permit: Permit) -> Result<String, String> {
     let (tool, args) = (permit.tool(), permit.args());
@@ -254,15 +332,15 @@ fn exec(permit: Permit) -> Result<String, String> {
         reaper();
     }
     let Some((server, used)) = live.as_mut() else { return Err("The browser didn't start.".into()) };
-    let r = server.call(tool, args, Duration::from_secs(CALL_SECS));
+    let r = step(server, tool, args);
     *used = Instant::now();
     crate::log::line(&format!("browser {tool}: {}", match &r { Ok(t) => format!("ok, {} chars", t.len()), Err(e) => format!("failed, {}", assist::short(e, 120)) }));
     match r {
         Ok(text) => {
-            let text = with_snapshot(text, &home());
             if let Ok(mut p) = PAGE.lock() { *p = text.clone(); }
             if tool == "browser_close" { *live = None; }
-            Ok(page_text(&text))
+            let shown = if tool == "browser_find" { find_lines(&text, args["text"].as_str().unwrap_or("")) } else { text };
+            Ok(page_text(&shown))
         }
         // a server that died or hung is dropped (which ends its browser), so the next step starts a fresh one
         Err(e) if e.contains("closed") || e.contains("too long") => { *live = None; Err(e) }
@@ -383,13 +461,53 @@ mod tests {
     #[ignore]
     fn live_opens_a_page_and_reads_it() {
         let mut s = start().expect("the server starts");
-        let page = with_snapshot(s.call("browser_navigate", &json!({ "url": "https://example.com" }), Duration::from_secs(60)).expect("the page opens"), &home());
+        let page = step(&mut s, "browser_navigate", &json!({ "url": "https://example.com" })).expect("the page opens");
         println!("{page}");
-        assert!(snapshot_link(&page).is_none(), "the list was read in from its file");
-        assert!(page.contains("Example Domain") && page.contains("[ref="), "the page comes back as a list with ids");
-        let link = page.lines().find(|l| l.contains("link")).and_then(|l| l.split("[ref=").nth(1)).and_then(|r| r.split(']').next()).expect("a link with an id").to_string();
+        assert!(page.contains("Learn more") && page.contains("ref=e"), "the page comes back as a list with ids");
+        let link = page.lines().find(|l| l.contains("link")).and_then(ref_of).expect("a link with an id").to_string();
         assert!(ref_line(&page, &link).is_some());
-        let _ = s.call("browser_close", &json!({}), Duration::from_secs(20));
+        let found = find_lines(&step(&mut s, "browser_find", &json!({ "text": "learn" })).expect("the page reads"), "learn");
+        assert!(found.contains(&format!("ref={link}")), "{found}");
+        let next = step(&mut s, "browser_click", &json!({ "element": "Learn more", "target": link })).expect("the click runs");
+        assert!(next.contains("ref=e") && next != page, "the click answers with the new page: {next}");
+        assert!(step(&mut s, "browser_click", &json!({ "element": "gone", "target": "e999" })).is_err(), "an unknown id fails");
+        // a confirm() blocks the page: the step says so, and handle_dialog clears it
+        let page = step(&mut s, "browser_navigate", &json!({ "url": "data:text/html,<button onclick=\"confirm('Delete it?')\">Ask</button>" })).expect("the page opens");
+        let ask = page.lines().find_map(ref_of).expect("the button has an id").to_string();
+        let t = Instant::now();
+        let blocked = step(&mut s, "browser_click", &json!({ "element": "Ask", "target": ask })).expect("the click runs");
+        assert!(blocked.contains("Delete it?") && blocked.contains("browser_handle_dialog"), "{blocked}");
+        println!("click with a dialog took {:?}", t.elapsed());
+        let after = step(&mut s, "browser_handle_dialog", &json!({ "accept": false })).expect("the dialog is answered");
+        assert!(after.contains(&format!("ref={ask}")) || after.contains("button \"Ask\""), "{after}");
+        close(&mut s);
+    }
+
+    #[test]
+    fn our_tools_become_agent_browsers() {
+        assert_eq!(translate("browser_navigate", &json!({ "url": "https://a.com" })), ("agent_browser_open", json!({ "url": "https://a.com" })));
+        assert_eq!(translate("browser_click", &json!({ "element": "Go", "target": "e12" })), ("agent_browser_click", json!({ "selector": "@e12" })));
+        // the text goes as JSON over the pipe, so cmd never sees it
+        assert_eq!(translate("browser_type", &json!({ "target": "e2", "text": "a & b", "submit": true })), ("agent_browser_fill", json!({ "selector": "@e2", "text": "a & b" })));
+        assert_eq!(translate("browser_select_option", &json!({ "target": "e3", "values": ["Big"] })).1, json!({ "selector": "@e3", "values": ["Big"] }));
+        assert_eq!(translate("browser_wait_for", &json!({ "text": "Done" })).0, "agent_browser_wait_for_text");
+        assert_eq!(translate("browser_wait_for", &json!({ "time": 2 })), ("agent_browser_wait_ms", json!({ "ms": 2000 })));
+        assert_eq!(translate("browser_wait_for", &json!({ "time": 999 })).1, json!({ "ms": 30000 }), "capped below a step's time");
+        assert_eq!(translate("browser_handle_dialog", &json!({ "accept": true })).0, "agent_browser_dialog_accept");
+        assert_eq!(translate("browser_handle_dialog", &json!({ "accept": false })).0, "agent_browser_dialog_dismiss");
+        assert_eq!(translate("browser_find", &json!({ "text": "x" })), ("agent_browser_snapshot", snapshot_args()));
+        for (name, _) in TOOLS { assert!(translate(name, &json!({})).0.starts_with("agent_browser_"), "{name}"); }
+    }
+
+    #[test]
+    fn ids_are_read_whatever_comes_before_them() {
+        let page = "- heading \"Hi\" [level=1, ref=e1]\n- combobox \"Size\" [expanded=false, ref=e3]: Small\n- button \"Post\" [disabled, ref=e12]";
+        assert_eq!(ref_line(page, "e3"), Some("- combobox \"Size\" [expanded=false, ref=e3]: Small"));
+        assert_eq!(ref_line(page, "e1"), Some("- heading \"Hi\" [level=1, ref=e1]"), "e1 is not e12");
+        assert_eq!(ref_of("- button \"Post\" [disabled, ref=e12]"), Some("e12"));
+        assert_eq!(ref_of("- paragraph"), None);
+        assert_eq!(find_lines(page, "SIZE"), "- combobox \"Size\" [expanded=false, ref=e3]: Small");
+        assert_eq!(find_lines(page, "zebra"), "\"zebra\" is not on this page.");
     }
 
     #[test]
@@ -410,28 +528,17 @@ mod tests {
     }
 
     #[test]
-    fn the_browser_starts_headless() {
+    fn the_browser_starts_headless_with_edge_and_its_own_profile() {
         let args = server_args(&["pnpm", "dlx"]);
-        assert!(args.contains(&"--headless"), "{args:?}");
-        assert_eq!(args[0..2], ["pnpm", "dlx"]);
-    }
-
-    #[test]
-    fn the_page_list_is_read_in_from_the_file_the_server_names() {
-        let text = "### Page\n- Page Title: A\n### Snapshot\n- [Snapshot](browser-output\\page-1.yml)";
-        assert_eq!(snapshot_link(text), Some("browser-output\\page-1.yml"));
-        assert_eq!(snapshot_link("no link here"), None);
-        for bad in ["..\\..\\secret.yml", "C:\\Users\\x\\a.yml", "\\\\server\\share\\a.yml", "/etc/a.yml", "browser-output\\page.txt"] {
-            assert_eq!(snapshot_link(&format!("- [Snapshot]({bad})")), None, "{bad}");
-        }
-        let dir = std::env::temp_dir().join(format!("zor-browse-test-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("browser-output")).unwrap();
-        std::fs::write(dir.join("browser-output").join("page-1.yml"), "- button \"Go\" [ref=e2]").unwrap();
-        let out = with_snapshot(text.to_string(), &dir);
-        assert!(out.ends_with("### Snapshot\n- button \"Go\" [ref=e2]"), "{out}");
-        assert!(!dir.join("browser-output").join("page-1.yml").exists(), "the file is removed once read");
-        assert_eq!(with_snapshot(text.to_string(), &dir), text, "a missing file leaves the result as it is");
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(args, ["pnpm", "dlx", PKG, "mcp", "--tools", "core,tabs"]);
+        let edge = std::path::Path::new("C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe");
+        let env = server_env(edge, std::path::Path::new("C:\\x\\browser-profile"));
+        let get = |k: &str| env.iter().find(|(n, _)| *n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("AGENT_BROWSER_EXECUTABLE_PATH"), Some(edge.to_str().unwrap()));
+        assert_eq!(get("AGENT_BROWSER_PROFILE"), Some("C:\\x\\browser-profile"));
+        assert_eq!(get("AGENT_BROWSER_SESSION"), Some(SESSION));
+        assert_eq!(get("AGENT_BROWSER_HEADED"), None);
+        assert!(get("AGENT_BROWSER_IDLE_TIMEOUT_MS").unwrap().parse::<u64>().unwrap() > IDLE_SECS * 1000, "the daemon outlasts our own idle close");
     }
 
     #[test]

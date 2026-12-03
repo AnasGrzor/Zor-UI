@@ -97,26 +97,6 @@ foreach ($f in @($stale)) {
   Info "updated $f"
 }
 
-# ------------------------------------------------------------------ 0b. Zebar
-# Zebar's own default bar would draw a second bar under ours, so remove Zebar and everything that starts it.
-# The settings were moved out of its folder above; the folder itself is renamed, not deleted, in case it holds the user's own widgets.
-Get-Process zebar -ErrorAction SilentlyContinue | Stop-Process -Force
-if (-not $SkipDeps -and (Get-Command winget -ErrorAction SilentlyContinue)) {
-  Invoke-Native { winget list --id glzr-io.zebar -e --accept-source-agreements 2>&1 | Out-Null }
-  if ($LASTEXITCODE -eq 0) {
-    Step 'Removing Zebar'
-    Invoke-Native { winget uninstall --id glzr-io.zebar -e --silent 2>&1 | Out-Null }
-  }
-}
-Get-ChildItem ([Environment]::GetFolderPath('Startup')) -Filter '*zebar*' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
-$runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
-foreach ($n in @((Get-Item $runKey -ErrorAction SilentlyContinue).Property | Where-Object { $_ -match 'zebar' })) {
-  Remove-ItemProperty -Path $runKey -Name $n -ErrorAction SilentlyContinue
-}
-Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -match 'zebar' } | Unregister-ScheduledTask -Confirm:$false -ErrorAction SilentlyContinue
-$zebarDir = Join-Path $Glzr 'zebar'
-if (Test-Path $zebarDir) { Move-Item $zebarDir "$zebarDir.bak-$Stamp" -Force -ErrorAction SilentlyContinue; Info "Zebar folder kept as zebar.bak-$Stamp" }
-
 # ------------------------------------------------------------------ 1. apps
 if (-not $SkipDeps) {
   Step 'Installing apps with winget'
@@ -133,11 +113,39 @@ if (-not $SkipDeps) {
     Info $apps[$id]
     Invoke-Native { winget list --id $id -e --accept-source-agreements 2>&1 | Out-Null }
     if ($LASTEXITCODE -eq 0) { Info '  already installed'; continue }
-    Invoke-Native { winget install --id $id -e --silent --accept-package-agreements --accept-source-agreements 2>&1 | Out-Null }
+    $installerArgs = @()
+    if ($id -eq 'glzr-io.glazewm') {
+      # GlazeWM's silent installer enables its Zebar component by default.
+      $installerArgs = @('--custom', 'Custom_InstallZebar=0')
+      Info '  installing without the bundled Zebar component'
+    }
+    Invoke-Native { winget install --id $id -e --silent --accept-package-agreements --accept-source-agreements @installerArgs 2>&1 | Out-Null }
     if ($LASTEXITCODE -ne 0) { Write-Warning "winget couldn't install $id (exit $LASTEXITCODE). Install it manually, then re-run with -SkipDeps." }
+  }
+}
+
+# ------------------------------------------------------------------ 1b. Zebar
+# Clean up after GlazeWM installs in case its bundle still installed Zebar.
+# The migration above already moved Zor UI's settings. Keep the old folder for the user's own widgets.
+Get-Process zebar -ErrorAction SilentlyContinue | Stop-Process -Force
+if (-not $SkipDeps) {
+  Info 'Checking for leftover Zebar'
+  Invoke-Native { winget list --id glzr-io.zebar -e --accept-source-agreements 2>&1 | Out-Null }
+  if ($LASTEXITCODE -eq 0) {
+    Step 'Removing Zebar'
+    Invoke-Native { winget uninstall --id glzr-io.zebar -e --silent 2>&1 | Out-Null }
+    if ($LASTEXITCODE -ne 0) { Write-Warning "winget couldn't remove Zebar (exit $LASTEXITCODE)." }
   }
   Refresh-Path
 }
+Get-ChildItem ([Environment]::GetFolderPath('Startup')) -Filter '*zebar*' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+$runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+foreach ($n in @((Get-Item $runKey -ErrorAction SilentlyContinue).Property | Where-Object { $_ -match 'zebar' })) {
+  Remove-ItemProperty -Path $runKey -Name $n -ErrorAction SilentlyContinue
+}
+Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -match 'zebar' } | Unregister-ScheduledTask -Confirm:$false -ErrorAction SilentlyContinue
+$zebarDir = Join-Path $Glzr 'zebar'
+if (Test-Path $zebarDir) { Move-Item $zebarDir "$zebarDir.bak-$Stamp" -Force -ErrorAction SilentlyContinue; Info "Zebar folder kept as zebar.bak-$Stamp" }
 
 # ------------------------------------------------------------------ 2. files
 Step "Copying files to $Root"

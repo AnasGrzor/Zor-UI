@@ -14,9 +14,6 @@ jobs:
     name: Windows tests and release packaging
     runs-on: windows-2025
     timeout-minutes: 60
-    env:
-      ZORUI_PUBLIC: '1'
-
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -26,9 +23,6 @@ jobs:
         with:
           node-version: '24'
           package-manager-cache: false
-
-      - name: Run Node tests
-        run: node --experimental-test-module-mocks --test 'tests/*.test.mjs'
 
       - name: Install MinGW build tools
         id: msys2
@@ -45,21 +39,11 @@ jobs:
           Join-Path $env:MSYS2_LOCATION 'ucrt64\bin' >> $env:GITHUB_PATH
           rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          'RUSTUP_TOOLCHAIN=stable-x86_64-pc-windows-gnu' >> $env:GITHUB_ENV
 
-      - name: Test the public app and service
-        run: cargo test --locked --features discord --manifest-path native/zor-ui/Cargo.toml
-
-      - name: Test the installer
-        run: cargo test --locked --manifest-path native/zor-setup/Cargo.toml
-
-      - name: Build the release candidate
-        if: github.ref_type == 'tag'
-        run: .\scripts\build-release.ps1
-
-      - name: Verify the release candidate
-        if: github.ref_type == 'tag'
-        run: python .github/scripts/verify-release.py
+      - name: Run CI checks
+        run: |
+          $release = $env:GITHUB_REF_TYPE -eq 'tag'
+          .\.github\scripts\check-ci.ps1 -Release:$release
 
       - name: Upload the release candidate for review
         if: github.ref_type == 'tag'

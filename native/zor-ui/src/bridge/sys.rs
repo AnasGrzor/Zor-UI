@@ -54,6 +54,21 @@ fn truthy(v: &Value) -> bool {
 fn config_set(config: &Path, key: &str, value_json: &str) -> Value {
     if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.') { return err("bad key"); } // '-': key ids like keybinds.buddy-look
     let Ok(value) = serde_json::from_str::<Value>(value_json) else { return err("bad value") };
+    update_config(config, |cfg| {
+        let mut node = cfg;
+        let parts: Vec<&str> = key.split('.').collect();
+        for p in &parts[..parts.len() - 1] {
+            if !node[*p].is_object() { node[*p] = json!({}); }
+            node = &mut node[*p];
+        }
+        node[parts[parts.len() - 1]] = value;
+    })
+}
+
+/// Serializes in-process config edits and writes each edit as one atomic replacement.
+pub(crate) fn update_config(config: &Path, edit: impl FnOnce(&mut Value)) -> Value {
+    static WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let Ok(_guard) = WRITE.lock() else { return err("couldn't lock config.json") };
     // A missing file starts empty; a file that exists but isn't an object is left alone, not overwritten.
     let mut cfg = match std::fs::read_to_string(config) {
         Ok(t) => match serde_json::from_str::<Value>(t.trim_start_matches('\u{feff}')) {
@@ -63,15 +78,7 @@ fn config_set(config: &Path, key: &str, value_json: &str) -> Value {
         Err(_) if !config.exists() => json!({}),
         Err(_) => return err("config.json has an error, fix it first"),
     };
-    let mut node = &mut cfg;
-    let parts: Vec<&str> = key.split('.').collect();
-    for p in &parts[..parts.len() - 1] {
-        let Some(map) = node.as_object_mut() else { return err("bad key") };
-        let child = map.entry(p.to_string()).or_insert(Value::Null);
-        if !child.is_object() { *child = json!({}); }
-        node = child;
-    }
-    if let (Some(map), Some(last)) = (node.as_object_mut(), parts.last()) { map.insert(last.to_string(), value); }
+    edit(&mut cfg);
     if !save_json(config, &cfg) { return err("couldn't write config.json"); }
     json!({ "ok": true })
 }

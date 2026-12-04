@@ -51,6 +51,7 @@ pub struct Ctx {
     pub tray: Vec<tray::Icon>,
     pub notif: Option<Notif>,
     pub osd: Option<Osd>,
+    pub countdown: crate::countdown::Countdown,
     /// The agents (`zor-ui.agents`), read by the island and bar drawing. Passed in, so tests don't read the real data file.
     pub agents: Vec<serde_json::Value>,
     /// The apps holding the microphone and camera (polled every tick while the island shows it).
@@ -100,7 +101,7 @@ impl Ctx {
             cfg: Config::parse(""), theme: Theme::parse(""), state: State::load(conf::data_dir().join("state.json")),
             weather: None, claude: None, host: util::hostname(), cpu: 0.0, mem: 0.0, disk: 0.0,
             wm: Default::default(), media: None, sessions: vec![], audio: None, net: None, battery: sys::battery(), kb: String::new(), tray: vec![],
-            notif: None, osd: None, agents: vec![], privacy: Default::default(), clip_seq: 0, ver: 0, motion: true, all, actions: vec![],
+            notif: None, osd: None, countdown: Default::default(), agents: vec![], privacy: Default::default(), clip_seq: 0, ver: 0, motion: true, all, actions: vec![],
         }
     }
 
@@ -549,6 +550,10 @@ impl App {
     }
 
     fn tick(&mut self) {
+        if self.cx.countdown.tick(std::time::Instant::now()) {
+            self.cx.ver += 1;
+            proc::run_bg(&self.cx.cfg, "toggles", &["-Action", "timer-done", "-Value", "countdown"]);
+        }
         self.game_check();
         if self.game.is_some() { return; }
         self.bars_for_fullscreen();
@@ -695,7 +700,7 @@ impl App {
         let Some(rect) = mons.iter().copied().find(|m| pt.0 >= m.left && pt.0 < m.right && pt.1 >= m.top && pt.1 < m.bottom).or(mons.first().copied()) else { return };
         let s = dpi_scale(rect);
         let area = popup::area(name, (rect.right - rect.left) as f32 / s, (rect.bottom - rect.top) as f32 / s, self.cx.bar_edge());
-        let Some(view) = popup::make(name, area) else { return };
+        let Some(view) = popup::make(name, area, self.cx.countdown.active() && self.cx.cfg.get("island.panel.timer").as_bool() != Some(false)) else { return };
         // Other panels may still be finishing their exits.
         self.closing.retain(|w| w.part_name() != crate::perf::group(&format!("Zor UI / {name}")));
         let Ok(mut w) = Win::new(view, &format!("Zor UI / {name}"), rect.left, rect.top, if is_settings { Z::Normal } else { Z::Top }, false) else { return };
@@ -821,6 +826,12 @@ impl App {
     pub fn command(&mut self, text: &str) {
         // Live mode in the buddy chat: the hotkey taps its orb (cuts the voice and listens) instead of starting a new request
         if text == "buddy listen" && crate::buddy_chat::live_tap() { return; }
+        // a spoken screen conversation opens the mic again for a follow-up (it would match "buddy look" below, so it goes first)
+        if text == assist::LOOK_FOLLOW {
+            if pill::active() || assist::busy() || !assist::talking() { crate::log::line("screen talk: follow-up listen skipped, the mic is in use, a request runs, or the conversation ended"); }
+            else { pill::open(self); assist::listen_follow(&self.cx.cfg); }
+            return;
+        }
         if text == "buddy listen" || text.starts_with("buddy look") || text.starts_with("buddy ask ") || text.starts_with("buddy listen-in ") {
             if !assist::enabled(&self.cx.cfg) { assist::say_later("Voice commands are off. Turn them on in Settings, Voice.", 5.0); return; }
             let hotkey = text == "buddy listen" || text == "buddy look" || text.starts_with("buddy listen-in ");
@@ -865,6 +876,7 @@ impl App {
 
     fn pop_msg(&mut self, pi: usize, msg: u32, wp: WPARAM, lp: LPARAM) {
         let name = self.pops[pi].name.clone();
+        let countdown = self.cx.countdown;
         match msg {
             WM_KEYDOWN if wp.0 == 0x1B && !self.pops[pi].win.view.captures_esc() => { self.close(&name); return; }
             WM_ACTIVATE if wp.0 & 0xFFFF == 0 => {
@@ -880,6 +892,10 @@ impl App {
             },
         }
         self.cx.ver += 1;
+        // Timer controls also update the compact island immediately.
+        if self.cx.countdown != countdown {
+            for bar in &mut self.bars { bar.update(&self.g, &self.cx, false); }
+        }
         self.paint_pops(true);
         self.frames();
     }

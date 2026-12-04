@@ -4,7 +4,7 @@
 
 use crate::{
     app::{self, Action, Ctx},
-    conf::Config,
+    conf::Config, countdown,
     gfx::{alpha, ico, txt, Align, Canvas, Gfx, Pixmap, R},
     hub, lyrics::{self, Lyr, Lyrics, Track}, media, mixer_app::AppMix, ui, util, weather,
     win::{Btn, Input, Phase, View},
@@ -95,7 +95,7 @@ const SESSION: u32 = 280;
 /// permission); the answer finds its session itself.
 /// Notifs carries the rows shown and how many more the notifCount setting hides.
 /// Tabs(agents running or waiting, notifications) is the tab row; Empty is the note for a tab with nothing in it.
-enum Sec { Ask(String), Permit(String, String, Value), Tabs(usize, usize), Empty(&'static str), Media, Rec, Timer, Idle, Agents(Vec<Value>, (usize, usize, usize)), Notifs(Vec<Value>, usize), NotifDetail(Value), Clips(Vec<Value>, String), Send(crate::localsend_panel::Panel) }
+enum Sec { Ask(String), Permit(String, String, Value), Tabs(usize, usize), Empty(&'static str), Media, Rec, Timer, Countdown, Idle, Agents(Vec<Value>, (usize, usize, usize)), Notifs(Vec<Value>, usize), NotifDetail(Value), Clips(Vec<Value>, String), Send(crate::localsend_panel::Panel) }
 
 const PANEL_SCROLL: u32 = 400;
 const CHOICE_SCROLL: u32 = 401;
@@ -127,6 +127,7 @@ pub struct Island {
     mix: AppMix,
     /// What the two timer buttons do: (stopwatch, done) from the last paint.
     tkind: (bool, bool),
+    countdown: countdown::Controls,
     /// frame_ms: 50 while the wave moves, 100 while the recording dot pulses.
     frames: Cell<u32>,
     /// The reply box under the buddy's question, whether it has the keyboard, and the question's scroll and full height.
@@ -165,13 +166,18 @@ impl Island {
             choice_scroll: Default::default(), choice_full: 0.0, choice_view: 0.0,
             notifs: Default::default(), asked: false, art: None, ly: 0.0, ly_key: String::new(), scroll: Default::default(), plain_h: 0.0,
             seek: R::new(0.0, 0.0, 1.0, 22.0), scrub: Default::default(), vol_r: R::default(), vol: Default::default(), mix: AppMix::default(), tkind: (false, false), frames: Cell::new(0),
-            reply: ui::TextBox::new(false), reply_focus: false, ask_scroll: Default::default(), ask_full: 0.0,
+            countdown: Default::default(), reply: ui::TextBox::new(false), reply_focus: false, ask_scroll: Default::default(), ask_full: 0.0,
             notif_open: None, body_scroll: Default::default(), body_full: 0.0, clips: Default::default(), clip_seen: None, thumbs: vec![], tab: if std::env::var_os("ZORUI_SAMPLE").is_some() { 0 } else { 1 }, filter: None, collapsed: Vec::new(), cards: Vec::new(), picks: vec![], picks_for: String::new() } // --render (ZORUI_SAMPLE) opens on Now, where the media is
+    }
+
+    pub fn with_timer(mut self, active: bool) -> Self {
+        if active { self.tab = 0; }
+        self
     }
 
     /// Whether a section belongs to the open tab (asks and permission prompts are handled before this).
     fn in_tab(&self, sec: &Sec) -> bool {
-        matches!((self.tab, sec), (0, Sec::Media | Sec::Rec | Sec::Timer | Sec::Idle) | (1, Sec::Agents(..)) | (2, Sec::Notifs(..) | Sec::NotifDetail(_)) | (3, Sec::Clips(..)))
+        matches!((self.tab, sec), (0, Sec::Media | Sec::Rec | Sec::Timer | Sec::Countdown | Sec::Idle) | (1, Sec::Agents(..)) | (2, Sec::Notifs(..) | Sec::NotifDetail(_)) | (3, Sec::Clips(..)))
     }
 }
 
@@ -505,6 +511,7 @@ impl Island {
             let h = if choice.is_null() { ask_section_h(g.measure_wrapped(&q, txt(13.0, 400), question_width(self.width.get()))) } else { permit_choice_h(g, &choice, self.width.get(), self.max_h * 0.45) };
             v.push((Sec::Permit(format!("{label} is asking"), q, choice), h));
         }
+        let first_activity = v.len();
         let m = cx.media.as_ref().filter(|m| !m.title.is_empty());
         let ly = Self::lyrics_h(cx);
         let vol = if self.vol_level(cx).is_some() { crate::tokens::ISLAND_VOL_GAP + VOL_H } else { 0.0 };
@@ -514,6 +521,10 @@ impl Island {
         let done = hub::get("zor-ui.timerDone").is_some_and(|d| !d.is_empty());
         if dp(cx, "timer") && (done || t["running"].as_bool() == Some(true) || t["sw"]["running"].as_bool() == Some(true)) { v.push((Sec::Timer, crate::tokens::ISLAND_HEAD_H + 44.0)); }
         if dp(cx, "clock") && v.is_empty() { v.push((Sec::Idle, 72.0)); }
+        if dp(cx, "timer") {
+            let h = countdown::height(self.width.get() - 2.0 * PAD, cx.countdown.active());
+            v.insert(first_activity, (Sec::Countdown, h));
+        }
         if dp(cx, "agents") {
             let list = cx.agents.clone();
             if !list.is_empty() {
@@ -1258,7 +1269,7 @@ impl Island {
 impl View for Island {
     fn accepts_files(&self) -> bool { true }
     /// The scroll areas only take the wheel: the whole-panel one would otherwise show the hand everywhere.
-    fn hand(&self, id: u32) -> bool { !matches!(id, 0 | PANEL_SCROLL | CHOICE_SCROLL | LYRICS | ASK_Q | NOTIF_BODY) }
+    fn hand(&self, id: u32) -> bool { !matches!(id, 0 | PANEL_SCROLL | CHOICE_SCROLL | LYRICS | ASK_Q | NOTIF_BODY | countdown::FIELD) }
     fn size(&self, g: &Gfx, cx: &Ctx, _: f32) -> (f32, f32) {
         self.adapt_width(g);
         (self.width.get() + 2.0 * crate::tokens::ISLAND_SHADOW_ROOM, (Self::content_h(&self.plan(g, cx)) + 2.0 * PAD + 2.0 * crate::tokens::ISLAND_SHADOW_ROOM).min(self.max_h))
@@ -1284,7 +1295,7 @@ impl View for Island {
         let asking = |p: &(Sec, f32)| matches!(p.0, Sec::Ask(_) | Sec::Permit(..));
         if !plan.iter().any(asking) && !self.reply.text.is_empty() { self.reply.set(""); self.reply_focus = false; } // answered by voice: the box starts empty next time
         self.frames.set(if plan.iter().any(|p| matches!(p.0, Sec::Media)) && cx.media.as_ref().is_some_and(|m| m.playing) { 50 } else if plan.iter().any(|p| matches!(p.0, Sec::Rec)) { 100 }
-            else if (self.reply_focus || crate::pill::active()) && plan.iter().any(asking) { 500 } else { 0 }); // the reply caret blinks, the mic fills while listening
+            else if self.countdown.editing() || ((self.reply_focus || crate::pill::active()) && plan.iter().any(asking)) { 500 } else { 0 }); // the carets blink, the mic fills while listening
         if plan.is_empty() {
             c.text("Nothing to show. Pick sections in Settings > Dynamic Island", R::new(x, y, self.width.get() - 2.0 * PAD, 16.0), txt(12.5, 400), cx.theme.c("onSurfaceVariant"), Align::Left);
         }
@@ -1308,6 +1319,7 @@ impl View for Island {
                     Sec::Media => self.now_playing(c, cx, x, y, lyr),
                     Sec::Rec => self.rec(c, cx, x, y),
                     Sec::Timer => self.timer(c, cx, x, y),
+                    Sec::Countdown => self.countdown.paint(c, cx, x, y, self.width.get() - 2.0 * PAD),
                     Sec::Idle => self.idle(c, cx, x, y),
                     Sec::Tabs(running, inbox) => self.tabs(c, cx, x, y, *running, *inbox),
                     Sec::Empty(msg) => c.text(*msg, R::new(x, y, self.width.get() - 2.0 * PAD, 16.0), txt(12.5, 400), cx.theme.c("onSurfaceVariant"), Align::Left),
@@ -1325,6 +1337,18 @@ impl View for Island {
     }
 
     fn input(&mut self, ev: Input, cx: &mut Ctx) {
+        if let Input::Key { vk: 9, ctrl: true, shift, alt: false } = ev {
+            self.select_tab((self.tab + if shift { 3 } else { 1 }) % 4);
+            return;
+        }
+        if self.tab == 0 && dp(cx, "timer") {
+            if self.countdown.input(&ev, cx, !self.reply_focus) {
+                self.reply_focus = false;
+                return;
+            }
+        } else {
+            self.countdown.blur();
+        }
         let id = cx.media.as_ref().map(|m| m.id.clone()).unwrap_or_default();
         match ev {
             Input::Files(_, paths) => crate::localsend::drop_files(paths, cx),
@@ -1394,7 +1418,7 @@ impl View for Island {
                     let cfg = Config(cx.cfg.0.clone());
                     std::thread::spawn(move || { crate::proc::run(&cfg, "toggles", &["-Action", "clipboard-set", "-Value", &pos]); });
                 }
-                i if (TAB..TAB + 4).contains(&i) => { self.tab = (i - TAB) as u8; self.notif_open = None; }
+                i if (TAB..TAB + 4).contains(&i) => self.select_tab((i - TAB) as u8),
                 i if (FILTER..FILTER + 3).contains(&i) => {
                     let want = ["waiting", "working", "idle"][(i - FILTER) as usize];
                     self.filter = if self.filter == Some(want) { None } else { Some(want) };
@@ -1453,6 +1477,13 @@ impl View for Island {
 }
 
 impl Island {
+    fn select_tab(&mut self, tab: u8) {
+        if self.tab != tab { self.panel_scroll = Default::default(); }
+        self.tab = tab;
+        self.notif_open = None;
+        self.countdown.blur();
+    }
+
     /// Sends what you typed to the buddy as your answer, and closes the panel. An empty box sends nothing.
     fn send_reply(&mut self, cx: &mut Ctx) {
         if self.reply.text.trim().is_empty() { return; }
@@ -1626,15 +1657,32 @@ mod tests {
     fn each_tab_shows_its_own_sections_and_asks_stay_out_of_the_tabs() {
         let mut island = Island::new((0.0, 0.0));
         island.tab = 0;
-        assert!(island.in_tab(&Sec::Media) && island.in_tab(&Sec::Timer) && !island.in_tab(&Sec::Agents(vec![], (0, 0, 0))));
+        assert!(island.in_tab(&Sec::Media) && island.in_tab(&Sec::Timer) && island.in_tab(&Sec::Countdown));
+        assert!(!island.in_tab(&Sec::Agents(vec![], (0, 0, 0))));
         island.tab = 1;
         assert!(island.in_tab(&Sec::Agents(vec![], (0, 0, 0))) && !island.in_tab(&Sec::Notifs(vec![], 0)));
+        assert!(!island.in_tab(&Sec::Countdown));
         island.tab = 2;
         assert!(island.in_tab(&Sec::Notifs(vec![], 0)) && island.in_tab(&Sec::NotifDetail(json!({}))) && !island.in_tab(&Sec::Media));
         island.tab = 3;
         assert!(island.in_tab(&Sec::Clips(vec![], String::new())) && !island.in_tab(&Sec::Media) && !island.in_tab(&Sec::Notifs(vec![], 0)));
         island.tab = 0;
         assert!(!island.in_tab(&Sec::Clips(vec![], String::new())), "the clipboard has its own tab now");
+    }
+
+    #[test]
+    fn active_timer_opens_now_and_keyboard_can_return_to_it() {
+        let mut island = Island::new((664.0, 600.0)).with_timer(true);
+        let mut cx = Ctx::new(false);
+        assert_eq!(island.tab, 0);
+        island.input(Input::Key { vk: 9, ctrl: true, shift: false, alt: false }, &mut cx);
+        assert_eq!(island.tab, 1);
+        island.input(Input::Key { vk: 9, ctrl: true, shift: true, alt: false }, &mut cx);
+        assert_eq!(island.tab, 0);
+        island.input(Input::Key { vk: 9, ctrl: false, shift: false, alt: false }, &mut cx);
+        assert!(island.countdown.editing());
+        island.input(Input::Click(TAB + 1, Btn::Left), &mut cx);
+        assert!(!island.countdown.editing());
     }
 
     #[test]

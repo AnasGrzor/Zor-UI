@@ -108,3 +108,9 @@ lto = true
 panic = "abort"
 strip = true
 codegen-units = 1
+
+[profile.dev-release]
+inherits = "release"
+incremental = true
+lto = "off"
+codegen-units = 16

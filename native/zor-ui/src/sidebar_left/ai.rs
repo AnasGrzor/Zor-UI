@@ -55,6 +55,12 @@ pub fn payload(model: &str, history: &[Msg], system: &str, temperature: f64) -> 
 
 fn file() -> std::path::PathBuf { conf::data_dir().join("ai-history.json") }
 
+/// The message box's unsent text. Closing the sidebar drops the tab and opening it makes a new one, so the text waits here
+/// (pasted text survives going off to copy something else). Memory only: the box may hold a /key command with an API key.
+static DRAFT: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+fn draft() -> std::sync::MutexGuard<'static, String> { DRAFT.lock().unwrap_or_else(|e| e.into_inner()) }
+
 fn load_history() -> Vec<Msg> {
     let v: Value = std::fs::read_to_string(file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
     v.as_array().into_iter().flatten().map(|m| Msg {
@@ -68,6 +74,11 @@ impl Ai {
     pub fn new() -> Ai {
         let mut input = TextBox::new(true);
         input.enter_submits = true;
+        let kept = draft().clone();
+        if !kept.is_empty() {
+            crate::log::line(&format!("ai tab: put back the unsent message ({} chars) from before the sidebar closed", kept.chars().count()));
+            input.set(&kept);
+        }
         Ai { history: vec![], mm: ModelMenu::default(), model: String::new(), temperature: 0.5, system: String::new(), input, stream: None, sid: 0, inbox: Inbox::new(),
             tr: Transcript::new(), ready: false }
     }
@@ -81,6 +92,9 @@ impl Ai {
     }
 
     fn info(&self) -> models::Model { self.mm.info(&self.model) }
+
+    /// Keeps the message box's text for the next time the sidebar opens (an empty box clears it).
+    fn keep_draft(&self) { let mut d = draft(); if *d != self.input.text { d.clone_from(&self.input.text); } }
 
     fn note(&mut self, t: &str) {
         self.history.push(Msg { role: "note".into(), content: t.into(), model: String::new(), error: false });
@@ -305,8 +319,12 @@ impl Tab for Ai {
             Input::Wheel(_, d) => self.tr.wheel(*d),
             _ => {}
         }
+        self.keep_draft();
     }
 }
+
+// a menu edit (applied at paint) or a click that closes the sidebar right after typing still keeps the text
+impl Drop for Ai { fn drop(&mut self) { self.keep_draft(); } }
 
 #[cfg(test)]
 mod tests {
@@ -325,8 +343,28 @@ mod tests {
         assert_eq!(v["messages"][1]["content"], "hello");
     }
 
+    /// The tests that make an `Ai` share DRAFT, so they take turns.
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    fn turn() -> std::sync::MutexGuard<'static, ()> { ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner()) }
+
+    #[test]
+    fn unsent_text_is_back_when_the_sidebar_opens_again() {
+        let _t = turn();
+        let mut cx = Ctx::new(false);
+        let mut ai = Ai::new();
+        ai.input.set("");
+        for ch in "draft".chars() { ai.input(&Input::Char(ch), &mut cx, 0); }
+        drop(ai); // the sidebar closed
+        assert_eq!(Ai::new().input.text, "draft", "a new tab starts with the unsent text");
+        let mut ai = Ai::new();
+        ai.input.set("");
+        drop(ai); // the box was emptied, as sending does
+        assert_eq!(Ai::new().input.text, "", "an empty box stays empty");
+    }
+
     #[test]
     fn right_click_gives_edits_on_the_box_and_copy_on_a_message() {
+        let _t = turn();
         let cx = Ctx::new(false);
         let mut ai = Ai::new();
         ai.history = vec![m("user", "hi", false), m("assistant", "hello", false)];
@@ -340,6 +378,7 @@ mod tests {
 
     #[test]
     fn a_menu_edit_reaches_the_message_box() {
+        let _t = turn();
         let mut ai = Ai::new();
         ai.input.set("abc");
         ai.inbox.push(Ev::Edit(EditCmd::All));

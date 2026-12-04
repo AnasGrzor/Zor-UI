@@ -5,6 +5,7 @@ use crate::{
     app::Ctx,
     gfx::{alpha, ico, txt, Align, Canvas, Font, Gfx, R},
     hub, menu::Item, proc, ui,
+    win::{Input, Phase},
 };
 use serde_json::{json, Value};
 
@@ -18,6 +19,83 @@ const ID_DISMISS: u32 = 600;
 const ID_GROUP: u32 = 700; // a notification card's body, for its right-click menu
 const ID_MODE: u32 = 240; // pomodoro, stopwatch
 const ID_T: u32 = 242; // reset, toggle, skip / lap
+const ID_POMO_EDIT: u32 = 245;
+const ID_POMO_FIELD: u32 = 246; // four consecutive ids
+const ID_POMO_CANCEL: u32 = 250;
+const ID_POMO_SAVE: u32 = 251;
+
+const POMO_FIELDS: [(&str, &str, u16); 4] = [
+    ("focus", "Focus minutes", 180),
+    ("short", "Short break minutes", 60),
+    ("long", "Long break minutes", 120),
+    ("cycles", "Sessions until long break", 12),
+];
+const POMO_ROW_H: f32 = 32.0;
+const POMO_ROW_GAP: f32 = crate::tokens::SP_S;
+
+pub(super) struct PomoEdit {
+    initial: [String; POMO_FIELDS.len()],
+    fields: [ui::TextBox; POMO_FIELDS.len()],
+    focus: usize,
+    error: String,
+}
+
+impl PomoEdit {
+    fn new(cfg: &crate::conf::Config) -> Self {
+        let initial = POMO_FIELDS.map(|(key, _, _)| cfg.get(&format!("timer.{key}")).to_string());
+        let mut fields = std::array::from_fn(|i| {
+            let mut field = ui::TextBox::new(false);
+            field.set(&initial[i]);
+            field
+        });
+        fields[0].select_all();
+        Self { initial, fields, focus: 0, error: String::new() }
+    }
+
+    fn changes(&self) -> Result<serde_json::Map<String, Value>, usize> {
+        let mut changes = serde_json::Map::new();
+        for (i, (key, _, max)) in POMO_FIELDS.iter().enumerate() {
+            let text = self.fields[i].text.trim();
+            if text == self.initial[i] { continue; }
+            let value = text.parse::<u16>().ok().filter(|n| (1..=*max).contains(n)).ok_or(i)?;
+            changes.insert((*key).into(), json!(value));
+        }
+        Ok(changes)
+    }
+
+    fn select(&mut self, i: usize) {
+        self.focus = i;
+        self.fields[i].select_all();
+    }
+
+    fn paint(&mut self, c: &mut Canvas, cx: &Ctx, r: R) {
+        let t = &cx.theme;
+        let field_w = 68.0;
+        let font = txt(13.0, 400);
+        for (i, (_, label, _)) in POMO_FIELDS.iter().enumerate() {
+            let y = r.y + i as f32 * (POMO_ROW_H + POMO_ROW_GAP);
+            let field = R::new(r.x + r.w - field_w, y, field_w, POMO_ROW_H);
+            let focused = self.focus == i;
+            c.text(label, R::new(r.x, y, r.w - field_w - POMO_ROW_GAP, POMO_ROW_H), font, t.c("onSurface"), Align::Left);
+            c.rect(field, 12.0, t.c(if focused { "primary" } else { "outlineVariant" }));
+            c.rect(R::new(field.x + 1.0, y + 1.0, field.w - 2.0, field.h - 2.0), 11.0, t.c("surfaceContainer"));
+            c.hit(field, ID_POMO_FIELD + i as u32);
+            self.fields[i].draw(c, cx, R::new(field.x + 12.0, y, field.w - 24.0, field.h), font, "", focused);
+        }
+        let y = r.y + POMO_FIELDS.len() as f32 * (POMO_ROW_H + POMO_ROW_GAP) + 4.0;
+        let save_w = chip_w(c.g, "Save") - 24.0;
+        let cancel_w = chip_w(c.g, "Cancel") - 24.0;
+        let save_x = r.x + r.w - save_w;
+        ui::chip(c, cx, save_x - POMO_ROW_GAP - cancel_w, y, ID_POMO_CANCEL, None, "Cancel", false);
+        ui::chip(c, cx, save_x, y, ID_POMO_SAVE, None, "Save", true);
+        c.text(&self.error, R::new(r.x, y + 38.0, r.w, 20.0), font, t.c("error"), Align::Left);
+    }
+}
+
+fn apply_pomo_changes(cfg: &mut Value, changes: &serde_json::Map<String, Value>) {
+    if !cfg["timer"].is_object() { cfg["timer"] = json!({}); }
+    for (key, value) in changes { cfg["timer"][key] = value.clone(); }
+}
 
 /// hub key: "<ms>:<id>", the notification the island asked the sidebar to scroll to and when.
 const FOCUS: &str = "zor-ui.notifFocus";
@@ -57,7 +135,7 @@ struct Row { h: f32, th: f32, bh: f32, time: String, tw: f32 }
 
 impl SidebarRight {
     pub(super) fn timer_ticking(&self) -> bool {
-        if self.tab != 3 { return false; }
+        if self.tab != 3 || self.pomo_edit.is_some() { return false; }
         let t = hub::timer();
         (if self.sw_mode { &t["sw"]["running"] } else { &t["running"] }).as_bool() == Some(true)
     }
@@ -68,10 +146,75 @@ impl SidebarRight {
             0 => &mut self.sc_notif,
             1 => &mut self.sc_page,
             2 => &mut self.sc_todo,
-            _ => if self.sw_mode { &mut self.sc_laps } else { &mut self.sc_page },
+            _ if self.sw_mode => &mut self.sc_laps,
+            _ => return false,
         };
         if sc.scrolls() { sc.wheel(d); }
         sc.scrolls()
+    }
+
+    pub(super) fn cancel_pomo_edit(&mut self) {
+        if self.pomo_edit.take().is_some() { crate::log::line("sidebar Pomodoro edit discarded"); }
+    }
+
+    fn save_pomo_edit(&mut self, cx: &mut Ctx) {
+        let Some(edit) = self.pomo_edit.as_mut() else { return };
+        let changes = match edit.changes() {
+            Ok(changes) => changes,
+            Err(i) => {
+                let (key, _, max) = POMO_FIELDS[i];
+                edit.select(i);
+                edit.error = format!("Enter a whole number from 1 to {max}.");
+                crate::log::line(&format!("sidebar Pomodoro rejected {key} outside 1..={max} or not a whole number"));
+                return;
+            }
+        };
+        if changes.is_empty() {
+            crate::log::line("sidebar Pomodoro save skipped: no changes");
+        } else {
+            crate::log::line(&format!("sidebar Pomodoro saving {}", json!(&changes)));
+            let result = crate::bridge::sys::update_config(&crate::conf::pack_dir().join("config.json"), |cfg| apply_pomo_changes(cfg, &changes));
+            if result["ok"] != true {
+                edit.error = "Could not save timer settings.".into();
+                crate::log::line(&format!("sidebar Pomodoro save failed: {result}"));
+                return;
+            }
+            apply_pomo_changes(&mut cx.cfg.0, &changes);
+            crate::log::line("sidebar Pomodoro settings saved");
+        }
+        self.pomo_edit = None;
+    }
+
+    pub(super) fn pomo_edit_input(&mut self, ev: &Input, cx: &mut Ctx) -> bool {
+        let Some(edit) = self.pomo_edit.as_mut() else { return false };
+        match *ev {
+            Input::Drag(id, x, y, phase) if (ID_POMO_FIELD..ID_POMO_FIELD + POMO_FIELDS.len() as u32).contains(&id) => {
+                let i = (id - ID_POMO_FIELD) as usize;
+                if phase == Phase::Start {
+                    edit.focus = i;
+                    edit.fields[i].press(x, y);
+                } else if phase == Phase::Move {
+                    edit.fields[i].drag(x, y);
+                }
+            }
+            Input::Char(ch) => {
+                edit.fields[edit.focus].ch(ch);
+                edit.error.clear();
+            }
+            Input::Key { vk: 0x1b, .. } => self.cancel_pomo_edit(),
+            Input::Key { vk: 0x09, shift, .. } => {
+                edit.select((edit.focus + if shift { POMO_FIELDS.len() - 1 } else { 1 }) % POMO_FIELDS.len());
+            }
+            Input::Key { vk, ctrl, shift, alt } => {
+                match edit.fields[edit.focus].key(vk, ctrl, shift, alt) {
+                    ui::Edit::Submit => self.save_pomo_edit(cx),
+                    ui::Edit::Changed => edit.error.clear(),
+                    _ => {}
+                }
+            }
+            _ => return false,
+        }
+        true
     }
 
     pub(super) fn add_todo(&mut self) {
@@ -139,7 +282,15 @@ impl SidebarRight {
                 let mut t = todos();
                 if ((i - ID_TODO_DEL) as usize) < t.len() { t.remove((i - ID_TODO_DEL) as usize); save_todos(&t); }
             }
+            ID_POMO_EDIT if self.tab == 3 && !self.sw_mode => {
+                self.pomo_edit = Some(PomoEdit::new(cfg));
+                self.sc_main.show_bottom_card();
+                crate::log::line("sidebar Pomodoro editor opened");
+            }
+            ID_POMO_CANCEL => self.cancel_pomo_edit(),
+            ID_POMO_SAVE => self.save_pomo_edit(cx),
             i if i == ID_MODE || i == ID_MODE + 1 => {
+                if i == ID_MODE + 1 { self.cancel_pomo_edit(); }
                 self.sw_mode = i == ID_MODE + 1;
                 cx.state.update(|v| v["timerMode"] = json!(if self.sw_mode { "sw" } else { "pomo" }));
             }
@@ -179,11 +330,21 @@ impl SidebarRight {
         let tabs = [("notifications", "Notifications"), ("calendar_month", "Calendar"), ("done_outline", "To Do"), ("timer", "Timer")];
         let badge = (!s.notifs.is_empty()).then(|| s.notifs.len().to_string());
         let bw = badge.as_ref().map_or(0.0, |b| (c.g.measure(b, txt(11.0, 400)).0.ceil() + 10.0).max(18.0));
-        let content: Vec<f32> = tabs.iter().enumerate().map(|(i, (_, l))| 18.0 + 6.0 + c.g.measure(l, txt(13.0, 400)).0.ceil() + if i == 0 && bw > 0.0 { 6.0 + bw } else { 0.0 }).collect();
-        let free = (r.w - 16.0 - 12.0 - content.iter().map(|w| w + 20.0).sum::<f32>()) / 4.0;
+        let text_w = tabs.map(|(_, label)| c.g.measure(label, txt(13.0, 400)).0.ceil());
+        let badge_w = if bw > 0.0 { 6.0 + bw } else { 0.0 };
+        let avail = r.w - 16.0 - 12.0;
+        let labels_w = text_w.iter().sum::<f32>() + badge_w;
+        let show_labels = avail >= labels_w + 4.0 * 12.0;
+        let show_icons = !show_labels || avail >= labels_w + 4.0 * (24.0 + 12.0);
+        let badge_w = if show_labels || avail >= 4.0 * 30.0 + badge_w { badge_w } else { 0.0 };
+        let icon_w = if show_icons { if show_labels { 24.0 } else { 18.0 } } else { 0.0 };
+        let content: [f32; 4] = std::array::from_fn(|i| {
+            icon_w + if show_labels { text_w[i] } else { 0.0 } + if i == 0 { badge_w } else { 0.0 }
+        });
+        let free = (avail - content.iter().sum::<f32>()) / 4.0;
         let mut x = r.x + 8.0;
         for (i, (icon, label)) in tabs.iter().enumerate() {
-            let w = content[i] + 20.0 + free;
+            let w = content[i] + free;
             let b = R::new(x, r.y + 8.0, w.max(0.0), 36.0);
             x += b.w + 4.0;
             let on = i == self.tab;
@@ -191,12 +352,16 @@ impl SidebarRight {
             if on { c.rect(b, 18.0, t.c("secondaryContainer")); }
             c.hit(b, ID_TAB + i as u32);
             let mut tx = b.x + (b.w - content[i]) / 2.0;
-            c.icon(icon, R::new(tx, b.y, 18.0, 36.0), ico(18.0, false), fg);
-            tx += 24.0;
-            let tw = c.g.measure(label, txt(13.0, 400)).0.ceil();
-            c.text(label, R::new(tx, b.y, tw + 2.0, 36.0), txt(13.0, 400), fg, Align::Left);
-            if let (0, Some(n)) = (i, &badge) {
-                let br = R::new(tx + tw + 6.0, b.y + 9.0, bw, 18.0);
+            if show_icons {
+                c.icon(icon, R::new(tx, b.y, 18.0, 36.0), ico(18.0, false), fg);
+                tx += icon_w;
+            }
+            if show_labels {
+                c.text(label, R::new(tx, b.y, text_w[i] + 2.0, 36.0), txt(13.0, 400), fg, Align::Left);
+                tx += text_w[i];
+            }
+            if let (0, Some(n), true) = (i, &badge, badge_w > 0.0) {
+                let br = R::new(tx + 6.0, b.y + 9.0, bw, 18.0);
                 c.rect(br, 9.0, t.c("primary"));
                 c.text(n, br, txt(11.0, 400), t.c("onPrimary"), Align::Center);
             }
@@ -385,9 +550,9 @@ impl SidebarRight {
         let sw = self.sw_mode;
         let modes = |c: &mut Canvas, y: f32| {
             let (a, b) = (chip_w(c.g, "Pomodoro") - 24.0, chip_w(c.g, "Stopwatch") - 24.0);
-            let x = mid - (a + b + 6.0) / 2.0;
+            let x = mid - (a + b + POMO_ROW_GAP) / 2.0;
             ui::chip(c, cx, x, y, ID_MODE, None, "Pomodoro", !sw);
-            ui::chip(c, cx, x + a + 6.0, y, ID_MODE + 1, None, "Stopwatch", sw);
+            ui::chip(c, cx, x + a + POMO_ROW_GAP, y, ID_MODE + 1, None, "Stopwatch", sw);
         };
         let ctl = |c: &mut Canvas, y: f32, run: bool, lap: bool| {
             let x = mid - 72.0;
@@ -398,20 +563,24 @@ impl SidebarRight {
             else { ui::icon_btn(c, cx, r, ID_T + 2, if sw { "flag" } else { "skip_next" }, ui::IconKind::Tonal, 20.0, false); }
         };
         if !sw {
+            modes(c, pr.y + 6.0);
+            if let Some(edit) = self.pomo_edit.as_mut() {
+                edit.paint(c, cx, R::new(pr.x, pr.y + 46.0, pr.w, pr.h - 46.0));
+                return;
+            }
             let left = left_at(&st, &cx.cfg, now);
             let frac = (left / total(&st, &cx.cfg)).clamp(0.0, 1.0) as f32;
             let label = pomo_label(&st, &cx.cfg);
-            let mut sc = std::mem::take(&mut self.sc_page);
-            sc.region(c, cx, pr, 316.0, |c, top| {
-                modes(c, top);
-                let cy = top + 32.0 + 12.0 + 4.0 + 100.0;
-                c.arc(mid, cy, 95.0, 1.0, 10.0, t.c("surfaceContainerHigh"));
-                c.arc(mid, cy, 95.0, frac, 10.0, t.c("primary"));
-                c.text(&hub::clock(left), R::new(mid - 90.0, cy - 33.0, 180.0, 50.0), txt(40.0, 500), t.c("onSurface"), Align::Center);
-                c.text(&label, R::new(mid - 90.0, cy + 17.0, 180.0, 16.3), txt(13.0, 400), t.c("onSurfaceVariant"), Align::Center);
-                ctl(c, cy + 100.0 + 12.0, st["running"].as_bool() == Some(true), true);
-            });
-            self.sc_page = sc;
+            // Fit the dial and controls in the shortest card without nesting another scroll area.
+            let radius = ((pr.h - 132.0) / 2.0).clamp(70.0, 95.0);
+            let cy = pr.y + 50.0 + radius;
+            let edit_w = chip_w(c.g, "Edit timer") - 24.0;
+            c.arc(mid, cy, radius, 1.0, 10.0, t.c("surfaceContainerHigh"));
+            c.arc(mid, cy, radius, frac, 10.0, t.c("primary"));
+            c.text(&hub::clock(left), R::new(mid - 90.0, cy - 48.0, 180.0, 50.0), txt(40.0, 500), t.c("onSurface"), Align::Center);
+            c.text(&label, R::new(mid - 90.0, cy + 2.0, 180.0, 20.0), txt(13.0, 400), t.c("onSurfaceVariant"), Align::Center);
+            ui::chip(c, cx, mid - edit_w / 2.0, cy + 24.0, ID_POMO_EDIT, None, "Edit timer", false);
+            ctl(c, cy + radius + 17.0, st["running"].as_bool() == Some(true), true);
             return;
         }
         modes(c, pr.y);
@@ -442,6 +611,57 @@ impl SidebarRight {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::win::{Btn, View};
+
+    #[test]
+    fn pomodoro_editor_accepts_keyboard_input_and_validates_before_saving() {
+        let mut cx = Ctx::new(true);
+        let mut sidebar = SidebarRight::new((480.0, 900.0));
+        sidebar.tab = 3;
+        sidebar.input(Input::Click(ID_POMO_EDIT, Btn::Left), &mut cx);
+        let key = |vk, shift| Input::Key { vk, ctrl: false, shift, alt: false };
+        for ch in "40".chars() { sidebar.input(Input::Char(ch), &mut cx); }
+        sidebar.input(key(0x09, false), &mut cx);
+        sidebar.input(Input::Char('0'), &mut cx);
+        sidebar.input(key(0x0d, false), &mut cx);
+        let edit = sidebar.pomo_edit.as_ref().unwrap();
+        assert_eq!(edit.changes(), Err(1));
+        assert_eq!(edit.focus, 1);
+        assert!(edit.error.contains("60"));
+        assert_eq!(cx.cfg.get("timer.focus"), &json!(25));
+
+        sidebar.input(Input::Char('7'), &mut cx);
+        sidebar.input(key(0x09, true), &mut cx);
+        let edit = sidebar.pomo_edit.as_ref().unwrap();
+        assert_eq!(edit.focus, 0);
+        assert_eq!(edit.fields[0].selected(), "40");
+        assert_eq!(json!(edit.changes().unwrap()), json!({ "focus": 40, "short": 7 }));
+        assert!(sidebar.captures_esc());
+        sidebar.input(key(0x1b, false), &mut cx);
+        assert!(sidebar.pomo_edit.is_none());
+        assert_eq!(cx.cfg.get("timer.short"), &json!(5));
+    }
+
+    #[test]
+    fn pomodoro_changes_preserve_other_settings_and_elapsed_time() {
+        use crate::conf::Config;
+        let mut cfg = Config::parse(r#"{"timer":{"focus":25.5,"short":9,"extra":true},"userName":"Alex"}"#);
+        let mut edit = PomoEdit::new(&cfg);
+        edit.fields[1].set("60");
+        edit.fields[2].set("120");
+        edit.fields[3].set("12");
+        let changes = edit.changes().unwrap();
+        assert_eq!(json!(&changes), json!({ "short": 60, "long": 120, "cycles": 12 }));
+        apply_pomo_changes(&mut cfg.0, &changes);
+        assert_eq!(cfg.get("timer.focus"), &json!(25.5));
+        assert_eq!(cfg.get("timer.extra"), &json!(true));
+        assert_eq!(cfg.str("userName"), "Alex");
+        assert_eq!(left_at(&json!({ "phase": "short" }), &cfg, 0.0), 3600.0);
+        assert_eq!(left_at(&json!({ "phase": "short", "left": 12.0 }), &cfg, 0.0), 12.0);
+        assert_eq!(left_at(&json!({ "phase": "short", "running": true, "endsAt": 5000.0 }), &cfg, 2000.0), 3.0);
+    }
+
     #[test]
     fn focus_expires() {
         assert_eq!(super::focus_id("1000:42", 2000.0), Some("42"));

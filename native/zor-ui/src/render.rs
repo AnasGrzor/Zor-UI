@@ -3,6 +3,7 @@
 //! Parts: a desk card id ("clock", "weather"...), "bar", "dock", "visualizer", "gojo", or a popup name
 //! ("settings:<page>" opens that settings page, e.g. "settings:presets").
 //! w, h are CSS px (default: the view's own size, or the popup preset on a 1920x1080 screen); scale defaults to 1.
+//! ZORUI_RENDER_INPUT can replay view input before capturing. Use an isolated profile for interactions that save data.
 
 use crate::{
     app::Ctx,
@@ -15,7 +16,7 @@ use crate::{
     media::{Audio, Media},
     popup,
     viz::Viz,
-    win::View,
+    win::{Btn, Input, Phase, View},
 };
 use windows::{
     core::HSTRING,
@@ -52,11 +53,25 @@ pub fn run(args: &[String]) {
         "visualizer" => Box::new(Viz::new(mon)),
         "gojo" => Box::new(buddy::Gojo::new()),
         "pill" => Box::new(crate::pill::Pill::demo()),
-        p => popup::make(p, area).unwrap_or_else(|| Box::new(Card::new(p))),
+        p => popup::make(p, area, false).unwrap_or_else(|| Box::new(Card::new(p))),
     };
     let (w, h) = if num(2).is_some() && num(3).is_some() { area } else { view.size(&g, &cx, scale) };
     let (pw, ph) = ((w * scale).ceil() as u32, (h * scale).ceil() as u32);
     let mut px = vec![0u8; (pw * ph * 4) as usize];
+    if let Ok(script) = std::env::var("ZORUI_RENDER_INPUT") {
+        for step in script.split(';') {
+            // Scroll regions register bars each paint. The real window takes and clears that list.
+            crate::ui::BARS.with(|bars| bars.borrow_mut().clear());
+            let Some(mut c) = Canvas::new(&g, &mut px, pw, ph, scale, 0) else { return };
+            view.paint(&mut c, &cx);
+            if let Err(error) = render_input(view.as_mut(), &mut cx, &c, step) {
+                crate::log::line(&format!("render input {part}: {error}"));
+                eprintln_ui(&error);
+                return;
+            }
+        }
+        crate::ui::BARS.with(|bars| bars.borrow_mut().clear());
+    }
     {
         let Some(mut c) = Canvas::new(&g, &mut px, pw, ph, scale, 0) else { return };
         view.paint(&mut c, &cx);
@@ -73,6 +88,35 @@ pub fn run(args: &[String]) {
         p[3] = 255;
     }
     if write_png(&g, out, &px, pw, ph).is_none() { eprintln_ui("could not write the PNG"); }
+}
+
+/// Commands are click:<hit id>, key:<virtual key>[:ctrl|shift], text:<characters>, and wheel:<delta>.
+fn render_input(view: &mut dyn View, cx: &mut Ctx, c: &Canvas, step: &str) -> Result<(), String> {
+    let bad = || format!("invalid render input {step:?}");
+    let (command, value) = step.split_once(':').ok_or_else(bad)?;
+    match command {
+        "click" => {
+            let id = value.parse().map_err(|_| bad())?;
+            let &(r, _) = c.hits.iter().rev().find(|(r, hit)| *hit == id && r.w > 0.0 && r.h > 0.0)
+                .ok_or_else(|| format!("render input target {id} is outside the visible view"))?;
+            let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+            if !c.hits.iter().rev().find(|(r, _)| r.contains(x, y)).is_some_and(|(_, hit)| *hit == id) {
+                return Err(format!("render input target {id} is covered"));
+            }
+            view.input(Input::Drag(id, x, y, Phase::Start), cx);
+            view.input(Input::Drag(id, x, y, Phase::End), cx);
+            view.input(Input::Click(id, Btn::Left), cx);
+        }
+        "key" => {
+            let (vk, modifier) = value.split_once(':').unwrap_or((value, ""));
+            let vk = vk.parse().map_err(|_| bad())?;
+            view.input(Input::Key { vk, ctrl: modifier == "ctrl", shift: modifier == "shift", alt: false }, cx);
+        }
+        "text" => for ch in value.chars().filter(|ch| !ch.is_control()) { view.input(Input::Char(ch), cx); },
+        "wheel" => view.input(Input::Wheel(0, value.parse().map_err(|_| bad())?), cx),
+        _ => return Err(bad()),
+    }
+    Ok(())
 }
 
 /// What a typical session looks like, so media views have something to draw.

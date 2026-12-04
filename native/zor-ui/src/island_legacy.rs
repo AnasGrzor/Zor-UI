@@ -4,7 +4,7 @@
 
 use crate::{
     app::{self, Action, Ctx},
-    conf::Config,
+    conf::Config, countdown,
     gfx::{alpha, ico, txt, Align, Canvas, Gfx, Pixmap, R},
     hub, lyrics::{self, Lyr, Lyrics, Track}, media, ui, util, weather,
     win::{Btn, Input, Phase, View},
@@ -49,7 +49,7 @@ const ASK_BOX_H: f32 = 36.0;
 const NOTIF: u32 = 100;
 
 /// Ask: the buddy's question. Permit: what Claude Code wants to do (the answer finds its session itself).
-enum Sec { Ask(String), Permit(String, String),Media, Rec, Timer, Idle, Agents(Vec<Value>), Notifs(Vec<Value>), NotifDetail(Value), Send(crate::localsend_panel::Panel) }
+enum Sec { Ask(String), Permit(String, String),Media, Rec, Timer, Countdown, Idle, Agents(Vec<Value>), Notifs(Vec<Value>), NotifDetail(Value), Send(crate::localsend_panel::Panel) }
 
 pub struct Island {
     notifs: Arc<Mutex<Vec<Value>>>,
@@ -64,6 +64,7 @@ pub struct Island {
     scrub: ui::Scrub,
     /// What the two timer buttons do: (stopwatch, done) from the last paint.
     tkind: (bool, bool),
+    countdown: countdown::Controls,
     /// frame_ms: 50 while the wave moves, 100 while the recording dot pulses.
     frames: Cell<u32>,
     /// The reply box under the buddy's question, whether it has the keyboard, and the question's scroll and full height.
@@ -82,7 +83,7 @@ impl Island {
     pub fn new(_area: (f32, f32)) -> Island {
         Island { notifs: Default::default(), asked: false, art: None, ly: 0.0, ly_key: String::new(), scroll: Default::default(), plain_h: 0.0,
             seek: R::new(0.0, 0.0, 1.0, 22.0), scrub: Default::default(), tkind: (false, false), frames: Cell::new(0),
-            reply: ui::TextBox::new(false), reply_focus: false, ask_scroll: Default::default(), ask_full: 0.0,
+            countdown: Default::default(), reply: ui::TextBox::new(false), reply_focus: false, ask_scroll: Default::default(), ask_full: 0.0,
             notif_open: None, body_scroll: Default::default(), body_full: 0.0 }
     }
 }
@@ -162,6 +163,7 @@ impl Island {
         // the buddy wants an answer before he drives (drive.rs): first, always
         if let Some(q) = crate::drive::pending() { let h = ask_section_h(g.measure_wrapped(&q, txt(13.0, 400), W - 2.0 * PAD - crate::tokens::BAR_ROOM)); v.push((Sec::Ask(q), h)); }
         if let Some((label, _, q, _)) = crate::bridge::permit::pending() { let h = ask_section_h(g.measure_wrapped(&q, txt(13.0, 400), W - 2.0 * PAD - crate::tokens::BAR_ROOM)); v.push((Sec::Permit(format!("{label} is asking"), q), h)); }
+        let first_activity = v.len();
         let m = cx.media.as_ref().filter(|m| !m.title.is_empty());
         let ly = Self::lyrics_h(cx);
         if dp(cx, "media") && m.is_some() { v.push((Sec::Media, 92.0 + 22.0 + 60.0 + 20.0 + if ly > 0.0 { 10.0 + ly } else { 0.0 })); }
@@ -170,6 +172,9 @@ impl Island {
         let done = hub::get("zor-ui.timerDone").is_some_and(|d| !d.is_empty());
         if dp(cx, "timer") && (done || t["running"].as_bool() == Some(true) || t["sw"]["running"].as_bool() == Some(true)) { v.push((Sec::Timer, 16.0 + 10.0 + 44.0)); }
         if dp(cx, "clock") && v.is_empty() { v.push((Sec::Idle, 72.0)); }
+        if dp(cx, "timer") {
+            v.insert(first_activity, (Sec::Countdown, countdown::height(W - 2.0 * PAD, cx.countdown.active())));
+        }
         if dp(cx, "agents") {
             let list = hub::get_json("zor-ui.agents").as_array().cloned().unwrap_or_default();
             if !list.is_empty() {
@@ -523,7 +528,7 @@ impl Island {
 impl View for Island {
     fn accepts_files(&self) -> bool { true }
     /// The scroll areas only take the wheel, so they keep the arrow.
-    fn hand(&self, id: u32) -> bool { !matches!(id, 0 | LYRICS | ASK_Q | NOTIF_BODY) }
+    fn hand(&self, id: u32) -> bool { !matches!(id, 0 | LYRICS | ASK_Q | NOTIF_BODY | countdown::FIELD) }
     fn size(&self, g: &Gfx, cx: &Ctx, _: f32) -> (f32, f32) {
         (W + 24.0, Self::content_h(&self.plan(g, cx)) + 2.0 * PAD + 24.0)
     }
@@ -543,7 +548,7 @@ impl View for Island {
         let asking = |p: &(Sec, f32)| matches!(p.0, Sec::Ask(_) | Sec::Permit(..));
         if !plan.iter().any(asking) && !self.reply.text.is_empty() { self.reply.set(""); self.reply_focus = false; } // answered by voice: the box starts empty next time
         self.frames.set(if plan.iter().any(|p| matches!(p.0, Sec::Media)) && cx.media.as_ref().is_some_and(|m| m.playing) { 50 } else if plan.iter().any(|p| matches!(p.0, Sec::Rec)) { 100 }
-            else if (self.reply_focus || crate::pill::active()) && plan.iter().any(asking) { 500 } else { 0 }); // the reply caret blinks, the mic fills while listening
+            else if self.countdown.editing() || ((self.reply_focus || crate::pill::active()) && plan.iter().any(asking)) { 500 } else { 0 }); // the carets blink, the mic fills while listening
         if plan.is_empty() {
             c.text("Nothing to show. Pick sections in Settings > Dynamic Island", R::new(x, y, W - 2.0 * PAD, 16.0), txt(12.5, 400), cx.theme.c("onSurfaceVariant"), Align::Left);
         }
@@ -557,6 +562,7 @@ impl View for Island {
                 Sec::Media => self.now_playing(c, cx, x, y, lyr),
                 Sec::Rec => self.rec(c, cx, x, y),
                 Sec::Timer => self.timer(c, cx, x, y),
+                Sec::Countdown => self.countdown.paint(c, cx, x, y, W - 2.0 * PAD),
                 Sec::Idle => self.idle(c, cx, x, y),
                 Sec::Agents(l) => self.agents(c, cx, x, y, l),
                 Sec::Notifs(l) => self.notifs(c, cx, x, y, l),
@@ -568,6 +574,14 @@ impl View for Island {
     }
 
     fn input(&mut self, ev: Input, cx: &mut Ctx) {
+        if dp(cx, "timer") {
+            if self.countdown.input(&ev, cx, !self.reply_focus) {
+                self.reply_focus = false;
+                return;
+            }
+        } else {
+            self.countdown.blur();
+        }
         let id = cx.media.as_ref().map(|m| m.id.clone()).unwrap_or_default();
         use crate::localsend_panel::{SEND_REFRESH, SEND_PHONE, SEND_PHONE_MAX};
         match ev {

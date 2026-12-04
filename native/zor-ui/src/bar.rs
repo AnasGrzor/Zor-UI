@@ -602,6 +602,9 @@ fn pill_w(g: &Gfx, p: &Pill) -> f32 {
 impl Bar {
     /// timerChip() in bar.js: (done, icon, text); None when no timer runs.
     fn timer_chip(cx: &Ctx) -> Option<(bool, &'static str, String)> {
+        if cx.cfg.get("island.panel.timer").as_bool() != Some(false) {
+            if let Some(countdown) = cx.countdown.chip(Instant::now()) { return Some(countdown); }
+        }
         if let Some(d) = hub::get("zor-ui.timerDone") { return Some((true, "alarm", if d == "focus" { "Break time".into() } else { "Focus time".into() })); }
         let t = hub::timer();
         if t["running"].as_bool() == Some(true) { return Some((false, if t["phase"] == "focus" { "timer" } else { "coffee" }, hub::clock(hub::left(&t, &cx.cfg)))); }
@@ -1261,6 +1264,7 @@ impl Bar {
         match (id, b) {
             (LAUNCHER, Btn::Left) => self.open_here(cx, "sidebar-left"),
             (SYS | CLOCK, Btn::Left) => self.open_here(cx, "sidebar-right"),
+            (TIMER, Btn::Left) if cx.countdown.active() && cx.cfg.get("island.panel.timer").as_bool() != Some(false) => self.open_here(cx, "island-panel"),
             (TIMER, Btn::Left) => {
                 hub::set("zor-ui.timerDone", None);
                 hub::set("zor-ui.rightTab", Some("timer".into()));

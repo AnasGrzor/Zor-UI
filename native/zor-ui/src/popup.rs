@@ -25,13 +25,13 @@ pub struct Pop {
 }
 
 /// The view for a popup name. `area` is the CSS-px size from `area()`; views that size themselves ignore it.
-pub fn make(name: &str, area: (f32, f32)) -> Option<Box<dyn View>> {
+pub fn make(name: &str, area: (f32, f32), timer_active: bool) -> Option<Box<dyn View>> {
     // "settings:presets" opens the settings on that page (used by `--render`); an unknown page keeps the first
     if let Some(page) = name.strip_prefix("settings:") { return Some(Box::new(Settings::new(area).on_page(page))); }
     Some(match name {
         // island.version picks the panel: "new" is the activity model in island.rs, "current" the committed one in island_legacy.rs
         "island-panel" if crate::conf::Config::load().str("island.version") == "current" => Box::new(crate::island_legacy::Island::new(area)),
-        "island-panel" => Box::new(Island::new(area)),
+        "island-panel" => Box::new(Island::new(area).with_timer(timer_active)),
         "tray-flyout" => Box::new(crate::tray_flyout::TrayFlyout::default()),
         "overview" => Box::new(Overview::new(area)),
         "sidebar-left" => Box::new(SidebarLeft::new(area)),
@@ -116,8 +116,8 @@ mod tests {
 
     #[test]
     fn settings_page_names() {
-        assert!(make("settings:presets", (900.0, 800.0)).is_some() && make("settings:nope", (900.0, 800.0)).is_some());
-        assert!(make("bogus:presets", (900.0, 800.0)).is_none());
+        assert!(make("settings:presets", (900.0, 800.0), false).is_some() && make("settings:nope", (900.0, 800.0), false).is_some());
+        assert!(make("bogus:presets", (900.0, 800.0), false).is_none());
         assert_eq!(area("settings:island", 1920.0, 1080.0, Edge::Top), area("settings", 1920.0, 1080.0, Edge::Top));
     }
 

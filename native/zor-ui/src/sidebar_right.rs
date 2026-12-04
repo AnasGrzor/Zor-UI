@@ -55,6 +55,13 @@ impl Sc {
     }
     fn wheel(&mut self, d: i32) { self.s.wheel(d, self.content, self.view); }
     fn scrolls(&self) -> bool { self.content > self.view }
+
+    fn show_bottom_card(&mut self) {
+        if self.view >= BOTTOM_MIN && self.scrolls() {
+            self.s = ui::Scroll::default();
+            self.s.y = self.content - self.view;
+        }
+    }
 }
 
 /// Least height of the notifications/calendar/to-do/timer card.
@@ -84,6 +91,7 @@ pub struct SidebarRight {
     todo: ui::TextBox,
     todo_focus: bool,
     sw_mode: bool,
+    pomo_edit: Option<pages::PomoEdit>,
     sc_main: Sc,
     sc_mixer: Sc,
     sc_notif: Sc,
@@ -106,7 +114,7 @@ impl SidebarRight {
         let today = crate::util::now();
         SidebarRight {
             area, sh: Default::default(), alive: Arc::new(AtomicBool::new(true)), cfg: None, started: false, power_open: false, armed: [false; 2], mixer_open: false,
-            tab: 0, cal: (today.wYear as i32, today.wMonth as u32), todo: ui::TextBox::new(false), todo_focus: false, sw_mode: false,
+            tab: 0, cal: (today.wYear as i32, today.wMonth as u32), todo: ui::TextBox::new(false), todo_focus: false, sw_mode: false, pomo_edit: None,
             sc_main: Default::default(), sc_mixer: Default::default(), sc_notif: Default::default(), sc_todo: Default::default(), sc_page: Default::default(), sc_laps: Default::default(),
             rects: vec![], dragv: None, tg: vec![], gens: HashMap::new(), render: std::env::args().nth(1).as_deref() == Some("--render"),
         }
@@ -262,7 +270,11 @@ impl SidebarRight {
                     repaint();
                 });
             }
-            i if (ID_TAB..ID_TAB + 4).contains(&i) => { self.tab = (i - ID_TAB) as usize; hub::set("zor-ui.rightTab", Some(TABS[self.tab].into())); }
+            i if (ID_TAB..ID_TAB + 4).contains(&i) => {
+                if i != ID_TAB + 3 { self.cancel_pomo_edit(); }
+                self.tab = (i - ID_TAB) as usize;
+                hub::set("zor-ui.rightTab", Some(TABS[self.tab].into()));
+            }
             _ => self.page_click(id, cx),
         }
     }
@@ -482,13 +494,15 @@ impl View for SidebarRight {
 
     fn hand(&self, id: u32) -> bool { !matches!(id, 0 | ID_BG) }
 
+    fn captures_esc(&self) -> bool { self.pomo_edit.is_some() }
+
     fn key(&self, _: &Ctx) -> String {
         let now = hub::now_ms();
         format!("{}|{}|{}", unsafe { GetTickCount64() } / 60_000, if rec_started() > 0.0 { (now / 1000.0) as u64 } else { 0 }, if self.timer_ticking() { (now / 100.0) as u64 } else { 0 })
     }
 
     fn frame_ms(&self) -> u32 {
-        if self.timer_ticking() { 100 } else if rec_started() > 0.0 { 1000 } else if self.todo_focus { 500 } else { 0 }
+        if self.timer_ticking() { 100 } else if self.todo_focus || self.pomo_edit.is_some() { 500 } else if rec_started() > 0.0 { 1000 } else { 0 }
     }
 
     fn paint(&mut self, c: &mut Canvas, cx: &Ctx) {
@@ -529,6 +543,7 @@ impl View for SidebarRight {
     fn context(&mut self, id: u32, _cx: &Ctx) -> Vec<crate::menu::Item> { self.notif_menu(id) }
 
     fn input(&mut self, ev: Input, cx: &mut Ctx) {
+        if self.pomo_edit_input(&ev, cx) { return; }
         match ev {
             Input::Click(id, btn) => self.click(id, btn, cx),
             Input::Drag(id, x, y, ph) => {
@@ -553,8 +568,8 @@ mod output_tests {
 
     #[test]
     fn mixer_ids_leave_the_page_ids_alone() {
-        // Clear (211), the calendar (220), add (231) and the timer (240..245) must not hit the mixer's arms
-        for id in [210u32, 211, 220, 221, 231, 240, 242, 244] {
+        // Page controls must not hit the mixer's arms.
+        for id in [210u32, 211, 220, 221, 231].into_iter().chain(240..252) {
             assert!(!(ID_MIX_SLIDER..ID_MIX_SLIDER + 100).contains(&id) && !(ID_MIX_MUTE..ID_MIX_MUTE + 100).contains(&id), "{id}");
         }
     }
@@ -594,7 +609,7 @@ mod tests {
     #[test]
     fn wheel_falls_through_when_the_page_cannot_scroll() {
         let mut s = SidebarRight::new((400.0, 800.0));
-        s.tab = 3;
+        s.tab = 1;
         s.sc_page = Sc { content: 100.0, view: 300.0, ..Default::default() };
         assert!(!s.wheel_tab(-120));
         s.sc_page.content = 500.0;

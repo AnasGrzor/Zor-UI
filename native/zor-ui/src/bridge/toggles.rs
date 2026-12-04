@@ -375,18 +375,19 @@ fn game_mode() -> bool {
     }
 }
 
-/// Windows toast when a pomodoro phase ends; `phase` is focus / short / long.
+/// Windows toast when a pomodoro phase or the island countdown ends.
 fn timer_done(phase: &str) -> Value {
-    let text = match phase {
-        "focus" => "Focus session done. Take a break.",
-        "short" => "Break is over. Back to focus.",
-        "long" => "Long break is over. Back to focus.",
+    let (title, text) = match phase {
+        "focus" => ("Pomodoro", "Focus session done. Take a break."),
+        "short" => ("Pomodoro", "Break is over. Back to focus."),
+        "long" => ("Pomodoro", "Long break is over. Back to focus."),
+        "countdown" => ("Timer", "Time is up."),
         _ => return json!({ "error": format!("unknown phase '{phase}'") }),
     };
     let go = || -> windows::core::Result<()> {
         unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
         let xml = XmlDocument::new()?;
-        xml.LoadXml(&HSTRING::from(format!("<toast><visual><binding template='ToastGeneric'><text>Pomodoro</text><text>{text}</text></binding></visual><audio src='ms-winsoundevent:Notification.Reminder'/></toast>")))?;
+        xml.LoadXml(&HSTRING::from(format!("<toast><visual><binding template='ToastGeneric'><text>{title}</text><text>{text}</text></binding></visual><audio src='ms-winsoundevent:Notification.Reminder'/></toast>")))?;
         // PowerShell's registered AUMID: toasts need a registered app id
         ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from("{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe"))?
             .Show(&ToastNotification::CreateToastNotification(&xml)?)

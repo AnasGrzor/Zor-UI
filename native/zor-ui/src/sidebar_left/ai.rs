@@ -5,10 +5,11 @@
 use super::{call, config_set, md, sync, wake, Inbox, Tab};
 use crate::{
     app::Ctx,
-    chat_ui::{input, models::{self, ModelMenu}, transcript::{Clicked, Message, Role, Transcript}},
+    chat_ui::{input, models::{self, ModelMenu}, transcript::{self, Clicked, Message, Role, Transcript}},
     conf, gfx::{ico, txt, Align, Canvas, R},
     proc,
-    ui::{self, Edit, IconKind, TextBox},
+    menu::Item,
+    ui::{self, Edit, EditCmd, IconKind, TextBox},
     win::{Input, Phase},
 };
 use serde_json::{json, Value};
@@ -28,7 +29,8 @@ const VIEW: u32 = 205;
 pub struct Msg { pub role: String, pub content: String, pub model: String, pub error: bool }
 
 
-enum Ev { Delta(u32, String), Err(u32, String), Exit(u32), Models(Value), Note(String) }
+/// `Edit`: a Cut / Copy / Paste / Select all picked from the message box's right-click menu, which runs outside the tab.
+enum Ev { Delta(u32, String), Err(u32, String), Exit(u32), Models(Value), Note(String), Edit(EditCmd) }
 
 pub struct Ai {
     history: Vec<Msg>,
@@ -174,6 +176,13 @@ impl Ai {
                     self.mm.set(&v);
                 }
                 Ev::Note(t) => self.note(&t),
+                // only lengths are logged: the box may hold a /key command with an API key in it
+                Ev::Edit(cmd) => {
+                    let before = self.input.text.chars().count();
+                    let e = self.input.apply(cmd);
+                    crate::log::line(&format!("ai tab: {cmd:?} from the right-click menu in the message box ({}, {before} -> {} chars)",
+                        if e == Edit::Changed { "changed it" } else { "no change" }, self.input.text.chars().count()));
+                }
                 _ => {}
             }
         }
@@ -190,7 +199,22 @@ fn messages(history: &[Msg], busy: bool) -> Vec<Message> {
 
 impl Tab for Ai {
     // VIEW is the message list and MENU the model menu panel: neither takes a click
-    fn hand(&self, id: u32) -> bool { !matches!(id, 0 | VIEW) && !ModelMenu::is_background(id) }
+    fn hand(&self, id: u32) -> bool { !matches!(id, 0 | VIEW) && !ModelMenu::is_background(id) && transcript::message_at(id).is_none() }
+
+    /// Right-click: Cut / Copy / Paste / Select all on the message box, "Copy message" on a message. Selected text gets Copy
+    /// from the window itself (`Win`), before these.
+    fn context(&mut self, id: u32, _cx: &Ctx) -> Vec<Item> {
+        if id == input::TEXT {
+            let ib = self.inbox.clone();
+            return crate::menu::edit_items(move |c| { let ib = ib.clone(); move |cx: &mut Ctx| { ib.push(Ev::Edit(c)); cx.ver += 1; } });
+        }
+        let Some((i, m)) = transcript::message_at(id).and_then(|i| self.history.get(i).map(|m| (i, m))) else { return vec![] };
+        let (text, role) = (m.content.clone(), m.role.clone());
+        vec![Item::new("content_copy", "Copy message", move |_| {
+            crate::log::line(&format!("ai tab: copied message {i} ({role}, {} chars) from the right-click menu", text.chars().count()));
+            crate::util::clipboard_set(&text);
+        })]
+    }
 
     fn show(&mut self, cx: &Ctx) {
         if self.ready { return; }
@@ -299,6 +323,28 @@ mod tests {
         let roles: Vec<&str> = v["messages"].as_array().unwrap().iter().map(|x| x["role"].as_str().unwrap()).collect();
         assert_eq!(roles, ["user", "assistant", "user"]); // no errors, no notes
         assert_eq!(v["messages"][1]["content"], "hello");
+    }
+
+    #[test]
+    fn right_click_gives_edits_on_the_box_and_copy_on_a_message() {
+        let cx = Ctx::new(false);
+        let mut ai = Ai::new();
+        ai.history = vec![m("user", "hi", false), m("assistant", "hello", false)];
+        let labels = |items: Vec<Item>| items.into_iter().map(|i| i.label).collect::<Vec<_>>();
+        assert_eq!(labels(ai.context(input::TEXT, &cx)), ["Cut", "Copy", "Paste", "Select all"]);
+        assert_eq!(labels(ai.context(transcript::MSG0 + 1, &cx)), ["Copy message"]);
+        assert!(ai.context(transcript::MSG0 + 2, &cx).is_empty(), "no message there");
+        assert!(ai.context(VIEW, &cx).is_empty() && ai.context(0, &cx).is_empty());
+        assert!(!ai.hand(transcript::MSG0), "a message is text, not a button");
+    }
+
+    #[test]
+    fn a_menu_edit_reaches_the_message_box() {
+        let mut ai = Ai::new();
+        ai.input.set("abc");
+        ai.inbox.push(Ev::Edit(EditCmd::All));
+        ai.drain();
+        assert_eq!(ai.input.selected(), "abc");
     }
 
     #[test]

@@ -458,7 +458,7 @@ impl Drop for BuddyChat {
 
 impl View for BuddyChat {
     fn size(&self, _: &Gfx, _: &Ctx, _: f32) -> (f32, f32) { self.area }
-    fn hand(&self, id: u32) -> bool { !matches!(id, 0 | BG | RAIL | VIEW | input::TEXT) && !ModelMenu::is_background(id) }
+    fn hand(&self, id: u32) -> bool { !matches!(id, 0 | BG | RAIL | VIEW | input::TEXT) && !ModelMenu::is_background(id) && crate::chat_ui::transcript::message_at(id).is_none() }
     fn key(&self, _: &Ctx) -> String {
         match self.frame_ms() { 0 => String::new(), ms => ((hub::now_ms() / ms as f64) as u64).to_string() }
     }

@@ -106,6 +106,12 @@ thread_local! {
 }
 
 /// Copied text from the selected runs: each run's separator (None = new line) goes before it, except the first.
+/// Puts the window's selected text on the clipboard; `how` (Ctrl+C, the menu) goes in the log.
+fn copy_selection(text: &str, how: &str) {
+    crate::log::line(&format!("selection: copied {} chars with {how}", text.chars().count()));
+    crate::util::clipboard_set(text);
+}
+
 pub fn join_runs(parts: &[(Option<&str>, &str)]) -> String {
     let mut out = String::new();
     for (i, (sep, text)) in parts.iter().enumerate() {
@@ -485,23 +491,24 @@ impl Win {
 
     pub fn selection_key(&mut self, ev: &Input) -> bool {
         if let Input::Key { vk: 0x43, ctrl: true, .. } = ev {
-            if let Some((a, b)) = self.selection {
-                let (a, b) = if a <= b { (a, b) } else { (b, a) };
-                if a == b { return false; }
-                let mut parts = Vec::new();
-                for i in a.0..=b.0 {
-                    let Some(t) = self.texts.get(i) else { return false; };
-                    let start = if i == a.0 { a.1 } else { 0 };
-                    let end = if i == b.0 { b.1 } else { t.text.len() };
-                    if let Some(text) = t.text.get(start..end) { parts.push((t.sep, text)); }
-                }
-                let text = join_runs(&parts);
-                crate::log::line(&format!("selection: copied {} chars from {} text runs", text.chars().count(), b.0 - a.0 + 1));
-                crate::util::clipboard_set(&text);
-                return true;
-            }
+            if let Some(text) = self.selected_text() { copy_selection(&text, "Ctrl+C"); return true; }
         }
         false
+    }
+
+    /// The text selected with the mouse across the window's text runs; None when nothing is selected.
+    fn selected_text(&self) -> Option<String> {
+        let (a, b) = self.selection?;
+        let (a, b) = if a <= b { (a, b) } else { (b, a) };
+        if a == b { return None; }
+        let mut parts = Vec::new();
+        for i in a.0..=b.0 {
+            let t = self.texts.get(i)?;
+            let start = if i == a.0 { a.1 } else { 0 };
+            let end = if i == b.0 { b.1 } else { t.text.len() };
+            if let Some(text) = t.text.get(start..end) { parts.push((t.sep, text)); }
+        }
+        Some(join_runs(&parts))
     }
 
     fn hit_at(&self, x: f32, y: f32) -> u32 {
@@ -677,14 +684,16 @@ impl Win {
                         self.view.input(Input::Drag(self.press, x, y, Phase::End), cx);
                     }
                     if let Some(d) = self.drag.take() { crate::guides::clear(); if d.moved { return true; } }
-                    if msg == WM_RBUTTONUP && self.selection_key(&Input::Key { vk: 0x43, ctrl: true, shift: false, alt: false }) { return false; }
+                    // a right-click on selected text opens the menu with Copy first, instead of clicking what is under it
+                    let sel = if msg == WM_RBUTTONUP { self.selected_text() } else { None };
                     let id = self.hit_lp(lp);
-                    if id != 0 && id == self.press {
+                    if sel.is_none() && id != 0 && id == self.press {
                         let b = match msg { WM_RBUTTONUP => Btn::Right, WM_MBUTTONUP => Btn::Middle, _ => Btn::Left };
                         self.view.input(Input::Click(id, b), cx);
                     }
                     if msg == WM_RBUTTONUP {
-                        let items = self.view.context(id, cx);
+                        let mut items = self.view.context(id, cx);
+                        if let Some(text) = sel { items.insert(0, Item::new("content_copy", "Copy", move |_| copy_selection(&text, "the right-click menu"))); }
                         if !items.is_empty() {
                             let m = GetMessagePos(); // where the click was, not where the pointer is by the time we get here
                             cx.actions.push(Action::Menu(items, (m as i16 as i32, (m >> 16) as i16 as i32)));

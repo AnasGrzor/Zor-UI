@@ -51,6 +51,17 @@ const TOOL_TEXT_X: f32 = 26.0;
 const TOOL_MARK: f32 = 28.0;
 /// The hit ids of the folded rows: `TOOLS0` plus the message's index.
 pub const TOOLS0: u32 = 40_000;
+/// Hit id of message i is MSG0 + i: its bubble (a reply's whole block), for the right-click menu's "Copy message".
+pub const MSG0: u32 = 50_000;
+
+/// The message a hit id from `MSG0` stands for.
+pub fn message_at(id: u32) -> Option<usize> { (MSG0..MSG0 + 10_000).contains(&id).then(|| (id - MSG0) as usize) }
+
+/// `r` cut to `view`: hit spots ignore the scroll region's clip, and a bubble half out of view must not cover the input bar.
+fn within(r: R, view: R) -> R {
+    let (x0, y0) = (r.x.max(view.x), r.y.max(view.y));
+    R::new(x0, y0, ((r.x + r.w).min(view.x + view.w) - x0).max(0.0), ((r.y + r.h).min(view.y + view.h) - y0).max(0.0))
+}
 /// Where the name over a reply starts (after the avatar), and the room kept after it.
 const WHO_X: f32 = 42.0;
 const WHO_END: f32 = 14.0;
@@ -159,16 +170,20 @@ impl Transcript {
                     match lay {
                         Lay::Note { .. } => {
                             let b = R::new(view.x + (cw - w) / 2.0, y, *w, *h);
+                            c.hit(within(b, view), MSG0 + i as u32);
                             c.rect(b, h / 2.0, t.c("surfaceContainerLow"));
                             c.selectable(|c| c.para(&m.text, R::new(b.x + 12.0, b.y + 5.0, b.w - 24.0, b.h - 10.0), txt(11.5, 400), t.c("onSurfaceVariant"), Align::Center));
                         }
                         Lay::User { .. } => {
                             let b = R::new(view.x + cw - w, y, *w, *h);
+                            c.hit(within(b, view), MSG0 + i as u32);
                             bubble(c, b, t.c("primary"), true);
                             c.selectable(|c| c.para(&m.text, R::new(b.x + BUBBLE_X, b.y + BUBBLE_Y, b.w - 2.0 * BUBBLE_X, b.h - 2.0 * BUBBLE_Y), txt(13.5, 400), t.c("onPrimary"), Align::Left));
                         }
                         Lay::Asst { laid, .. } => {
                             let b = R::new(view.x + 2.0, y, *w, *h);
+                            // the reply's own spot goes first, so its links, copy buttons and tool rows stay on top of it
+                            c.hit(within(b, view), MSG0 + i as u32);
                             // flat reply (no bubble) under an avatar + name; only errors get a tinted card
                             if m.error { c.rect(b, BUBBLE_R, t.c("surfaceContainerLow")); c.rect(b, BUBBLE_R, alpha(t.c("error"), 0.16)); }
                             c.circle(b.x + 25.0, b.y + 17.0, 11.0, t.c("primaryContainer"));
@@ -261,6 +276,19 @@ fn draw_tools(c: &mut Canvas, cx: &Ctx, r: R, m: &Message, id: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_message_hit_id_gives_its_index_and_stays_in_the_view() {
+        assert_eq!(message_at(MSG0), Some(0));
+        assert_eq!(message_at(MSG0 + 7), Some(7));
+        assert_eq!(message_at(TOOLS0 + 7), None, "a tool row is not a message");
+        assert_eq!(message_at(0), None);
+        let view = R::new(0.0, 100.0, 300.0, 200.0);
+        let cut = within(R::new(10.0, 250.0, 100.0, 120.0), view);
+        assert_eq!((cut.y, cut.h), (250.0, 50.0), "a bubble running under the input bar stops at the view's bottom");
+        let above = within(R::new(10.0, 20.0, 100.0, 50.0), view);
+        assert_eq!(above.h, 0.0, "a bubble scrolled out of view takes no clicks");
+    }
 
     #[test]
     fn a_reply_reserves_its_head_tools_text_and_chip() {

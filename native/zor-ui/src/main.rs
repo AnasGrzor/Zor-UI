@@ -133,6 +133,12 @@ fn main() {
             if !what.is_empty() { send_running(&line); }
             return;
         }
+        // `--buddy-look "where is save"`: words for the look hotkey's screen question, typed instead of spoken
+        if let Some(i) = arg("--buddy-look") {
+            let what = args[i + 1..].join(" ");
+            if !what.is_empty() { send_running(&format!("buddy look {what}")); }
+            return;
+        }
         if let Some(i) = arg("--open") { return open_running(args.get(i + 1).map_or("", String::as_str)); }
         for kind in ["--bridge", "--script"] {
             if let Some(i) = arg(kind) { std::process::exit(bridge::cli(kind, &args[i + 1..])); }

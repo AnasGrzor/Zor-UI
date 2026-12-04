@@ -821,12 +821,13 @@ impl App {
     pub fn command(&mut self, text: &str) {
         // Live mode in the buddy chat: the hotkey taps its orb (cuts the voice and listens) instead of starting a new request
         if text == "buddy listen" && crate::buddy_chat::live_tap() { return; }
-        if text == "buddy listen" || text == "buddy look" || text.starts_with("buddy ask ") || text.starts_with("buddy listen-in ") {
+        if text == "buddy listen" || text.starts_with("buddy look") || text.starts_with("buddy ask ") || text.starts_with("buddy listen-in ") {
             if !assist::enabled(&self.cx.cfg) { assist::say_later("Voice commands are off. Turn them on in Settings, Voice.", 5.0); return; }
             let hotkey = text == "buddy listen" || text == "buddy look" || text.starts_with("buddy listen-in ");
             if hotkey && pill::active() { if !assist::press_again(&self.cx.cfg) { assist::cancel(); } return; } // the hotkey toggles
             // the chat window's mic: what is said goes to that chat
             if let Some(conv) = text.strip_prefix("buddy listen-in ") { pill::open(self); assist::listen_into(&self.cx.cfg, false, Some(conv.to_string())); return; }
+            if let Some(said) = text.strip_prefix("buddy look ") { assist::ask_look(&self.cx.cfg, said); return; }
             match text.strip_prefix("buddy ask ") { Some(said) => assist::ask(&self.cx.cfg, said), None => { pill::open(self); assist::listen_as(&self.cx.cfg, text == "buddy look") } }
             return;
         }

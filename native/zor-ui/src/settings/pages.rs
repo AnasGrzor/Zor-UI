@@ -1456,11 +1456,11 @@ impl Settings {
         p.h2("add_circle", "New custom voice", "");
         p.card(|p| {
             p.tag("Provider", "");
-            let providers = [("windows", "Windows"), ("piper", "Piper"), ("openai", "OpenAI"), ("elevenlabs", "ElevenLabs"), ("endpoint", "Custom endpoint")].iter()
+            let providers = [("windows", "Windows"), ("piper", "Piper"), ("kokoro", "Kokoro"), ("openai", "OpenAI"), ("elevenlabs", "ElevenLabs"), ("endpoint", "Custom endpoint")].iter()
                 .map(|(id, label)| (label.to_string(), None, d.provider == *id, Act::Do("voice-draft-provider", id.to_string())))
                 .collect();
             p.chips(providers);
-            p.tag("Voice", if voices.is_empty() { "Piper's voices appear once it is installed above" } else { "" });
+            p.tag("Voice", if voices.is_empty() { "Piper's and Kokoro's voices appear once they are installed above" } else { "" });
             let choices = library::choices(&voices).into_iter()
                 .map(|(id, name)| (name, None, d.voice == id, Act::Do("voice-draft-voice", id)))
                 .collect();
@@ -1488,38 +1488,18 @@ impl Settings {
             let opts = vec![
                 (json!("windows"), "Windows voice (built in)".to_string()),
                 (json!("piper"), "Piper (local voices)".to_string()),
+                (json!("kokoro"), "Kokoro (local voices)".to_string()),
                 (json!("openai"), "OpenAI (cloud voices)".to_string()),
                 (json!("elevenlabs"), "ElevenLabs (cloud voices, cloning)".to_string()),
                 (json!("endpoint"), "Custom endpoint".to_string()),
             ];
-            self.pick(p, "voice.provider", opts, "Voice provider", "Piper and OpenAI need the steps below first", "record_voice_over", 260.0);
-            let mb = crate::voice::download_bytes("piper").map(|b| (b as f64 / 1_048_576.0).round() as u64).unwrap_or(0);
-            let progress = crate::voice::download::progress();
-            let busy = progress.running;
-            let (sub, chip) = if busy { (progress.label(), None) }
-                else if crate::voice::installed("piper") && !crate::voice::jarvis_installed() { (format!("JARVIS available. {mb} MB download"), Some(("download", "Update voices", Act::Do("voice-install", "piper".into())))) }
-                else if crate::voice::installed("piper") { ("Installed. Voices: Lessac and JARVIS".to_string(), Some(("delete", "Remove", Act::Do("voice-remove", "piper".into())))) }
-                else { (format!("Not installed. {mb} MB download"), Some(("download", "Install", Act::Do("voice-install", "piper".into())))) };
-            match chip {
-                Some((ic, label, act)) => {
-                    let w = chip_w(p.c, label, true) + 12.0;
-                    if let Some(r) = p.row_sub(44.0, "storage", &sub, w) {
-                        p.left(r, "storage", "Piper files", &sub, w);
-                        p.chip_right(r, Some(ic), label, act);
-                    }
-                }
-                None => {
-                    if let Some(r) = p.row_sub(44.0, "storage", &sub, 0.0) { p.left(r, "storage", "Piper files", &sub, 0.0); }
-                }
-            }
-            if busy {
-                if let Some(r) = p.row(8.0) {
-                    p.c.rect(R::new(r.x, r.y + 2.0, r.w, 4.0), 2.0, p.col("secondaryContainer"));
-                    p.c.rect(R::new(r.x, r.y + 2.0, r.w * progress.fraction(), 4.0), 2.0, p.col("primary"));
-                }
-            } else if !progress.message.is_empty() {
-                p.note(&progress.message, 12.0);
-            }
+            self.pick(p, "voice.provider", opts, "Voice provider", "Piper, Kokoro and OpenAI need the steps below first", "record_voice_over", 260.0);
+            let piper_update = (crate::voice::installed("piper") && !crate::voice::jarvis_installed()).then(|| {
+                let mb = crate::voice::download_bytes("piper").map(|b| (b as f64 / 1_048_576.0).round() as u64).unwrap_or(0);
+                format!("JARVIS available. {mb} MB download")
+            });
+            local_files_row(p, "piper", "Piper files", "Installed. Voices: Lessac and JARVIS", piper_update);
+            local_files_row(p, "kokoro", "Kokoro files", "Installed. 28 English voices, US and UK", None);
             let (sub, ic) = if crate::voice::openai_key_saved() { ("Key saved. Billed per character by OpenAI", "key") }
                 else { ("Add an OpenAI API key under Services first", "key_off") };
             if let Some(r) = p.row_sub(44.0, ic, sub, 0.0) { p.left(r, ic, "OpenAI voices", sub, 0.0); }
@@ -1996,6 +1976,39 @@ fn monitor_box(w: f32, h: f32) -> (f32, f32) {
 fn monitor_caption(name: &str, i: usize, w: i32, h: i32, custom: bool) -> (String, String) {
     let shape = if h > w { "Portrait" } else if w > h { "Landscape" } else { "Square" };
     (if name.is_empty() { format!("Display {}", i + 1) } else { name.to_string() }, format!("{shape}, {w} x {h}, {}", if custom { "its own picture" } else { "main wallpaper" }))
+}
+
+/// A local provider's install row: what is on disk, the download size and its Install, Update or Remove chip.
+/// While this provider is the one installing, the row shows the download and a bar under it.
+fn local_files_row(p: &mut Pen, id: &str, title: &str, installed_sub: &str, update: Option<String>) {
+    let mb = crate::voice::download_bytes(id).map(|b| (b as f64 / 1_048_576.0).round() as u64).unwrap_or(0);
+    let progress = crate::voice::download::progress();
+    let busy = progress.running && progress.what == id;
+    let installed = crate::voice::installed(id);
+    let (sub, chip) = if busy { (progress.label(), None) }
+        else if let (true, Some(u)) = (installed, update) { (u, Some(("download", "Update voices", Act::Do("voice-install", id.into())))) }
+        else if installed { (installed_sub.to_string(), Some(("delete", "Remove", Act::Do("voice-remove", id.into())))) }
+        else { (format!("Not installed. {mb} MB download"), Some(("download", "Install", Act::Do("voice-install", id.into())))) };
+    match chip {
+        Some((ic, label, act)) => {
+            let w = chip_w(p.c, label, true) + 12.0;
+            if let Some(r) = p.row_sub(44.0, "storage", &sub, w) {
+                p.left(r, "storage", title, &sub, w);
+                p.chip_right(r, Some(ic), label, act);
+            }
+        }
+        None => {
+            if let Some(r) = p.row_sub(44.0, "storage", &sub, 0.0) { p.left(r, "storage", title, &sub, 0.0); }
+        }
+    }
+    if busy {
+        if let Some(r) = p.row(8.0) {
+            p.c.rect(R::new(r.x, r.y + 2.0, r.w, 4.0), 2.0, p.col("secondaryContainer"));
+            p.c.rect(R::new(r.x, r.y + 2.0, r.w * progress.fraction(), 4.0), 2.0, p.col("primary"));
+        }
+    } else if progress.what == id && !progress.message.is_empty() {
+        p.note(&progress.message, 12.0);
+    }
 }
 
 #[cfg(test)]

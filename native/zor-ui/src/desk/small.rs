@@ -7,7 +7,7 @@ use crate::{
     gfx::{alpha, ico, txt, Align, Canvas, R},
     hub,
     menu::Item,
-    ui::{self, Edit, TextBox},
+    ui::{self, Edit, EditCmd, TextBox},
     win::{Input, Phase},
 };
 use serde_json::{json, Value};
@@ -151,27 +151,16 @@ pub fn caret_follow(y: f32, top: f32, h: f32, view: f32) -> Option<f32> {
 
 /// A right-click menu choice for the notes card. The menu runs outside the card, so it leaves the command here
 /// and the card applies it at its next paint.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum NoteCmd { Copy, Cut, Paste, All }
+static NOTE_CMD: std::sync::Mutex<Option<EditCmd>> = std::sync::Mutex::new(None);
 
-static NOTE_CMD: std::sync::Mutex<Option<NoteCmd>> = std::sync::Mutex::new(None);
-
-fn take_cmd() -> Option<NoteCmd> { NOTE_CMD.lock().unwrap_or_else(|e| e.into_inner()).take() }
+fn take_cmd() -> Option<EditCmd> { NOTE_CMD.lock().unwrap_or_else(|e| e.into_inner()).take() }
 
 /// Items for the notes card's right-click menu.
 pub fn notes_menu() -> Vec<Item> {
-    fn pick(c: NoteCmd) -> impl FnOnce(&mut Ctx) + 'static {
-        move |cx: &mut Ctx| {
-            *NOTE_CMD.lock().unwrap_or_else(|e| e.into_inner()) = Some(c);
-            cx.ver += 1; // repaint so the card applies it
-        }
-    }
-    vec![
-        Item::new("content_copy", "Copy", pick(NoteCmd::Copy)),
-        Item::new("content_cut", "Cut", pick(NoteCmd::Cut)),
-        Item::new("content_paste", "Paste", pick(NoteCmd::Paste)),
-        Item::new("select_all", "Select all", pick(NoteCmd::All)),
-    ]
+    crate::menu::edit_items(|c| move |cx: &mut Ctx| {
+        *NOTE_CMD.lock().unwrap_or_else(|e| e.into_inner()) = Some(c);
+        cx.ver += 1; // repaint so the card applies it
+    })
 }
 
 pub struct Notes {
@@ -221,14 +210,8 @@ impl Notes {
         });
     }
 
-    fn apply(&mut self, cmd: NoteCmd) {
-        let edit = match cmd {
-            NoteCmd::Copy => { self.tb.copy(); Edit::None }
-            NoteCmd::Cut => self.tb.cut(),
-            NoteCmd::Paste => self.tb.paste(),
-            NoteCmd::All => { self.tb.select_all(); Edit::None }
-        };
-        if edit == Edit::Changed { self.save(); }
+    fn apply(&mut self, cmd: EditCmd) {
+        if self.tb.apply(cmd) == Edit::Changed { self.save(); }
         self.follow = true;
     }
 
@@ -345,8 +328,8 @@ mod tests {
 
     #[test]
     fn notes_menu_command_is_taken_once() {
-        *NOTE_CMD.lock().unwrap() = Some(NoteCmd::Paste);
-        assert_eq!(take_cmd(), Some(NoteCmd::Paste));
+        *NOTE_CMD.lock().unwrap() = Some(EditCmd::Paste);
+        assert_eq!(take_cmd(), Some(EditCmd::Paste));
         assert_eq!(take_cmd(), None);
     }
 

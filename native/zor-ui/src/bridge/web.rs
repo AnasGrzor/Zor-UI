@@ -40,6 +40,7 @@ pub fn call(cfg: &Config, name: &str, args: &[&str]) -> Option<Value> {
         "ai-models" => {
             let mut keys = key_status(&["gemini", "openai", "anthropic", "mistral", "openrouter"]);
             keys["claude-cli"] = json!(claude_cli_on() && super::claude_cli::find().is_some()); // no key: it signs in through Claude Code
+            super::sub_cli::refresh_agy_models();
             for m in super::sub_cli::models() { let p = m["provider"].as_str().unwrap_or(""); keys[p] = json!(super::sub_cli::installed(p)); }
             json!({ "models": all_models(), "keys": keys })
         }
@@ -526,7 +527,7 @@ fn ai_chat(stdin: &str, out: &Sink) {
     };
     // a model id saved before a rename is mapped to its current one (sub_cli::current_id)
     let model_id = super::sub_cli::current_id(req["model"].as_str().unwrap_or("")).to_string();
-    let model = all_models().into_iter().find(|m| m["id"].as_str() == Some(model_id.as_str())).unwrap_or_else(|| json!({ "id": model_id, "provider": "openai" }));
+    let model = all_models().into_iter().find(|m| m["id"].as_str() == Some(model_id.as_str())).unwrap_or_else(|| json!({ "id": model_id, "provider": super::sub_cli::provider_of(&model_id).unwrap_or("openai") }));
     let provider = model["provider"].as_str().unwrap_or("openai").to_string();
     let msgs: Vec<Value> = req["messages"].as_array().map(|a| a.iter().filter(|m| truthy(&m["content"]) || !images_of(m).is_empty()).cloned().collect()).unwrap_or_default();
     if !can_see(&provider) && msgs.iter().any(|m| !images_of(m).is_empty()) {
@@ -541,7 +542,7 @@ fn ai_chat(stdin: &str, out: &Sink) {
         return;
     }
     if provider.ends_with("-cli") {
-        super::sub_cli::chat(&provider, &msgs, system, out);
+        super::sub_cli::chat(&model_id, &msgs, system, out);
         return;
     }
     let key = if provider == "ollama" { String::new() } else { secret_get(&provider) };

@@ -272,6 +272,10 @@ impl Scroll {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Edit { None, Changed, Submit }
 
+/// An edit picked from a text box's right-click menu (`menu::edit_items`), run by `TextBox::apply`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum EditCmd { Copy, Cut, Paste, All }
+
 /// A text field. Feed it `Input::Key` / `Input::Char`; position the caret from `Input::Drag(.., Start)`
 /// with `click`. Selection is only "everything" (Ctrl+A): typing then replaces the text.
 pub struct TextBox {
@@ -345,6 +349,16 @@ impl TextBox {
 
     /// Ctrl+A: everything selected; typing then replaces it.
     pub fn select_all(&mut self) { self.all_selected = !self.text.is_empty(); self.anchor = Some(0); self.caret = self.text.len(); }
+
+    /// Runs an edit picked from the right-click menu, as its shortcut would.
+    pub fn apply(&mut self, cmd: EditCmd) -> Edit {
+        match cmd {
+            EditCmd::Copy => { self.copy(); Edit::None }
+            EditCmd::Cut => self.cut(),
+            EditCmd::Paste => self.paste(),
+            EditCmd::All => { self.select_all(); Edit::None }
+        }
+    }
 
     fn prev(&self) -> usize { self.text[..self.caret].char_indices().next_back().map_or(0, |c| c.0) }
     fn next(&self) -> usize { self.text[self.caret..].chars().next().map_or(self.caret, |c| self.caret + c.len_utf8()) }
@@ -479,6 +493,15 @@ impl TextBox {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_menu_edit_works_as_its_shortcut() {
+        let mut tb = TextBox::new(false);
+        tb.set("hello");
+        assert_eq!(tb.apply(EditCmd::Cut), Edit::None, "nothing selected: Cut leaves the text");
+        assert_eq!(tb.apply(EditCmd::All), Edit::None);
+        assert_eq!(tb.selected(), "hello", "Select all selects everything");
+    }
 
     #[test]
     fn accent_boost_keeps_hue_and_never_dulls() {

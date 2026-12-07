@@ -1004,6 +1004,9 @@ fn watch_step(cfg: &Config, area: [i32; 4]) {
 /// runs is refused at once, so two never share the cancel flag and the token total.
 pub fn ask(cfg: &Config, said: &str) { ask_as(cfg, said, false, None) }
 
+/// `ask` as the look hotkey would: typed words for screen help (`zorui.exe --buddy-look`).
+pub fn ask_look(cfg: &Config, said: &str) { ask_as(cfg, said, true, None) }
+
 /// `ask` in the chat `conv` (the chat window): the turn is saved there and its outcome comes back as a `ChatEvent`.
 pub fn ask_in(cfg: &Config, said: &str, conv: &str) { ask_as(cfg, said, false, Some(conv.to_string())) }
 
@@ -1018,6 +1021,8 @@ fn ask_as(cfg: &Config, said: &str, look: bool, conv: Option<String>) {
     };
     WALK.fetch_add(1, Ordering::SeqCst); // a new request ends a walkthrough's wait for a click, and its box
     crate::highlight::hide();
+    if look && !screen_only(look, said) { crate::log::line("buddy intent: the look hotkey heard a take-over request, so it goes to the agent, not screen help"); }
+    let look = screen_only(look, said);
     let (cfg, said) = (Config(cfg.0.clone()), said.to_string());
     std::thread::spawn(move || {
         let _busy = busy; // held until this request ends, also when it panics
@@ -1049,6 +1054,10 @@ fn ask_as(cfg: &Config, said: &str, look: bool, conv: Option<String>) {
         report(r);
     });
 }
+
+/// Whether the words go to screen help alone: the look hotkey sends everything there, except a take-over request, since
+/// screen help can only point and never moves the mouse.
+fn screen_only(look: bool, said: &str) -> bool { look && !crate::agent::take_over_phrase(&said.to_lowercase()) }
 
 /// Does what `said` asks: a fixed command when it parses as one, and the AI when it doesn't or the fixed command failed.
 fn do_said(cfg: &Config, said: &str) -> Result<String, String> {
@@ -1122,6 +1131,7 @@ pub fn listen_into(cfg: &Config, look: bool, conv: Option<String>) {
         if let Some(t) = v["text"].as_str() {
             crate::pill::partial(t.trim());
             crate::pill::set(0);
+            crate::log::line(&format!("buddy heard: {:?} (look hotkey: {look}, answering a question: {answering})", t.trim()));
             if let Some(c) = &conv { push_event(c, ChatEvent::Heard(t.trim().to_string())); }
             if t.trim().is_empty() { say_later("I didn't catch that.", 3.0); }
             else if answering && (crate::drive::reply_spoken(t) || crate::bridge::permit::answer_with(t)) {} // the take-over or a Claude Code permission heard you
@@ -1668,6 +1678,15 @@ mod tests {
         assert_eq!(parse(s), Intent::Chat(s.into()), "a take-over asked mid-sentence goes to the agent");
         assert_eq!(parse("save the screenshots in a folder"), Intent::Chat("save the screenshots in a folder".into()), "screenshots is not the screen");
         assert_eq!(parse("where do I click to share"), Intent::Screen("where do I click to share".into()), "a click question still gets a picture");
+    }
+
+    #[test]
+    fn the_look_hotkey_hands_a_take_over_to_the_agent() {
+        assert!(!screen_only(true, "It's not working, take over my PC"), "screen help can't click, so a take-over leaves it");
+        assert!(!screen_only(true, "Take control and finish this"));
+        assert!(screen_only(true, "where do I click to share"), "a click question stays a screen question");
+        assert!(screen_only(true, &next_step_question("open the settings")), "a walkthrough step stays in screen help");
+        assert!(!screen_only(false, "where is save"), "without the hotkey nothing is forced to screen help");
     }
 
     #[test]

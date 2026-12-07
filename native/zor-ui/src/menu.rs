@@ -22,6 +22,14 @@ impl Item {
     }
 }
 
+/// Cut, Copy, Paste and Select all for a text box. The menu runs outside the view, so `pick(cmd)` gives what each item
+/// runs: it hands the command back to the view, which applies it with `TextBox::apply`.
+pub fn edit_items<F: FnOnce(&mut Ctx) + 'static>(pick: impl Fn(ui::EditCmd) -> F) -> Vec<Item> {
+    use ui::EditCmd::*;
+    [("content_cut", "Cut", Cut), ("content_copy", "Copy", Copy), ("content_paste", "Paste", Paste), ("select_all", "Select all", All)]
+        .into_iter().map(|(icon, label, cmd)| Item::new(icon, label, pick(cmd))).collect()
+}
+
 const PAD: f32 = 12.0; // room for the shadow
 const ROW: f32 = 36.0;
 
@@ -60,4 +68,16 @@ impl View for Menu {
 
     /// Asks the app's frame timer to run: it polls for the click or Esc that dismisses the menu.
     fn frame_ms(&self) -> u32 { 16 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_text_box_menu_has_the_four_edits_in_windows_order() {
+        let items = edit_items(|_| |_: &mut Ctx| {});
+        let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(labels, ["Cut", "Copy", "Paste", "Select all"]);
+    }
 }

@@ -5,10 +5,11 @@
 use super::{call, config_set, md, sync, wake, Inbox, Tab};
 use crate::{
     app::Ctx,
-    chat_ui::{input, models::{self, ModelMenu}, transcript::{Clicked, Message, Role, Transcript}},
+    chat_ui::{input, models::{self, ModelMenu}, transcript::{self, Clicked, Message, Role, Transcript}},
     conf, gfx::{ico, txt, Align, Canvas, R},
     proc,
-    ui::{self, Edit, IconKind, TextBox},
+    menu::Item,
+    ui::{self, Edit, EditCmd, IconKind, TextBox},
     win::{Input, Phase},
 };
 use serde_json::{json, Value};
@@ -28,7 +29,8 @@ const VIEW: u32 = 205;
 pub struct Msg { pub role: String, pub content: String, pub model: String, pub error: bool }
 
 
-enum Ev { Delta(u32, String), Err(u32, String), Exit(u32), Models(Value), Note(String) }
+/// `Edit`: a Cut / Copy / Paste / Select all picked from the message box's right-click menu, which runs outside the tab.
+enum Ev { Delta(u32, String), Err(u32, String), Exit(u32), Models(Value), Note(String), Edit(EditCmd) }
 
 pub struct Ai {
     history: Vec<Msg>,
@@ -53,6 +55,12 @@ pub fn payload(model: &str, history: &[Msg], system: &str, temperature: f64) -> 
 
 fn file() -> std::path::PathBuf { conf::data_dir().join("ai-history.json") }
 
+/// The message box's unsent text. Closing the sidebar drops the tab and opening it makes a new one, so the text waits here
+/// (pasted text survives going off to copy something else). Memory only: the box may hold a /key command with an API key.
+static DRAFT: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+fn draft() -> std::sync::MutexGuard<'static, String> { DRAFT.lock().unwrap_or_else(|e| e.into_inner()) }
+
 fn load_history() -> Vec<Msg> {
     let v: Value = std::fs::read_to_string(file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
     v.as_array().into_iter().flatten().map(|m| Msg {
@@ -66,6 +74,11 @@ impl Ai {
     pub fn new() -> Ai {
         let mut input = TextBox::new(true);
         input.enter_submits = true;
+        let kept = draft().clone();
+        if !kept.is_empty() {
+            crate::log::line(&format!("ai tab: put back the unsent message ({} chars) from before the sidebar closed", kept.chars().count()));
+            input.set(&kept);
+        }
         Ai { history: vec![], mm: ModelMenu::default(), model: String::new(), temperature: 0.5, system: String::new(), input, stream: None, sid: 0, inbox: Inbox::new(),
             tr: Transcript::new(), ready: false }
     }
@@ -79,6 +92,9 @@ impl Ai {
     }
 
     fn info(&self) -> models::Model { self.mm.info(&self.model) }
+
+    /// Keeps the message box's text for the next time the sidebar opens (an empty box clears it).
+    fn keep_draft(&self) { let mut d = draft(); if *d != self.input.text { d.clone_from(&self.input.text); } }
 
     fn note(&mut self, t: &str) {
         self.history.push(Msg { role: "note".into(), content: t.into(), model: String::new(), error: false });
@@ -174,6 +190,13 @@ impl Ai {
                     self.mm.set(&v);
                 }
                 Ev::Note(t) => self.note(&t),
+                // only lengths are logged: the box may hold a /key command with an API key in it
+                Ev::Edit(cmd) => {
+                    let before = self.input.text.chars().count();
+                    let e = self.input.apply(cmd);
+                    crate::log::line(&format!("ai tab: {cmd:?} from the right-click menu in the message box ({}, {before} -> {} chars)",
+                        if e == Edit::Changed { "changed it" } else { "no change" }, self.input.text.chars().count()));
+                }
                 _ => {}
             }
         }
@@ -190,7 +213,22 @@ fn messages(history: &[Msg], busy: bool) -> Vec<Message> {
 
 impl Tab for Ai {
     // VIEW is the message list and MENU the model menu panel: neither takes a click
-    fn hand(&self, id: u32) -> bool { !matches!(id, 0 | VIEW) && !ModelMenu::is_background(id) }
+    fn hand(&self, id: u32) -> bool { !matches!(id, 0 | VIEW) && !ModelMenu::is_background(id) && transcript::message_at(id).is_none() }
+
+    /// Right-click: Cut / Copy / Paste / Select all on the message box, "Copy message" on a message. Selected text gets Copy
+    /// from the window itself (`Win`), before these.
+    fn context(&mut self, id: u32, _cx: &Ctx) -> Vec<Item> {
+        if id == input::TEXT {
+            let ib = self.inbox.clone();
+            return crate::menu::edit_items(move |c| { let ib = ib.clone(); move |cx: &mut Ctx| { ib.push(Ev::Edit(c)); cx.ver += 1; } });
+        }
+        let Some((i, m)) = transcript::message_at(id).and_then(|i| self.history.get(i).map(|m| (i, m))) else { return vec![] };
+        let (text, role) = (m.content.clone(), m.role.clone());
+        vec![Item::new("content_copy", "Copy message", move |_| {
+            crate::log::line(&format!("ai tab: copied message {i} ({role}, {} chars) from the right-click menu", text.chars().count()));
+            crate::util::clipboard_set(&text);
+        })]
+    }
 
     fn show(&mut self, cx: &Ctx) {
         if self.ready { return; }
@@ -281,8 +319,12 @@ impl Tab for Ai {
             Input::Wheel(_, d) => self.tr.wheel(*d),
             _ => {}
         }
+        self.keep_draft();
     }
 }
+
+// a menu edit (applied at paint) or a click that closes the sidebar right after typing still keeps the text
+impl Drop for Ai { fn drop(&mut self) { self.keep_draft(); } }
 
 #[cfg(test)]
 mod tests {
@@ -299,6 +341,49 @@ mod tests {
         let roles: Vec<&str> = v["messages"].as_array().unwrap().iter().map(|x| x["role"].as_str().unwrap()).collect();
         assert_eq!(roles, ["user", "assistant", "user"]); // no errors, no notes
         assert_eq!(v["messages"][1]["content"], "hello");
+    }
+
+    /// The tests that make an `Ai` share DRAFT, so they take turns.
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    fn turn() -> std::sync::MutexGuard<'static, ()> { ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner()) }
+
+    #[test]
+    fn unsent_text_is_back_when_the_sidebar_opens_again() {
+        let _t = turn();
+        let mut cx = Ctx::new(false);
+        let mut ai = Ai::new();
+        ai.input.set("");
+        for ch in "draft".chars() { ai.input(&Input::Char(ch), &mut cx, 0); }
+        drop(ai); // the sidebar closed
+        assert_eq!(Ai::new().input.text, "draft", "a new tab starts with the unsent text");
+        let mut ai = Ai::new();
+        ai.input.set("");
+        drop(ai); // the box was emptied, as sending does
+        assert_eq!(Ai::new().input.text, "", "an empty box stays empty");
+    }
+
+    #[test]
+    fn right_click_gives_edits_on_the_box_and_copy_on_a_message() {
+        let _t = turn();
+        let cx = Ctx::new(false);
+        let mut ai = Ai::new();
+        ai.history = vec![m("user", "hi", false), m("assistant", "hello", false)];
+        let labels = |items: Vec<Item>| items.into_iter().map(|i| i.label).collect::<Vec<_>>();
+        assert_eq!(labels(ai.context(input::TEXT, &cx)), ["Cut", "Copy", "Paste", "Select all"]);
+        assert_eq!(labels(ai.context(transcript::MSG0 + 1, &cx)), ["Copy message"]);
+        assert!(ai.context(transcript::MSG0 + 2, &cx).is_empty(), "no message there");
+        assert!(ai.context(VIEW, &cx).is_empty() && ai.context(0, &cx).is_empty());
+        assert!(!ai.hand(transcript::MSG0), "a message is text, not a button");
+    }
+
+    #[test]
+    fn a_menu_edit_reaches_the_message_box() {
+        let _t = turn();
+        let mut ai = Ai::new();
+        ai.input.set("abc");
+        ai.inbox.push(Ev::Edit(EditCmd::All));
+        ai.drain();
+        assert_eq!(ai.input.selected(), "abc");
     }
 
     #[test]

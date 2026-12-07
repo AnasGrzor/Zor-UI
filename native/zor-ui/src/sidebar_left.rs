@@ -39,6 +39,8 @@ trait Tab {
     fn captures_esc(&self) -> bool { false }
     /// Shows the hand over spot `id`. False for background spots (scroll areas, panels), so the hand shows only on controls.
     fn hand(&self, id: u32) -> bool { id != 0 }
+    /// Right-click menu for spot `id`. Empty: no menu.
+    fn context(&mut self, _id: u32, _cx: &Ctx) -> Vec<crate::menu::Item> { vec![] }
 }
 
 pub struct SidebarLeft {
@@ -96,6 +98,7 @@ impl View for SidebarLeft {
     }
 
     fn frame_ms(&self) -> u32 { self.cur_ref().frame_ms() }
+    fn context(&mut self, id: u32, cx: &Ctx) -> Vec<crate::menu::Item> { self.cur().context(id, cx) }
     fn captures_esc(&self) -> bool { self.cur_ref().captures_esc() }
 
     fn paint(&mut self, c: &mut Canvas, cx: &Ctx) {

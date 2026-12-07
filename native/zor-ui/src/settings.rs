@@ -5,7 +5,8 @@
 //!
 //! `ZORUI_RENDER_PAGE=<quick|keys|wallpapers|presets|bar|island|services|usage|about>` opens that page and, with
 //! `--render settings`, skips all background loading; `ZORUI_RENDER_DEMO=1` adds sample presets / wallpapers /
-//! key states so those pages can be drawn offline.
+//! key states so those pages can be drawn offline. `ZORUI_RENDER_SECTION=<tab title>` (e.g. "Speech output") opens
+//! that tab of the page.
 
 mod form;
 mod keyboard;
@@ -269,6 +270,8 @@ impl Settings {
             models: Load::Idle, we_type: "all".into(), imgs: HashMap::new(), wallpaper_preview: None, bl: None, bl_focus: None, bl_geo: vec![], rendering: env.is_some(), index: vec![], sections: vec![], section_tabs: HashMap::new(),
         };
         if std::env::var("ZORUI_RENDER_DEMO").is_ok() { s.demo(); }
+        // `--render settings` with ZORUI_RENDER_SECTION=<tab title> shows that tab of the page
+        if let (true, Ok(tab)) = (s.rendering, std::env::var("ZORUI_RENDER_SECTION")) { s.section_tabs.insert(s.page, tab); }
         // `--render settings` has no pointer, so this opens the colour picker for the picture
         if let Some(c) = std::env::var("ZORUI_RENDER_PICKER").ok().and_then(|h| conf::parse_hex(&h)) { s.picker = Some(picker::Picker::new(c, area)); s.update_preview(); }
         s

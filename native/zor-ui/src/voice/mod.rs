@@ -29,6 +29,7 @@ pub mod library;
 pub mod record;
 pub mod openai;
 pub mod piper;
+pub mod kokoro;
 pub mod download;
 #[cfg(test)]
 pub mod mock;
@@ -328,6 +329,10 @@ fn installed_providers() -> Vec<SharedProvider> {
         Ok(m) => Some(match m.adapter {
             manifest::Adapter::JsonSidecar => Arc::new(sidecar::SidecarProvider::new(&m, sidecar::process_launcher(dir.clone(), &m), tmp.clone())) as SharedProvider,
             manifest::Adapter::PiperCli => Arc::new(piper::PiperTts::new(dir.join(&m.command), models_root().join(&m.id), tmp.clone(), &m.version)) as SharedProvider,
+            // the Kokoro child is this app itself, started with --bridge kokoro
+            manifest::Adapter::Kokoro => Arc::new(kokoro::KokoroTts::new(
+                std::env::current_exe().unwrap_or_else(|_| PathBuf::from("zorui.exe")),
+                dir.join(&m.command), models_root().join(&m.id), tmp.clone(), &m.version)) as SharedProvider,
         }),
         Err(why) => { crate::log::line(&format!("voice: skipped provider in {}: {why}", dir.display())); None }
     }).collect()
@@ -341,7 +346,8 @@ pub fn fetch(url: &str) -> Option<Vec<u8>> { download::fetch(url) }
 pub fn install_catalog(id: &str, approvals: &[lifecycle::Approval]) -> Result<(), String> {
     static INSTALL_LOCK: Mutex<()> = Mutex::new(());
     let _install = INSTALL_LOCK.try_lock().map_err(|_| "A voice download is already running".to_string())?;
-    download::begin();
+    download::begin(id);
+    crate::log::line(&format!("voice: installing {id}"));
     let result = (|| {
     let raw = catalog::find(id).ok_or_else(|| format!("no provider '{id}' in the catalog"))?;
     let m = manifest::parse(&raw)?;
@@ -352,6 +358,10 @@ pub fn install_catalog(id: &str, approvals: &[lifecycle::Approval]) -> Result<()
     download::clear_cache(&m);
     Ok(())
     })();
+    match &result {
+        Ok(()) => crate::log::line(&format!("voice: installed {id}")),
+        Err(e) => crate::log::line(&format!("voice: install of {id} failed: {e}")),
+    }
     download::finish(&result);
     result
 }
@@ -427,7 +437,7 @@ pub fn configure(section: &Value, a_char: &str, b_char: &str) {
         let provider = next.provider.clone();
         let result = e.configure(next);
         let text = match &result {
-            Ok(()) => format!("Using {provider}"),
+            Ok(()) => { crate::log::line(&format!("voice: using {provider}")); format!("Using {provider}") }
             Err(why) => { crate::log::line(&format!("voice: could not apply settings: {why}")); why.clone() }
         };
         if let Ok(mut s) = STATUS.lock() { *s = text; }

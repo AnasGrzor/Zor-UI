@@ -150,13 +150,16 @@ fn main() {
         if GetLastError() == ERROR_ALREADY_EXISTS { return; }
         if app::App::start(arg("--all").is_some()).is_err() { return; }
         // Start a voice install with its progress page visible (also useful for setup scripts).
-        if arg("--install-voices").is_some() {
-            hub::set(settings::GOTO, Some("voice".into()));
+        // `--install-voices [provider]`: Piper when no catalog id follows.
+        if let Some(i) = arg("--install-voices") {
+            let id = args.get(i + 1).filter(|a| !a.starts_with("--")).cloned().unwrap_or_else(|| "piper".into());
+            // "<page>|<tab>": a bare page name does not parse as a goto
+            hub::set(settings::GOTO, Some("voice|Speech output".into()));
             app::post(Box::new(|cx| cx.actions.push(app::Action::Open {
                 name: "settings".into(), mon: None, at: None, pill: None,
             })));
-            std::thread::spawn(|| {
-                let result = voice::approvals_for("piper").and_then(|approvals| voice::install_catalog("piper", &approvals));
+            std::thread::spawn(move || {
+                let result = voice::approvals_for(&id).and_then(|approvals| voice::install_catalog(&id, &approvals));
                 if result.is_ok() { voice::refresh_providers(); }
             });
         }

@@ -98,12 +98,13 @@ pub fn provider_note(v: &VoiceProfile, installed: &dyn Fn(&str) -> bool) -> Stri
     }
     v.bindings.iter().map(|b| {
         let name = provider_name(&b.provider);
-        if b.provider == "piper" && !installed("piper") { format!("{name} (not installed)") } else { name.to_string() }
+        let local = b.provider == "piper" || b.provider == "kokoro";
+        if local && !installed(&b.provider) { format!("{name} (not installed)") } else { name.to_string() }
     }).collect::<Vec<_>>().join(" · ")
 }
 
 pub fn provider_name(id: &str) -> &str {
-    match id { "windows" => "Windows", "piper" => "Piper", "openai" => "OpenAI", "elevenlabs" => "ElevenLabs", "endpoint" => "Custom endpoint", other => other }
+    match id { "windows" => "Windows", "piper" => "Piper", "kokoro" => "Kokoro", "openai" => "OpenAI", "elevenlabs" => "ElevenLabs", "endpoint" => "Custom endpoint", other => other }
 }
 
 /// Sets the speed of custom voice `id`, held to 0.25 to 4 as on creation.
@@ -217,10 +218,11 @@ mod tests {
     }
 
     #[test]
-    fn the_provider_line_says_when_piper_is_not_installed() {
+    fn the_provider_line_says_when_a_local_provider_is_not_installed() {
         let gojo = builtin_profile("gojo");
-        assert_eq!(provider_note(&gojo, &|_| false), "Windows · Piper (not installed) · OpenAI");
-        assert_eq!(provider_note(&gojo, &|_| true), "Windows · Piper · OpenAI");
+        assert_eq!(provider_note(&gojo, &|_| false), "Windows · Piper (not installed) · OpenAI · Kokoro (not installed)");
+        assert_eq!(provider_note(&gojo, &|_| true), "Windows · Piper · OpenAI · Kokoro");
+        assert_eq!(provider_note(&gojo, &|id| id == "piper"), "Windows · Piper · OpenAI · Kokoro (not installed)");
     }
 
     fn builtin_profile(c: &str) -> VoiceProfile {

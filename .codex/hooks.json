@@ -1,5 +1,12 @@
 {
     "hooks":  {
+                  "SubagentStop": [
+                      {
+                          "hooks": [
+                              { "type": "command", "command": "node \"$(git rev-parse --show-toplevel)/.codex/dev-build-hook.js\"", "timeout": 600, "statusMessage": "Building Zor UI (dev)" }
+                          ]
+                      }
+                  ],
                   "PostToolUse":  [
                                       {
                                           "matcher":  "Edit|Write|apply_patch",
@@ -23,6 +30,12 @@
                                                      "commandWindows":  "C:/Users/Anas/.agents/skills/impeccable/scripts/bin/windows-x64/impeccable.exe hook",
                                                      "timeout":  30,
                                                      "statusMessage":  "Design deep pass"
+                                                 },
+                                                 {
+                                                     "type": "command",
+                                                         "command": "node \"$(git rev-parse --show-toplevel)/.codex/dev-build-hook.js\"",
+                                                     "timeout": 600,
+                                                         "statusMessage": "Building Zor UI (dev)"
                                                  }
                                              ]
                                }

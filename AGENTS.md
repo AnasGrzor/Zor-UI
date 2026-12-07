@@ -15,6 +15,10 @@ For changes to the application:
 5. Read the logs from that run and investigate errors or unexpected behavior. Follow the existing headless-process rule when choosing how to run verification.
 6. Fix failures and repeat the affected tests, build, and runtime checks after any further code change. Evidence from an earlier version does not verify the final version.
 
+For Zor UI changes, run `cargo build --profile dev --bin zorui` from `native/zor-ui` and exercise the changed feature in `target/debug/zorui.exe`. The repo-wide Codex and Claude Code hooks run the same build on every Stop and SubagentStop event. Cargo reuses the cached build on unchanged turns.
+
+For shipping, build and package with `scripts/build-release.ps1`. Verify the public release executable and read its log before publishing.
+
 Before returning to the user, state what you ran and what you observed in the new build. "It compiles" and "tests pass" are supporting evidence only; neither is an acceptable completion claim by itself. Never claim runtime verification you did not perform.
 
 If verification is blocked, continue any checks you can perform and report the specific blocker and unverified behavior. Do not call the task complete or substitute a claim that tests passed.

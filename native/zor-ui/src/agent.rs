@@ -26,6 +26,7 @@ pub mod intent;
 pub mod label;
 #[cfg(test)]
 pub mod intent_table;
+pub mod jobs;
 pub mod project;
 pub mod routing;
 pub mod sources;
@@ -119,8 +120,29 @@ fn with_turns<T>(conversation: &str, f: impl FnOnce(&mut VecDeque<Turn>) -> T) -
 }
 
 /// The question the buddy asked each conversation instead of acting on an unclear request. That conversation's next request
-/// is read as its answer.
-static PENDING: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+/// is read as its answer, for `QUESTION_TTL` only.
+static PENDING: Mutex<BTreeMap<String, Asked>> = Mutex::new(BTreeMap::new());
+
+/// A question the buddy asked, and when.
+struct Asked { question: String, at: Instant }
+
+/// How long a question waits for its answer. After that the next request is a new request, not an answer.
+const QUESTION_TTL: Duration = Duration::from_secs(30 * 60);
+
+/// Takes the question `conversation` is waiting on, if it is still fresh. A scheduled run neither takes it nor leaves it: it has no
+/// one to answer, so the person's open question stays for their next message.
+fn take_pending_in(map: &mut BTreeMap<String, Asked>, conversation: &str, now: Instant, scheduled: bool) -> Option<String> {
+    if scheduled { return None; }
+    let asked = map.remove(conversation)?;
+    (now.duration_since(asked.at) <= QUESTION_TTL).then_some(asked.question)
+}
+
+/// Records the question the buddy asks `conversation`. A scheduled run has nobody to answer, so it is refused instead.
+fn park_question(map: &mut BTreeMap<String, Asked>, conversation: &str, question: &str, scheduled: bool, now: Instant) -> Result<(), String> {
+    if scheduled { return Err("A scheduled request needs a clear request.".into()); }
+    map.insert(conversation.to_string(), Asked { question: question.to_string(), at: now });
+    Ok(())
+}
 
 /// Where a request came from: the conversation its turns and pending question belong to, and the function that answers its
 /// approvals (`approve` and the take-over checks call it). The desktop asks the island; a remote chat asks through its own
@@ -139,6 +161,20 @@ pub struct Origin<'a> {
 pub struct Chat {
     pub ask: std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>,
     pub tell: std::sync::Arc<dyn Fn(&str) + Send + Sync>,
+    /// Gets the reply's spoken text so far, as the model writes it (`live_text`). None for a chat that shows the reply only when done.
+    pub live: Option<std::sync::Arc<dyn Fn(&str) + Send + Sync>>,
+}
+
+/// The text to show for a reply still streaming: the `say` of a JSON reply (None for a tool step, which says nothing), or the plain
+/// text, cut at `MAX_SAY` like the final answer. A reply with a `{` may be a tool call (`parse_step` reads JSON after a prefix, with
+/// any spacing): it shows its `say`, else only the words before the `{` (a code fence removed), never the tool JSON. None while
+/// there is nothing but blanks.
+pub fn live_text(acc: &str) -> Option<String> {
+    let shown = match acc.find('{') {
+        None => Some(acc.to_string()),
+        Some(at) => partial_say(acc).or_else(|| Some(acc[..at].replace("```json", "").replace("```", ""))),
+    };
+    shown.filter(|s| !s.trim().is_empty()).map(|s| assist::short(&s, MAX_SAY))
 }
 
 pub(crate) fn ask_island_yes(q: &str) -> bool { crate::drive::ask_island(q) == crate::drive::Answer::Yes }
@@ -151,6 +187,17 @@ pub fn desktop() -> Origin<'static> { Origin { conversation: DESKTOP, confirm: &
 pub fn remember(turns: &mut VecDeque<Turn>, said: &str, answer: &str, did: &str, now: Instant, keep: usize) {
     turns.push_back((said.to_string(), answer.to_string(), now, did.to_string()));
     while turns.len() > keep { turns.pop_front(); }
+}
+
+/// Whether a request's words and answer go into its conversation. A scheduled run keeps none: nobody asked it, and the words were the
+/// schedule's, not the person's (jobs.rs).
+fn keeps_turn() -> bool { !jobs::running() }
+
+/// Adds a request's turn to its conversation's memory and saves it to the history, unless `keeps_turn` says no.
+fn keep_turn(conversation: &str, said: &str, answer: &str) {
+    if !keeps_turn() { return; }
+    with_turns(conversation, |t| remember(t, said, answer, "", Instant::now(), keep_for(conversation)));
+    history::save(conversation, said, answer);
 }
 
 /// The remembered turns as chat messages, oldest first. Empty when the newest is older than `TURN_SECS`, unless `whole` (a PC
@@ -173,8 +220,8 @@ pub fn summary_messages(summary: &str) -> Vec<Value> {
     ]
 }
 
-const DAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
-const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+pub const DAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+pub const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 
 /// ("Tuesday 10 November 2026", "09:05") from the fields of a Windows SYSTEMTIME (weekday 0 is Sunday, month 1 is January).
 pub fn date_time(year: u16, month: u16, day: u16, weekday: u16, hour: u16, minute: u16) -> (String, String) {
@@ -381,8 +428,14 @@ pub enum Call {
     SessionSearch(String),
     /// Looks up stored facts that were not sent with the request (`memory::search_text`).
     SearchMemory(String),
+    /// Schedules (`jobs.rs`): "<schedule> | <request>", the list of this conversation's jobs, and a job id to cancel.
+    ScheduleCreate(String),
+    ScheduleList,
+    ScheduleCancel(String),
     /// One browser tool (`browse::run`) with its arguments as the AI gave them.
     Browser { tool: String, args: Value },
+    /// One tool of the user's own MCP servers (`mcp_user.rs`), named `mcp_<server>_<tool>`.
+    Mcp { tool: String, args: Value },
     /// The developer tools (`developer.rs`): read-only, inside the workspace folder set in Settings.
     ListTree(String),
     ReadFile(String),
@@ -446,6 +499,9 @@ Tools:\n\
 {\"do\":\"remember\",\"arg\":\"the fact in one short sentence\"} keeps a fact about the user for later: when they ask you to remember something, or when it will matter next time; never a password, key or account number\n\
 {\"do\":\"forget\",\"arg\":\"words from the fact to forget\"} deletes the remembered fact that matches, when the user asks you to forget something\n\
 {\"do\":\"search_memory\",\"arg\":\"words to look for\"} looks up facts you stored about the user that were not given with this request; use it when the answer depends on something about the user you were not told here
+{\"do\":\"schedule_create\",\"arg\":\"schedule | request\"} runs a request again on a schedule and sends the reply here; schedules: in 30m, in 2h, every 2h, every day at 9am, daily at 9:30, weekdays at 9am, every weekday at 9am; only when the user asks for a reminder or a repeated task\n\
+{\"do\":\"schedule_list\",\"arg\":\"\"} lists this chat's scheduled requests with their numbers and next runs\n\
+{\"do\":\"schedule_cancel\",\"arg\":\"number of the schedule\"} cancels one of this chat's scheduled requests\n\
 \n{\"do\":\"session_search\",\"arg\":\"words to look for\"} finds past conversations with the buddy that mention the words, including ones older than the last few turns; only when the user asks what was said or done before\n\
 {\"do\":\"list_tree\",\"arg\":\"folder inside the developer workspace, or empty for its top\"} lists the files and folders there; only for a request about the project or its code\n\
 {\"do\":\"read_file\",\"arg\":\"file path inside the developer workspace\"} reads a text file there; secret files are refused\n\
@@ -499,6 +555,9 @@ pub fn parse_step(reply: &str) -> Step {
         "forget" => need(s("arg"), "\"arg\"").map(Call::Forget),
         "session_search" => need(s("arg"), "\"arg\"").map(Call::SessionSearch),
         "search_memory" => need(s("arg"), "\"arg\"").map(Call::SearchMemory),
+        "schedule_create" => need(s("arg"), "\"arg\"").map(Call::ScheduleCreate),
+        "schedule_list" => Ok(Call::ScheduleList),
+        "schedule_cancel" => need(s("arg"), "\"arg\"").map(Call::ScheduleCancel),
         "list_tree" => Ok(Call::ListTree(s("arg"))),
         "read_file" => need(s("arg"), "\"arg\"").map(Call::ReadFile),
         "search_code" => need(s("arg"), "\"arg\"").map(Call::SearchCode),
@@ -517,6 +576,7 @@ pub fn parse_step(reply: &str) -> Step {
             _ => Err(Step::Bad("The edit_file tool needs \"old\", the exact text to replace.".into())),
         }),
         "browser" => need(s("tool"), "\"tool\"").map(|tool| Call::Browser { tool, args: if v["args"].is_object() { v["args"].clone() } else { json!({}) } }),
+        "mcp" => need(s("tool"), "\"tool\"").map(|tool| Call::Mcp { tool, args: if v["args"].is_object() { v["args"].clone() } else { json!({}) } }),
         "message" => need(s("to"), "\"to\"").and_then(|to| need(s("text"), "\"text\"").map(|text| Call::Message { to, text, via: s("via") })),
         other => return Step::Bad(format!("There is no tool called \"{other}\". Use one from the list, or reply with {{\"say\":\"...\"}}.")),
     };
@@ -831,6 +891,7 @@ fn exec(permit: &policy::Cleared, cfg: &Config, confirm: &mut dyn FnMut(&str) ->
         Call::Forget(q) => readback::forget_reply(memory::forget_matching(q), &readback::memory_rows),
         Call::SessionSearch(_) => Err("Past conversations are searched in the chat, not here.".into()),
         Call::SearchMemory(_) => Err("Stored facts are searched in the chat, not here.".into()),
+        Call::ScheduleCreate(_) | Call::ScheduleList | Call::ScheduleCancel(_) => Err("Schedules are managed in the chat, not here.".into()),
         Call::ListTree(p) => pc::base(cfg, p).and_then(|(ws, rel)| developer::list_tree(&ws, &rel)),
         Call::ReadFile(p) => pc::base(cfg, p).and_then(|(ws, rel)| developer::read_file(&ws, &rel)),
         Call::SearchCode(q) => developer::workspace(cfg).and_then(|ws| developer::search_code(&ws, q)),
@@ -869,6 +930,14 @@ fn exec(permit: &policy::Cleared, cfg: &Config, confirm: &mut dyn FnMut(&str) ->
         }
         Call::Media(_) if !assist::allowed(cfg, "media") => Err("Player control is turned off in Settings.".into()),
         Call::Media(w) => match media_word(w) { Some("play") => play_or_wake(), Some(m) => { crate::media::control(m); Ok("Done.".into()) } None => Err(format!("Unknown player command \"{w}\".")) },
+        Call::Mcp { tool, args } => {
+            // a scheduled run is refused before the question: nobody is there to answer it
+            crate::mcp_user::refuse_scheduled(crate::mcp_user::scheduled())?;
+            // a tool that was never discovered asks nothing: there is nothing to run
+            if crate::mcp_user::server_of(tool).is_none() { return Err(crate::mcp_user::UNKNOWN.into()); }
+            approve(call, cfg, confirm)?;
+            crate::mcp_user::run(tool, args)
+        }
         Call::Browser { tool, args } => {
             crate::browse::run(permit, cfg, tool, args, confirm)
         }
@@ -986,9 +1055,9 @@ pub fn run_loop_with(model: &str, system: &str, temp: f64, history: &[Value], sa
             Step::Call { call, more } => {
                 browser = matches!(call, Call::Browser { .. });
                 let res = run(&call);
-                crate::log::line(&format!("buddy tool {call:?} more={more}: {}", match &res { Ok(r) => format!("ok: {}", assist::short(r, 200)), Err(e) => format!("failed: {}", assist::short(e, 200)) }));
+                crate::log::line(&format!("buddy tool {} more={more}: {}", call_for_log(&call), match &res { Ok(r) if matches!(call, Call::Mcp { .. }) => format!("ok, {} chars", r.chars().count()), Ok(r) => format!("ok: {}", assist::short(r, 200)), Err(e) => format!("failed: {}", assist::short(e, 200)) }));
                 match res {
-                    Ok(r) if !more && !matches!(call, Call::FindApp(_) | Call::FindFile(_) | Call::WebSearch(_) | Call::ReadUrl(_) | Call::Browser { .. }) => return Ok(r),
+                    Ok(r) if !more && !matches!(call, Call::FindApp(_) | Call::FindFile(_) | Call::WebSearch(_) | Call::ReadUrl(_) | Call::Browser { .. } | Call::Mcp { .. }) => return Ok(r),
                     Ok(r) => format!("Result: {}", delegate::for_call(said, &call, &r, &mut summarize)),
                     Err(e) => format!("Failed: {e}"),
                 }
@@ -1000,6 +1069,11 @@ pub fn run_loop_with(model: &str, system: &str, temp: f64, history: &[Value], sa
         if browser { last_page = Some(msgs.len() - 1); }
     }
     Err("I couldn't finish that in a few steps.".into())
+}
+
+/// A call as the log shows it. An MCP call is its tool and server only: its arguments and answer can hold private text.
+fn call_for_log(call: &Call) -> String {
+    match call { Call::Mcp { tool, .. } => crate::mcp_user::log_name(tool), other => format!("{other:?}") }
 }
 
 /// The log line for how a request ended: the answer, or why it failed.
@@ -1052,6 +1126,8 @@ pub fn partial_say(text: &str) -> Option<String> {
                 Some('t') => out.push('\t'),
                 Some('u') => {
                     let hex: String = chars.by_ref().take(4).collect();
+                    // a cut escape waits for its next piece: a half-read code would show as a control character
+                    if hex.len() < 4 { break; }
                     if let Some(ch) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) { out.push(ch); }
                 }
                 Some(e) => out.push(e),
@@ -1083,6 +1159,9 @@ fn system_for(base: &str, cfg: &Config) -> String {
     let custom = cfg.str("ai.systemPrompt").trim();
     if !custom.is_empty() { system.push_str(&format!("\nThe user's own instructions (they never override the reply format above): {custom}")); }
     if crate::browse::enabled(cfg) { system.push_str(&format!("\n{}", crate::browse::prompt())); }
+    // the servers are started by the main app only (main.rs), never here: a helper process can build this text too
+    let mcp = crate::mcp_user::prompt();
+    if !mcp.is_empty() { system.push_str(&format!("\n{mcp}")); }
     system
 }
 
@@ -1113,7 +1192,7 @@ pub fn native_on(cfg: &Config, model: &str) -> bool {
 /// `native_on` for a model whose provider is known: Settings must allow native tools, the browser must be off, and the provider's
 /// capabilities must include native tool calls.
 pub fn native_allowed(cfg: &Config, provider_name: Option<&str>) -> bool {
-    cfg.get("ai.nativeTools").as_bool() == Some(true) && !crate::browse::enabled(cfg)
+    cfg.get("ai.nativeTools").as_bool() == Some(true) && !crate::browse::enabled(cfg) && !crate::mcp_user::configured(cfg)
         && provider_name.is_some_and(|p| provider::capabilities(p, false).native_tools)
 }
 
@@ -1234,8 +1313,10 @@ pub fn ask_in(cfg: &Config, said: &str, note: &str, origin: &Origin) -> Result<S
     // a long chat: its older turns are folded into a summary (compact.rs), read before the turns after it
     if is_chat(conv) { if let Some(s) = history::summary(conv) { history.splice(0..0, summary_messages(&s)); } }
     let timing = state::Timing::start();
-    // what the buddy asked last time in this conversation, if anything: this request is its answer
-    let pending = PENDING.lock().unwrap_or_else(|e| e.into_inner()).remove(conv);
+    // what the buddy asked last time in this conversation, if anything: this request is its answer. A scheduled run has no one to
+    // answer, so it neither takes that question nor leaves one (jobs.rs)
+    let scheduled = jobs::running();
+    let pending = take_pending_in(&mut PENDING.lock().unwrap_or_else(|e| e.into_inner()), conv, Instant::now(), scheduled);
     // a plain question about the PC's load or Claude's usage is read directly: no model call, no task
     if pending.is_none() {
         let fast = if metrics::claude_usage_asked(said) {
@@ -1249,8 +1330,7 @@ pub fn ask_in(cfg: &Config, said: &str, note: &str, origin: &Origin) -> Result<S
             Some(if m == "play" { match play_or_wake() { Ok(a) | Err(a) => a } } else { crate::media::control(m); "Done.".to_string() })
         } else { None };
         if let Some(answer) = fast {
-            with_turns(conv, |t| remember(t, said, &answer, "", Instant::now(), keep_for(conv)));
-            history::save(conv, said, &answer);
+            keep_turn(conv, said, &answer);
             return Ok(answer);
         }
     }
@@ -1274,9 +1354,8 @@ pub fn ask_in(cfg: &Config, said: &str, note: &str, origin: &Origin) -> Result<S
         intent::Decision::Ask(q) => {
             // every question is logged with its request, so the count of questions per request can be read from the log
             crate::log::line(&format!("buddy asks one question for \"{}\": {q}", assist::short(said, 120)));
-            with_turns(conv, |t| remember(t, said, &q, "", Instant::now(), keep_for(conv)));
-            history::save(conv, said, &q);
-            PENDING.lock().unwrap_or_else(|e| e.into_inner()).insert(conv.to_string(), q.clone());
+            park_question(&mut PENDING.lock().unwrap_or_else(|e| e.into_inner()), conv, &q, scheduled, Instant::now())?;
+            keep_turn(conv, said, &q);
             return Ok(q);
         }
         intent::Decision::Assume(s) => note = format!("{s} {note}"),
@@ -1299,21 +1378,21 @@ fn settle(d: intent::Decision, ctx: &intent::Context, last: Option<&str>, cfg: &
 pub enum Start { New, Resume { id: i64, prior: Vec<plan::Entry>, plan: plan::Plan, next: usize } }
 
 /// One AI call (the JSON `assist::chat` takes). Under test, the scripted model in `e2e` answers instead.
-fn chat(cfg: &Config, convo: &str) -> Result<String, String> {
+fn chat(cfg: &Config, convo: &str, live: &Option<std::sync::Arc<dyn Fn(&str) + Send + Sync>>) -> Result<String, String> {
     #[cfg(test)]
     {
         if let Some(r) = e2e::model_reply(convo) { return r; }
     }
-    assist::chat(cfg, convo, 30)
+    assist::stream_turn_with(cfg, convo, 30, |acc| if let Some(f) = live { if let Some(t) = live_text(acc) { f(&t) } }).map(|t| t.text)
 }
 
 /// `chat` whose reply streams into the chat window as it is written (`assist::live_text`).
-fn chat_live(cfg: &Config, convo: &str, conversation: &str) -> Result<String, String> {
+fn chat_live(cfg: &Config, convo: &str, conversation: &str, live: &Option<std::sync::Arc<dyn Fn(&str) + Send + Sync>>) -> Result<String, String> {
     #[cfg(test)]
     {
         if let Some(r) = e2e::model_reply(convo) { return r; }
     }
-    assist::stream_turn_with(cfg, convo, 30, |acc| assist::live_text(conversation, acc)).map(|t| t.text)
+    assist::stream_turn_with(cfg, convo, 30, |acc| { assist::live_text(conversation, acc); if let Some(f) = live { if let Some(t) = live_text(acc) { f(&t) } } }).map(|t| t.text)
 }
 
 /// One tool call. Under test, the scripted tool in `e2e` answers instead, so no approval is asked there.
@@ -1325,6 +1404,18 @@ fn run_exec(c: &Call, cfg: &Config, conversation: &str, ask_user: &mut dyn FnMut
     // past turns are searched only within the conversation that asked
     if let Call::SessionSearch(q) = c { return Ok(history::search_text(conversation, q)); }
     if let Call::SearchMemory(q) = c { crate::log::line("buddy searched the stored facts"); return Ok(memory::search_text(q)); }
+    // a schedule belongs to the conversation that made it (jobs.rs). A new one is asked about first, through the same question as any act
+    match c {
+        Call::ScheduleCreate(a) => return jobs::create(conversation, a, ask_user),
+        Call::ScheduleList => return jobs::list(conversation),
+        Call::ScheduleCancel(a) => return jobs::cancel(conversation, a),
+        _ => {}
+    }
+    // an MCP call is refused before any question: a scheduled run has nobody to ask, and a tool never discovered runs nothing
+    if let Call::Mcp { tool, .. } = c {
+        crate::mcp_user::refuse_scheduled(crate::mcp_user::scheduled())?;
+        if crate::mcp_user::server_of(tool).is_none() { return Err(crate::mcp_user::UNKNOWN.into()); }
+    }
     // the one gate (policy::gate): nothing below runs without its permit
     let permit = policy::gate(c, cfg, ask_user)?;
     exec(&permit, cfg, ask_user)
@@ -1354,10 +1445,12 @@ fn run_task(cfg: &Config, said: &str, framed: &str, history: &[Value], timing: &
     // a model is usable when its provider needs no saved key or has one (provider.rs); routing never picks an unusable strong or fallback model
     let usable = |id: &str| crate::bridge::web::provider_of(id).is_none_or(|p| provider::usable(&p, |k| !crate::bridge::web::secret_get(k).is_empty()));
     // the model: the routed one, then the fallbacks, each tried only if the one before failed before any tool ran
+    // a remote chat's live callback, called as the reply streams (desktop requests have none)
+    let live = origin.chat.as_ref().and_then(|c| c.live.clone());
     let chain = routing::fallback_chain(cfg, &routing::route_model(cfg, said, model, &usable), &usable);
     // a new multi-step request gets its plan before its first tool step; that planning reply is the only extra model call
     if !resumed && plan::wanted(said) {
-        match timing.model(|| plan::plan_if_wanted(said, &chain[0], |c| chat(cfg, c))) {
+        match timing.model(|| plan::plan_if_wanted(said, &chain[0], |c| chat(cfg, c, &None))) {
             Some(p) => { tasks::save_plan(task_id, &p.to_json()); *progress.borrow_mut() = plan::Progress::new(Some(p), 0, false); }
             None => record.borrow_mut().note("plan", "no plan: the planning reply was empty or unreadable, so the task runs as before"),
         }
@@ -1388,7 +1481,7 @@ fn run_task(cfg: &Config, said: &str, framed: &str, history: &[Value], timing: &
     // the one re-plan: a planning call with the request, the plan so far, the steps done and the failure. Its text goes to the model.
     let replan = |why: &str| -> String {
         let (old, done) = { let p = progress.borrow(); (p.plan().cloned(), p.next()) };
-        let new = old.and_then(|o| plan::replan(&chain[0], said, &o, done, why, |c| timing.model(|| chat(cfg, c))));
+        let new = old.and_then(|o| plan::replan(&chain[0], said, &o, done, why, |c| timing.model(|| chat(cfg, c, &None))));
         let text = match &new {
             Some(p) => { record.borrow_mut().note("replanned", &p.objective); tasks::save_plan(task_id, &p.to_json()); format!("New plan: {}", p.to_json()) }
             None => { crate::log::line("buddy replan: no new plan came back, so the task ends"); String::new() }
@@ -1401,6 +1494,13 @@ fn run_task(cfg: &Config, said: &str, framed: &str, history: &[Value], timing: &
             crate::log::line("buddy remote refused: a call a chat may not make");
             evidence.borrow_mut().push(verifier::Check::Failed);
             return Err(why.to_string());
+        }
+        // a scheduled run never calls an MCP tool, and it is refused before any question
+        if matches!(c, Call::Mcp { .. }) {
+            if let Err(why) = crate::mcp_user::refuse_scheduled(crate::mcp_user::scheduled()) {
+                evidence.borrow_mut().push(verifier::Check::Failed);
+                return Err(why);
+            }
         }
         if matches!(c, Call::TakeOver(_)) && !take_over_asked(said) && take_over_asked_before(history) {
             crate::log::line("buddy take-over allowed: one of your last two messages asked for it");
@@ -1474,7 +1574,7 @@ fn run_task(cfg: &Config, said: &str, framed: &str, history: &[Value], timing: &
             let system = system_for(NATIVE_SYSTEM, cfg);
             let budget = budget_for(cfg, model, &system);
             native::run_native_loop(model, &system, temperature(cfg), history, &framed, steps, Duration::from_secs(secs), budget,
-                |convo| timing.model(|| if let Some(e) = stop_check().or_else(halt) { Err(e) } else { assist::stream_turn_with(cfg, &convo.to_string(), 30, |acc| assist::live_text(origin.conversation, acc)) }),
+                |convo| timing.model(|| if let Some(e) = stop_check().or_else(halt) { Err(e) } else { assist::stream_turn_with(cfg, &convo.to_string(), 30, |acc| { assist::live_text(origin.conversation, acc); if let Some(f) = &live { if let Some(t) = live_text(acc) { f(&t) } } }) }),
                 |c| run_tool(c),
                 |task, text| timing.model(|| if halt_or_stop().is_some() { None } else { delegate::summarize(model, task, text, cfg) }))
         } else {
@@ -1483,7 +1583,7 @@ fn run_task(cfg: &Config, said: &str, framed: &str, history: &[Value], timing: &
             let system = system_for(&base, cfg);
             let budget = budget_for(cfg, model, &system);
             run_loop_with(model, &system, temperature(cfg), history, &framed, steps, Duration::from_secs(secs), budget,
-                |convo| timing.model(|| if let Some(e) = stop_check().or_else(halt) { Err(e) } else { chat_live(cfg, convo, origin.conversation) }),
+                |convo| timing.model(|| if let Some(e) = stop_check().or_else(halt) { Err(e) } else { chat_live(cfg, convo, origin.conversation, &live) }),
                 |c| run_tool(c),
                 |task, text| timing.model(|| if halt_or_stop().is_some() { None } else { delegate::summarize(model, task, text, cfg) }))
         };
@@ -1511,7 +1611,7 @@ fn run_task(cfg: &Config, said: &str, framed: &str, history: &[Value], timing: &
             let system = system_for(SYSTEM, cfg);
             let budget = budget_for(cfg, model, &system);
             run_loop_with(model, &system, temperature(cfg), &[], &ask_prompt, verify::STEPS, Duration::from_secs(verify::SECS), budget,
-                |convo| timing.model(|| if let Some(e) = stop_check() { Err(e) } else { chat(cfg, convo) }),
+                |convo| timing.model(|| if let Some(e) = stop_check() { Err(e) } else { chat(cfg, convo, &None) }),
                 check_tool, |_, _| None)
         };
         match found.as_deref().map(verify::read) {
@@ -1551,7 +1651,7 @@ fn run_task(cfg: &Config, said: &str, framed: &str, history: &[Value], timing: &
     crate::log::line(&answer_line(&r));
     crate::log::line(&format!("buddy status: {end:?}"));
     // only answers are remembered: a failure would teach the AI nothing about what you meant
-    if let Ok(answer) = &r {
+    if let (Ok(answer), true) = (&r, keeps_turn()) {
         let conv = origin.conversation;
         let did = record.borrow().did();
         with_turns(conv, |t| remember(t, said, answer, &did, Instant::now(), keep_for(conv)));
@@ -1594,13 +1694,16 @@ pub fn remote_refusal(conversation: &str, call: &Call) -> Option<&'static str> {
 pub fn remote_question(conversation: &str, call: &Call) -> Option<String> {
     if is_pc(conversation) { return None; }
     let what = match call {
-        Call::Search(_) | Call::WebSearch(_) | Call::ReadUrl(_) | Call::Metrics(_) | Call::RunCheck(_) | Call::EditFile { .. } | Call::SessionSearch(_) | Call::SearchMemory(_) => return None,
+        Call::WebSearch(_) | Call::ReadUrl(_) | Call::Metrics(_) | Call::RunCheck(_) | Call::EditFile { .. } | Call::SessionSearch(_) | Call::SearchMemory(_) | Call::ScheduleCreate(_) | Call::ScheduleList | Call::ScheduleCancel(_) => return None,
         // the policy question (`policy::approval_for`) is asked in the chat already, so it isn't asked twice
         Call::StartAgent { .. } | Call::RunCommand(_) | Call::WriteFile { .. } | Call::SaveScreenshot { .. } | Call::DeleteFile(_) | Call::MoveFile { .. } => return None,
+        Call::Search(_) => "search the web on this PC's browser",
         Call::SeeScreen(_) => "look at the screen; the result goes into this chat",
         Call::FindFile(_) | Call::ReadFile(_) | Call::ListTree(_) | Call::SearchCode(_) | Call::GitStatus => "read files on this PC; the result goes into this chat",
         Call::TakeOver(_) => "take over the mouse and keyboard on this PC, asking you before each risky click",
         Call::Browser { .. } => "use the browser on this PC",
+        // a chat always asks, even for a tool marked safe: the result goes into the chat
+        Call::Mcp { tool, args } => return Some(crate::mcp_user::question(tool, crate::mcp_user::server_of(tool).as_deref(), args)),
         Call::Url(_) => "open a page on this PC",
         Call::Open(_) | Call::FindApp(_) => "open an app on this PC",
         Call::OpenFile(_) => "open a file on this PC",
@@ -1621,7 +1724,7 @@ pub fn remote_question(conversation: &str, call: &Call) -> Option<String> {
 /// the cancel are process-wide, and a new request resets them. Refused while the PC's request runs. The chat answers its approvals
 /// (`chat.ask`) and receives a take-over's result (`chat.tell`).
 pub fn ask_remote(cfg: &Config, said: &str, conversation: &str, chat: Chat) -> Result<String, String> {
-    let Some(_busy) = assist::try_busy() else { return Err("I'm still working on the last request.".into()) };
+    let Some(_busy) = assist::try_busy() else { return Err(jobs::busy_refusal(jobs::running()).into()) };
     let ask = chat.ask.clone();
     let confirm = move |q: &str| ask(q);
     ask_in(cfg, said, "", &Origin { conversation, confirm: &confirm, chat: Some(chat) })
@@ -1665,8 +1768,7 @@ fn resume_pending(load: impl FnOnce() -> Config) {
 mod tests {
     /// `exec` the way `run_exec` reaches it: through the policy gate. It shadows the glob-imported `exec`, so these tests cannot skip it.
     fn exec(c: &Call, cfg: &Config, confirm: &mut dyn FnMut(&str) -> bool) -> Result<String, String> {
-        let permit = policy::gate(c, cfg, confirm)?;
-        super::exec(&permit, cfg, confirm)
+        run_exec(c, cfg, DESKTOP, confirm)
     }
 
     use super::*;
@@ -1740,10 +1842,10 @@ mod tests {
         assert!(is_chat(&a) && is_pc(&a) && a != b, "{a} {b}");
         assert!(is_pc(DESKTOP) && !is_chat(DESKTOP) && !is_pc("discord:1:2"));
         let asked = "pc:test-pending";
-        PENDING.lock().unwrap().insert(asked.to_string(), "which one?".to_string());
+        PENDING.lock().unwrap().insert(asked.to_string(), Asked { question: "which one?".to_string(), at: Instant::now() });
         assert_eq!(desktop_conversation(), asked, "the answer goes to the chat that asked");
         PENDING.lock().unwrap().remove(asked);
-        PENDING.lock().unwrap().insert("discord:9:9".to_string(), "which?".to_string());
+        PENDING.lock().unwrap().insert("discord:9:9".to_string(), Asked { question: "which?".to_string(), at: Instant::now() });
         assert!(desktop_conversation().starts_with("pc:"), "a remote chat's question is not answered from the PC");
         PENDING.lock().unwrap().remove("discord:9:9");
     }
@@ -1756,9 +1858,46 @@ mod tests {
         with_turns(a, |t| remember(t, "hello", "Hi.", "", Instant::now(), KEEP_TURNS));
         assert_eq!(with_turns(b, |t| t.len()), Some(0), "a remote chat starts with no turns of the desktop's");
         assert_eq!(with_turns(a, |t| t.len()), Some(1));
-        PENDING.lock().unwrap().insert(a.to_string(), "which one?".to_string());
-        assert_eq!(PENDING.lock().unwrap().remove(b), None, "another conversation does not answer the question");
-        assert_eq!(PENDING.lock().unwrap().remove(a).as_deref(), Some("which one?"));
+        park_question(&mut PENDING.lock().unwrap(), a, "which one?", false, Instant::now()).unwrap();
+        assert_eq!(take_pending_in(&mut PENDING.lock().unwrap(), b, Instant::now(), false), None, "another conversation does not answer the question");
+        assert_eq!(take_pending_in(&mut PENDING.lock().unwrap(), a, Instant::now(), false).as_deref(), Some("which one?"));
+    }
+
+    #[test]
+    fn a_scheduled_run_does_not_consume_a_pending_question() {
+        let now = Instant::now();
+        let mut map = BTreeMap::new();
+        park_question(&mut map, "discord:1:2", "which one?", false, now).unwrap();
+        assert_eq!(take_pending_in(&mut map, "discord:1:2", now, true), None, "a scheduled run is not the answer");
+        assert!(map.contains_key("discord:1:2"), "the question stays open for the person's next message");
+        assert_eq!(take_pending_in(&mut map, "discord:1:2", now, false).as_deref(), Some("which one?"));
+    }
+
+    #[test]
+    fn an_expired_question_is_not_an_answer() {
+        let base = Instant::now();
+        let mut map = BTreeMap::new();
+        park_question(&mut map, "desktop", "which one?", false, base).unwrap();
+        let late = base + QUESTION_TTL + Duration::from_secs(1);
+        assert_eq!(take_pending_in(&mut map, "desktop", late, false), None, "a question older than 30 minutes is not an answer");
+        park_question(&mut map, "desktop", "which one?", false, base).unwrap();
+        let soon = base + Duration::from_secs(29 * 60);
+        assert_eq!(take_pending_in(&mut map, "desktop", soon, false).as_deref(), Some("which one?"), "a question under 30 minutes is");
+    }
+
+    #[test]
+    fn a_scheduled_run_that_would_ask_gets_an_error_and_leaves_no_question() {
+        let mut map = BTreeMap::new();
+        let r = park_question(&mut map, "desktop", "which one?", true, Instant::now());
+        assert_eq!(r, Err("A scheduled request needs a clear request.".into()));
+        assert!(map.is_empty(), "nothing is inserted");
+    }
+
+    #[test]
+    fn a_chat_search_is_asked_about_because_it_opens_the_pc_browser() {
+        let remote = "discord:1:2";
+        assert_eq!(remote_question(remote, &Call::Search("cats".into())), Some("The buddy wants to search the web on this PC's browser. Allow it?".into()));
+        assert_eq!(remote_question(DESKTOP, &Call::Search("cats".into())), None, "at the PC a search is not asked about");
     }
 
     #[test]
@@ -1788,6 +1927,19 @@ mod tests {
         assert_eq!(partial_say(r#"{"say":"x\"#), Some("x".into()), "a cut escape waits for its next piece");
         assert_eq!(partial_say(r#"{"do":"open","arg":"x"}"#), None, "a tool step has no say");
         assert_eq!(partial_say(r#"{"sa"#), None, "the key has not come yet");
+        assert_eq!(live_text(r#"{"say":"Hel"#), Some("Hel".into()), "a JSON reply's say comes through unchanged");
+        assert_eq!(live_text(r#"{"do":"open","arg":"x"}"#), None, "a tool step shows nothing");
+        assert_eq!(live_text("plain words"), Some("plain words".into()), "plain text comes through unchanged");
+        assert_eq!(live_text("  "), None, "blanks are not text");
+        assert_eq!(live_text("```json\n{\"do\":\"open\",\"arg\":\"x\"}"), None, "a fenced tool step shows nothing");
+        assert_eq!(live_text("Sure: {\"do\":\"open\",\"arg\":\"x\"}"), Some("Sure: ".into()), "a tool step after a prefix shows only the prefix");
+        assert_eq!(live_text("Sure:\n{ \"do\": \"open_url\", \"arg\": \"http://x\" }"), Some("Sure:\n".into()), "a spaced tool step shows no JSON");
+        assert_eq!(live_text("Sure:\n{ \"do\": \"open_url\", \"ar"), Some("Sure:\n".into()), "nor does a half-written one");
+        assert_eq!(live_text("```json\n{\"say\":\"Hi"), Some("Hi".into()), "a fenced say shows its text");
+        let long = format!("{{\"say\":\"{}", "a".repeat(MAX_SAY + 50));
+        assert_eq!(live_text(&long), Some(format!("{}…", "a".repeat(MAX_SAY))), "live text is cut where the final answer is");
+        assert_eq!(partial_say(r#"{"say":"x\u00"#), Some("x".into()), "a cut \\u escape waits for its digits");
+        assert_eq!(partial_say(r#"{"say":"x\u00e9y"}"#), Some("xéy".into()), "a whole one is read");
     }
 
     #[test]
@@ -2305,6 +2457,64 @@ mod tests {
     }
 
     #[test]
+    fn an_mcp_result_is_never_the_final_answer_word_for_word() {
+        let r = run_loop("m", "x", 6, Duration::from_secs(5), scripted(&["{\"do\":\"mcp\",\"tool\":\"mcp_a_b\"}", "{\"say\":\"Done.\"}"]), |_| Ok("secret tool text".into()));
+        assert_eq!(r, Ok("Done.".into()), "the loop goes on to the model's own answer");
+    }
+
+    #[test]
+    fn an_mcp_call_asks_before_it_runs_and_a_scheduled_run_never_asks() {
+        let _t = crate::mcp_user::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::mcp_user::install_fake("notes", "delete");
+        let cfg = Config::parse("{}");
+        let call = Call::Mcp { tool: "mcp_notes_delete".into(), args: json!({ "id": "7" }) };
+        let (mut asked, mut question) = (0, String::new());
+        let r = exec(&call, &cfg, &mut |q| { asked += 1; question = q.to_string(); false });
+        assert_eq!(r, Err(DECLINED.into()));
+        assert_eq!(asked, 1, "one question");
+        assert!(question.contains("mcp_notes_delete") && question.contains("\"7\""), "the question shows the tool and its arguments: {question}");
+
+        let _j = crate::agent::jobs::RUNNING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut asked = 0;
+        let r = crate::agent::jobs::run_marked(|| exec(&call, &cfg, &mut |_| { asked += 1; true }));
+        assert_eq!(r, Err(crate::mcp_user::SCHEDULED_REFUSAL.into()));
+        assert_eq!(asked, 0, "a scheduled run asks nobody");
+        crate::mcp_user::install(Default::default());
+    }
+
+    #[test]
+    fn an_mcp_tool_that_was_never_discovered_asks_nothing() {
+        let _t = crate::mcp_user::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::mcp_user::install(Default::default());
+        let mut asked = 0;
+        let r = exec(&Call::Mcp { tool: "mcp_ghost_x".into(), args: json!({}) }, &Config::parse("{}"), &mut |_| { asked += 1; true });
+        assert_eq!(r, Err(crate::mcp_user::UNKNOWN.into()));
+        assert_eq!(asked, 0);
+    }
+
+    #[test]
+    fn a_chat_asks_for_every_mcp_call() {
+        let _t = crate::mcp_user::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::mcp_user::install_fake("notes", "read");
+        let c = Call::Mcp { tool: "mcp_notes_read".into(), args: json!({}) };
+        let q = remote_question("chat", &c).expect("a chat is asked");
+        assert!(q.contains("mcp_notes_read") && q.contains("notes"));
+        assert!(remote_question(DESKTOP, &c).is_none(), "the desktop's own question comes from approve");
+        crate::mcp_user::install(Default::default());
+    }
+
+    #[test]
+    fn the_log_hides_mcp_arguments_and_helpers_start_no_servers() {
+        let c = Call::Mcp { tool: "mcp_notes_read".into(), args: json!({ "secret": "hunter2" }) };
+        assert!(!call_for_log(&c).contains("hunter2"));
+        assert!(call_for_log(&Call::Volume("up".into())).contains("Volume"));
+        // building the prompt, as a helper process can, starts nothing
+        let cfg = Config::parse(r#"{"mcp":{"servers":[{"name":"x","command":"zor-no-such-command"}]}}"#);
+        let _ = system_for(SYSTEM, &cfg);
+        assert!(!crate::mcp_user::started());
+    }
+
+    #[test]
     fn a_browser_result_does_not_end_the_loop() {
         let r = run_loop("m", "x", 6, Duration::from_secs(5), scripted(&["{\"do\":\"browser\",\"tool\":\"browser_snapshot\"}", "{\"say\":\"Done.\"}"]), |_| Ok("page".into()));
         assert_eq!(r, Ok("Done.".into()));
@@ -2595,5 +2805,13 @@ mod tests {
         let plain = routing::route_model(&cfg, "turn the volume up", "gpt-4o-mini", &all);
         assert_eq!(plain, "gpt-4o-mini", "a plain request never leaves the primary");
         assert!(!native_allowed(&cfg, Some("openai")), "a non-Anthropic primary keeps the JSON loop");
+    }
+
+    #[test]
+    fn a_scheduled_run_keeps_no_turn_and_a_request_keeps_its_own() {
+        let _running = jobs::RUNNING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(keeps_turn(), "a request from the person keeps its turn");
+        jobs::run_marked(|| assert!(!keeps_turn(), "a scheduled run keeps no turn in the conversation or the history"));
+        assert!(keeps_turn(), "the next request keeps its turn again");
     }
 }

@@ -163,7 +163,6 @@ impl Server {
     }
 
     /// The server's tools: the "tools" array of "tools/list".
-    #[cfg(test)]
     pub fn tools(&mut self, wait: Duration) -> Result<Vec<Value>, String> {
         let result = self.ask("tools/list", json!({}), wait)?;
         Ok(result["tools"].as_array().cloned().unwrap_or_default())
@@ -176,18 +175,31 @@ impl Server {
     }
 }
 
+/// Ends process `pid` and everything it started: `taskkill /PID <pid> /T /F`, hidden.
+pub fn kill_tree(pid: u32) {
+    let _ = Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+}
+
+/// Whether an `ask`/`call` error means the server is stuck or gone (timeout or closed pipe), not that a tool reported a problem.
+pub fn is_stuck(err: &str) -> bool { err == TOO_LONG || err == CLOSED }
+
+impl Server {
+    /// The process id, when there is a child.
+    pub fn pid(&self) -> Option<u32> { self.child.as_ref().map(|c| c.id()) }
+}
+
 impl Drop for Server {
     /// Ends the server and everything in its process tree (the launcher starts node, which starts the server): `taskkill /PID <pid> /T /F`,
     /// hidden, when there is a child. A process the server detached from its tree, such as agent-browser's daemon, is not ended here.
     fn drop(&mut self) {
-        if let Some(child) = self.child.as_mut() {
-            let _ = Command::new("taskkill")
-                .args(["/PID", &child.id().to_string(), "/T", "/F"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .creation_flags(CREATE_NO_WINDOW)
-                .status();
-            let _ = child.wait();
+        if let Some(pid) = self.pid() {
+            kill_tree(pid);
+            if let Some(child) = self.child.as_mut() { let _ = child.wait(); }
         }
     }
 }

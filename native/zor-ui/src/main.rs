@@ -45,6 +45,7 @@ mod messaging;
 mod lyrics;
 mod media;
 mod mcp;
+mod mcp_user;
 mod menu;
 mod overview;
 mod pack;
@@ -163,6 +164,8 @@ fn main() {
                 if result.is_ok() { voice::refresh_providers(); }
             });
         }
+        // only the main app starts the servers: helper processes (voice, scripts, updates) return above
+        mcp_user::start_background(&conf::Config::load());
         bridge::update::spawn();
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {

@@ -262,6 +262,7 @@ impl Settings {
         let area = hub::get(SIZE_KEY).and_then(|s| parse_size(&s)).unwrap_or(area);
         let env = std::env::var("ZORUI_RENDER_PAGE").ok();
         let page = env.as_deref().and_then(|e| registry::index_of_key(e)).unwrap_or_else(|| page_from_key(hub::get(PAGE_KEY).as_deref()));
+        crate::agent::jobs::changed();
         let mut s = Settings {
             area, page, scroll: Scroll::default(), content_h: 0.0, view_h: 0.0, nav_scroll: Scroll::default(), nav_h: 0.0, nav_view: 0.0, nav_n: 0,
             nav_collapsed: false, page_scrolls: HashMap::new(), inbox: Inbox::default(), cfgc: Config::parse(""),
@@ -287,6 +288,8 @@ impl Settings {
     fn set_page(&mut self, i: usize) {
         if self.page != i {
             self.keyboard.remember(self.page);
+            // the scheduled jobs are read again when a page opens: the scheduler and the AI change them while Settings is open
+            crate::agent::jobs::changed();
             self.page_scrolls.insert(self.page, self.scroll.y);
             self.page = i;
             self.keyboard.restore(i);
@@ -1169,6 +1172,15 @@ impl Settings {
             "forget-memory" => {
                 if let Err(e) = arg.parse::<i64>().map_err(|e| e.to_string()).and_then(crate::agent::memory::forget_id) { crate::log::line(&format!("could not forget a memory: {e}")); }
             }
+            // the owner's Settings list acts on any conversation; each write clears the cached list, so the next frame reads it again
+            "job-pause" | "job-resume" | "job-cancel" => {
+                // the argument is "id:created": a stale row whose id was reused matches nothing and the list is read again
+                match if name == "job-cancel" { crate::agent::jobs::cancel_any(&arg) } else { crate::agent::jobs::set_paused(&arg, name == "job-pause") } {
+                    Ok(true) => {}
+                    Ok(false) => self.toast("That job has changed. The list is up to date now"),
+                    Err(e) => self.toast(&e),
+                }
+            }
             "del-agent" => {
                 let mut cur = self.get(cx, "customAgents").as_array().cloned().unwrap_or_default();
                 cur.retain(|a| a["name"] != arg.as_str());
@@ -1200,7 +1212,17 @@ impl Settings {
             "discord-pair" => { crate::messaging::pairing::new_code(std::time::Instant::now()); }
             // the account stops reaching the buddy from its next message
             "discord-revoke" => {
-                if let Ok(id) = arg.parse::<u64>() { crate::messaging::pairing::unpair(crate::messaging::DISCORD, id); }
+                if let Ok(id) = arg.parse::<u64>() {
+                    if !crate::messaging::pairing::unpair(crate::messaging::DISCORD, id) {
+                        // the file did not save, so the account is still paired: say so, do not show it as removed
+                        crate::log::line("discord: could not save the removal of a paired account");
+                        #[cfg(feature = "discord")]
+                        crate::messaging::discord::set_status("could not remove the account: the pairing file could not be saved");
+                    } else if let Err(e) = crate::agent::jobs::forget_discord_account(id) {
+                        // its scheduled jobs would run for an account that is no longer paired, so they go with it
+                        crate::log::line(&format!("discord: {e}"));
+                    }
+                }
             }
             "save-key" => {
                 let Some(f) = self.fields.get_mut(&format!("key-{arg}")) else { return };

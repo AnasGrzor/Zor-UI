@@ -103,6 +103,12 @@ serenity = { version = "0.12.5", default-features = false, features = ["client",
 [features]
 discord = ["dep:serenity"]
 
+[profile.dev]
+opt-level = 0
+debug = 0
+incremental = true
+lto = "off"
+
 [profile.release]
 lto = true
 panic = "abort"

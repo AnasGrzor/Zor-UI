@@ -549,14 +549,14 @@ fn add_hooks(path: &Path, cmd: &str, events: &[&str], status: bool, timeout: u32
     Ok(changed)
 }
 
-/// Backs the file up, then writes `data` to it.
+/// Backs the file up, then writes `data` to it through a temp file (save_json), so a crash never leaves half a file.
 fn save(path: &Path, data: &Value) -> Result<(), String> {
     if path.is_file() {
         let bak = path.with_file_name(format!("{}.bak-{}", path.file_name().unwrap_or_default().to_string_lossy(), now_s() as u64));
         std::fs::copy(path, bak).map_err(|e| e.to_string())?;
     }
-    if let Some(d) = path.parent() { std::fs::create_dir_all(d).map_err(|e| e.to_string())?; }
-    std::fs::write(path, serde_json::to_string_pretty(data).unwrap_or_default()).map_err(|e| e.to_string())
+    if !save_json(path, data) { return Err(format!("can't write {}", path.display())); }
+    Ok(())
 }
 
 /// Adds one hook per event to a flat hooks file, Cursor's layout: {"version": 1, "hooks": {event: [{"command": ...}]}}.

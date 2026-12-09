@@ -7,6 +7,13 @@
         ]
       }
     ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          { "type": "command", "command": "node \"$CLAUDE_PROJECT_DIR/.codex/dev-build-hook.js\"", "timeout": 600, "statusMessage": "Building Zor UI (dev)" }
+        ]
+      }
+    ],
     "PostToolUse": [
       {
         "matcher": "Bash|PowerShell|Read",
@@ -18,7 +25,8 @@
     "Stop": [
       {
         "hooks": [
-          { "type": "command", "command": "node \"$CLAUDE_PROJECT_DIR/.claude/verify-gate.js\" stop", "timeout": 30 }
+          { "type": "command", "command": "node \"$CLAUDE_PROJECT_DIR/.claude/verify-gate.js\" stop", "timeout": 30 },
+          { "type": "command", "command": "node \"$CLAUDE_PROJECT_DIR/.codex/dev-build-hook.js\"", "timeout": 600, "statusMessage": "Building Zor UI (dev)" }
         ]
       }
     ]

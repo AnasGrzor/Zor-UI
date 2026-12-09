@@ -850,7 +850,7 @@ fn convo_at(model: &str, system: &str, history: &[(String, String)], said: &str,
 /// Screen questions asked within `FOLLOW_S` of the one before go out with the last `FOLLOW_MAX` questions and answers, so
 /// "and then?" or "the other one" make sense. Text only: the old pictures and control numbers would mislead next to new ones.
 const FOLLOW_S: u64 = 120;
-const FOLLOW_MAX: usize = 3;
+const FOLLOW_MAX: usize = 6;
 /// Recent screen questions: when, what you asked, what the buddy answered (with what it pointed at).
 static LOOKS: Mutex<Vec<(std::time::Instant, String, String)>> = Mutex::new(Vec::new());
 
@@ -901,36 +901,82 @@ fn spot(caps: &[screen::Cap], els: &[crate::drive::El], p: &screen::Point) -> Op
     }
 }
 
+/// The line that tells the model which app is in front, so "where is this stored" is answered for that app and not in general.
+/// Empty when the front window is one of ours (the chat, the island) or has neither a title nor a program name.
+pub fn front_window_line(title: &str, exe: Option<&str>, own_exe: &str) -> String {
+    let exe = exe.map(str::trim).filter(|e| !e.is_empty());
+    if exe.is_some_and(|e| e.eq_ignore_ascii_case(own_exe)) { return String::new(); }
+    let title = short(title.trim(), 80);
+    match (title.is_empty(), exe) {
+        (true, None) => String::new(),
+        (true, Some(e)) => format!("\n\nThe app in front is {e}."),
+        (false, None) => format!("\n\nThe window in front is \"{title}\"."),
+        (false, Some(e)) => format!("\n\nThe window in front is \"{title}\" ({e})."),
+    }
+}
+
+/// How a model's point reads in the log: a control number or a picture pixel, its label, and its screen.
+fn point_desc(p: &screen::Point) -> String {
+    let at = match p.el { Some(n) => format!("control #{n}"), None => format!("{},{} in the picture", p.x, p.y) };
+    let on = p.screen.map(|s| format!(" on screen {s}")).unwrap_or_default();
+    format!("{at} \"{}\"{on}", p.label)
+}
+
 /// Answers a question about the screen: looks at every monitor and the controls of the window in front, asks the model,
 /// outlines the control it names and sends the buddy there.
 fn screen_help(cfg: &Config, said: &str) -> Result<String, String> {
+    let fail = |e: String| { crate::log::line(&format!("screen help: failed: {e}")); e };
     let model = screen_model(cfg);
     // checked first, so nothing is captured or sent for a model that can't use it
-    if !crate::bridge::model_can_see(&model) { return Err("This model can't see images. Pick another one under Settings, Voice.".into()); }
-    let caps = screen::capture_all().map_err(|e| short(&e, 110))?;
+    if !crate::bridge::model_can_see(&model) { return Err(fail(format!("{model} can't see images. Pick another one under Settings, Voice."))); }
+    let caps = screen::capture_all().map_err(|e| fail(short(&e, 110)))?;
     let t = std::time::Instant::now();
     let els = crate::drive::tidy_elements(crate::drive::walk_front_window());
-    crate::log::line(&format!("screen help: {} controls in {} ms", els.len(), t.elapsed().as_millis()));
-    let asked = format!("{said}{}", screen_elements(&caps, &els));
-    let reply = chat(cfg, &screen_convo(cfg, &model, &recent_looks(), &asked, &caps), 60).map_err(|e| short(&e, 110))?;
-    if reply.trim().is_empty() { return Err("I got no answer from the AI.".into()); }
+    let own = std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_default();
+    let (title, app) = (crate::drive::front_title(), crate::drive::front_app());
+    let front = front_window_line(&title, app.as_deref(), &own);
+    crate::log::line(&format!("screen help: asked \"{}\" with {model}: {} screen(s), {} controls in {} ms, front app {}",
+        short(said, 80), caps.len(), els.len(), t.elapsed().as_millis(), if front.is_empty() { "left out (ours or unnamed)".into() } else { format!("{} \"{}\"", app.as_deref().unwrap_or("?"), short(title.trim(), 60)) }));
+    let asked = format!("{said}{front}{}", screen_elements(&caps, &els));
+    let t = std::time::Instant::now();
+    let reply = chat(cfg, &screen_convo(cfg, &model, &recent_looks(), &asked, &caps), 60).map_err(|e| fail(short(&e, 110)))?;
+    if reply.trim().is_empty() { return Err(fail("I got no answer from the AI.".into())); }
     let (spoken, point) = screen::parse_point(&reply);
     let (spoken, more, done) = screen::cut_marks(&spoken);
+    crate::log::line(&format!("screen help: answered in {} ms: \"{}\", points at {}{}{}", t.elapsed().as_millis(), short(&spoken, 120),
+        point.as_ref().map_or("nothing".into(), point_desc), if more { ", more steps follow" } else { "" }, if done { ", last step" } else { "" }));
     let pointed = point.as_ref().filter(|p| !p.label.is_empty()).map(|p| format!(" (I pointed at: {})", p.label)).unwrap_or_default();
     remember_look(said, &format!("{spoken}{pointed}"));
     let step = walk_step(STEPPING.swap(false, Ordering::SeqCst), said);
     let mut said = if spoken.is_empty() { "Here.".to_string() } else { short(&spoken, 160) }; // the bubble is small
-    if let Some(p) = &point {
-        if let Some(((x, y), rect)) = spot(&caps, &els, p) {
-            // a listed control has its own box; for a pixel, UI Automation is asked what is there
-            let walk = keep_walking(more, done, GOAL.lock().is_ok_and(|g| screen::how_to(&g)), step);
-            let hold = if walk { WALK_WAIT_S as f32 } else { crate::highlight::HOLD_S }; // a step stays up until it is clicked
-            let boxed = match rect { Some(r) => Some(r).filter(|r| crate::highlight::show_fit(*r, (x, y), hold)), None => crate::highlight::snap(x, y).inspect(|r| crate::highlight::show_for(*r, hold)) };
-            if crate::buddy::on() { point_later(x, y, &p.label); }
-            else if boxed.is_none() { said.push_str(" (Turn on a buddy to see where.)"); }
-            // one step of several: the next is asked for once you click what it points at
-            if walk { watch_step(cfg, boxed.unwrap_or([x - WALK_NEAR, y - WALK_NEAR, x + WALK_NEAR, y + WALK_NEAR])); }
-        }
+    let Some(p) = &point else {
+        if step > 1 { crate::log::line(&format!("walkthrough: ends at step {step}, nothing left to point at")); }
+        return Ok(said);
+    };
+    let Some(((x, y), rect)) = spot(&caps, &els, p) else {
+        crate::log::line(&format!("screen help: {} is not a listed control or screen, so nothing is shown", point_desc(p)));
+        return Ok(said);
+    };
+    // a listed control has its own box; for a pixel, UI Automation is asked what is there
+    let how_to = GOAL.lock().is_ok_and(|g| screen::how_to(&g));
+    let walk = keep_walking(more, done, how_to, step);
+    let hold = if walk { WALK_WAIT_S as f32 } else { crate::highlight::HOLD_S }; // a step stays up until it is clicked
+    let boxed = match rect { Some(r) => Some(r).filter(|r| crate::highlight::show_fit(*r, (x, y), hold)), None => crate::highlight::snap(x, y).inspect(|r| crate::highlight::show_for(*r, hold)) };
+    let buddy = crate::buddy::on();
+    crate::log::line(&format!("screen help: pointing at {x},{y}: {}, {}", match (rect.is_some(), boxed) {
+        (_, Some(b)) => format!("box {b:?}"),
+        (true, None) => "the control's box doesn't fit the spot, no box".into(),
+        (false, None) => "UI Automation found nothing there, no box".into(),
+    }, if buddy { "the buddy flies there" } else { "no buddy is on" }));
+    if buddy { point_later(x, y, &p.label); }
+    else if boxed.is_none() { said.push_str(" (Turn on a buddy to see where.)"); }
+    // one step of several: the next is asked for once you click what it points at
+    if walk {
+        crate::log::line(&format!("walkthrough: step {step}, waiting up to {WALK_WAIT_S} s for a click on it"));
+        watch_step(cfg, boxed.unwrap_or([x - WALK_NEAR, y - WALK_NEAR, x + WALK_NEAR, y + WALK_NEAR]));
+    } else if step > 1 || more || how_to {
+        let why = if done { "the model said it was the last step" } else if step >= WALK_MAX { "it reached the step limit" } else { "the model said no more steps follow" };
+        crate::log::line(&format!("walkthrough: ends at step {step}, {why}"));
     }
     Ok(said)
 }
@@ -976,13 +1022,19 @@ fn watch_step(cfg: &Config, area: [i32; 4]) {
     let id = WALK.load(Ordering::SeqCst);
     let cfg = Config(cfg.0.clone());
     std::thread::spawn(move || {
+        let _waiting = StepWait::start(); // a follow-up listen that hears nothing keeps the conversation while this waits
         // the key state is of the physical button: with buttons swapped the primary click is the right one
         let vk = if unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0 { VK_RBUTTON } else { VK_LBUTTON };
         let t0 = std::time::Instant::now();
         let mut was = true; // a button already down when the watch starts is not the click
         // shortcut: polls every 20 ms, so a click shorter than that is missed; a mouse hook would catch every one
         loop {
-            if WALK.load(Ordering::SeqCst) != id || t0.elapsed().as_secs() >= WALK_WAIT_S { return; }
+            if WALK.load(Ordering::SeqCst) != id { crate::log::line("walkthrough: a newer request or a cancel ended the wait for a click"); return; }
+            if t0.elapsed().as_secs() >= WALK_WAIT_S {
+                crate::log::line(&format!("walkthrough: no click on the step within {WALK_WAIT_S} s, so it stopped"));
+                if TALK.swap(false, Ordering::SeqCst) { crate::log::line("screen talk: ends with the walkthrough"); }
+                return;
+            }
             let down = unsafe { GetAsyncKeyState(vk.0 as i32) } < 0;
             let mut at = windows::Win32::Foundation::POINT::default();
             let _ = unsafe { GetCursorPos(&mut at) };
@@ -992,9 +1044,14 @@ fn watch_step(cfg: &Config, area: [i32; 4]) {
         }
         crate::highlight::hide();
         std::thread::sleep(std::time::Duration::from_millis(900)); // the app opens the menu or dialog the click asked for
-        if WALK.load(Ordering::SeqCst) != id || busy() { return; }
+        if WALK.load(Ordering::SeqCst) != id || busy() { crate::log::line("walkthrough: step clicked, but another request is running, so the next step isn't asked"); return; }
         let goal = GOAL.lock().map(|g| g.clone()).unwrap_or_default();
         crate::log::line(&format!("walkthrough: step {} clicked", STEP.load(Ordering::SeqCst)));
+        // the conversation's mic may be open for a follow-up: the click asks the next step instead, which opens it again after
+        if crate::pill::active() && TALK.load(Ordering::SeqCst) {
+            crate::log::line("screen talk: the step was clicked while listening for a follow-up, so that listen stops");
+            stop_listening();
+        }
         STEPPING.store(true, Ordering::SeqCst);
         ask_as(&cfg, &next_step_question(&goal), true, None);
     });
@@ -1019,13 +1076,14 @@ fn ask_as(cfg: &Config, said: &str, look: bool, conv: Option<String>) {
         if let Some(c) = &conv { push_event(c, ChatEvent::Answered { said: said.to_string(), result: Err(busy_line.into()) }); }
         return;
     };
-    WALK.fetch_add(1, Ordering::SeqCst); // a new request ends a walkthrough's wait for a click, and its box
+    let id = WALK.fetch_add(1, Ordering::SeqCst) + 1; // a new request ends a walkthrough's wait for a click, and its box
     crate::highlight::hide();
     if look && !screen_only(look, said) { crate::log::line("buddy intent: the look hotkey heard a take-over request, so it goes to the agent, not screen help"); }
     let look = screen_only(look, said);
+    if !look && TALK.swap(false, Ordering::SeqCst) { crate::log::line("screen talk: ends, the request isn't a screen question"); }
     let (cfg, said) = (Config(cfg.0.clone()), said.to_string());
     std::thread::spawn(move || {
-        let _busy = busy; // held until this request ends, also when it panics
+        let busy = busy; // held until this request ends, also when it panics
         if is_replay(&said) {
             let a = last_answer();
             say_later(&a, say_secs(&a));
@@ -1051,8 +1109,81 @@ fn ask_as(cfg: &Config, said: &str, look: bool, conv: Option<String>) {
         }
         if let Ok(mut l) = LIVE_CHAT.lock() { *l = None; } // the request is over: its saved turn shows from now on
         if let Some(c) = &conv { push_event(c, ChatEvent::Answered { said: said.clone(), result: r.clone() }); }
+        let failed = r.is_err();
         report(r);
+        drop(busy); // the follow-up listen below must not find the buddy busy
+        if look && TALK.load(Ordering::SeqCst) {
+            if failed { TALK.store(false, Ordering::SeqCst); crate::log::line("screen talk: ends, the answer failed"); }
+            else { listen_after_voice(id); }
+        }
     });
+}
+
+/// A spoken screen conversation: after each answer to a screen question asked by voice, the mic opens again (stopping on
+/// silence), so you can keep asking without the hotkey. Follow-ups carry the earlier questions and answers (`recent_looks`).
+/// It ends when a listen hears nothing (unless a walkthrough step waits for its click), on a goodbye, on Esc or the hotkey,
+/// on a failed answer, or when a request isn't a screen question.
+static TALK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Set while a walkthrough step waits for its click (`watch_step`).
+static STEP_WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The command `listen_after_voice` sends the app to open the mic again (app.rs).
+pub const LOOK_FOLLOW: &str = "buddy look-follow";
+/// Longest wait for the buddy's voice to finish before the mic opens anyway (a stuck voice must not end the conversation).
+const VOICE_WAIT_S: u64 = 60;
+
+/// Holds `STEP_WAITING` for one step watcher, cleared however it ends.
+struct StepWait;
+impl StepWait { fn start() -> StepWait { STEP_WAITING.store(true, Ordering::SeqCst); StepWait } }
+impl Drop for StepWait { fn drop(&mut self) { STEP_WAITING.store(false, Ordering::SeqCst); } }
+
+/// True while a spoken screen conversation is on: the app opens the mic for its follow-up (`LOOK_FOLLOW`).
+pub fn talking() -> bool { TALK.load(Ordering::SeqCst) }
+
+/// What a follow-up listen heard means for the conversation.
+#[derive(Debug, PartialEq)]
+pub enum Follow { Ask, Wait, End(&'static str) }
+
+/// Words that end a screen conversation when they are all that was said, besides Live mode's goodbyes.
+const THANKS: [&str; 10] = ["thanks", "thank you", "thank you so much", "thanks a lot", "ok thanks", "okay thanks", "got it", "never mind", "nevermind", "no thanks"];
+
+/// The follow-up heard `text`: ask it, keep waiting (nothing heard while a walkthrough step waits for its click), or end.
+pub fn follow_heard(text: &str, step_waiting: bool) -> Follow {
+    let t = text.trim();
+    if t.is_empty() { return if step_waiting { Follow::Wait } else { Follow::End("nothing was heard") }; }
+    let bare: String = t.to_lowercase().chars().filter(|c| c.is_alphanumeric() || *c == ' ' || *c == '\'').collect();
+    let bare = bare.split_whitespace().collect::<Vec<_>>().join(" ");
+    if crate::buddy_chat::is_live_end(t) || THANKS.contains(&bare.as_str()) { return Follow::End("you said that's all"); }
+    Follow::Ask
+}
+
+/// After an answer: waits until the buddy's voice is quiet, then asks the app to open the mic for a follow-up. Gives up when a
+/// newer request or a cancel came meanwhile (`WALK` moved on from `id`) or the conversation ended.
+fn listen_after_voice(id: u32) {
+    std::thread::sleep(crate::buddy_chat::LIVE_SPEAK_GRACE); // the answer reaches the voice queue a moment after the bubble
+    let t0 = std::time::Instant::now();
+    while !crate::voice::idle() && t0.elapsed().as_secs() < VOICE_WAIT_S {
+        if WALK.load(Ordering::SeqCst) != id || !talking() { return; }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    if WALK.load(Ordering::SeqCst) != id || !talking() { crate::log::line("screen talk: a newer request or a cancel came before the mic opened again"); return; }
+    crate::log::line(&format!("screen talk: the answer was said ({} ms of voice), listening for a follow-up", t0.elapsed().as_millis()));
+    crate::app::post(Box::new(|cx| cx.actions.push(crate::app::Action::Command(LOOK_FOLLOW.into()))));
+}
+
+/// Stops a recording without sending anything.
+fn stop_listening() {
+    crate::pill::set(0);
+    if let Ok(mut l) = LISTENER.lock() { *l = None; } // dropping the stream kills the recorder
+}
+
+/// Test stand-in for the microphone: `ZORUI_TEST_WAVS` (comma-separated WAV paths) feeds one file to each listen, in order,
+/// through the recorder's `--wav`. Unset, the mic is used.
+fn test_wav() -> Option<String> {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let list = std::env::var("ZORUI_TEST_WAVS").ok()?;
+    let w = list.split(',').map(str::trim).filter(|w| !w.is_empty()).nth(NEXT.fetch_add(1, Ordering::SeqCst))?.to_string();
+    crate::log::line(&format!("listen: test WAV {w} stands in for the mic"));
+    Some(w)
 }
 
 /// Whether the words go to screen help alone: the look hotkey sends everything there, except a take-over request, since
@@ -1101,18 +1232,25 @@ pub fn listen_as(cfg: &Config, look: bool) { listen_into(cfg, look, None) }
 /// `listen_as` for the chat `conv` (its mic button and Live mode): the words go to that chat, and what was heard comes back
 /// as a `ChatEvent`. With a chat it always stops on silence (Auto), whatever the dictation setting says, so Live mode can
 /// listen hands-free.
-pub fn listen_into(cfg: &Config, look: bool, conv: Option<String>) {
+pub fn listen_into(cfg: &Config, look: bool, conv: Option<String>) { listen_with(cfg, look, conv, false) }
+
+/// The mic opening again for a follow-up in a spoken screen conversation (`TALK`): stops on silence whatever the dictation
+/// setting says, since no key is held for it.
+pub fn listen_follow(cfg: &Config) { listen_with(cfg, true, None, true) }
+
+fn listen_with(cfg: &Config, look: bool, conv: Option<String>, follow: bool) {
     // a question from the take-over is waiting: your words answer it. Otherwise speaking to the buddy hands a take-over's mouse back.
     let answering = crate::drive::waiting() || crate::bridge::permit::waiting();
     if !answering { crate::drive::request_stop(); crate::browse::request_stop(); }
     let cfg2 = Config(cfg.0.clone());
     let model = cfg.str("buddies.model").to_string();
     let mic = cfg.str("buddies.mic").to_string();
-    let mode = if conv.is_some() { "auto" } else { cfg.str("buddies.listenMode") };
+    let mode = if conv.is_some() || follow { "auto" } else { cfg.str("buddies.listenMode") };
     crate::pill::set_mode(mode);
     crate::pill::set_look(look);
     let mut args = listen_args(&model, &mic, mode);
     args.extend(clean_args(cfg));
+    if let Some(w) = test_wav() { args.extend(["--wav".to_string(), w]); }
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let s = proc::stream(cfg, "buddy-listen", &args, move |line| {
         let v: Value = serde_json::from_str(line).unwrap_or(Value::Null);
@@ -1126,16 +1264,33 @@ pub fn listen_into(cfg: &Config, look: bool, conv: Option<String>) {
         if let Some(e) = v["error"].as_str() {
             crate::pill::set(0);
             fail_later(&short(e, 110));
+            if follow && TALK.swap(false, Ordering::SeqCst) { crate::log::line(&format!("screen talk: ends, the follow-up listen failed: {e}")); }
             if let Some(c) = &conv { push_event(c, ChatEvent::Heard(String::new())); }
         }
         if let Some(t) = v["text"].as_str() {
             crate::pill::partial(t.trim());
             crate::pill::set(0);
-            crate::log::line(&format!("buddy heard: {:?} (look hotkey: {look}, answering a question: {answering})", t.trim()));
+            crate::log::line(&format!("buddy heard: {:?} (look hotkey: {look}, answering a question: {answering}, follow-up: {follow})", t.trim()));
             if let Some(c) = &conv { push_event(c, ChatEvent::Heard(t.trim().to_string())); }
+            if follow {
+                match follow_heard(t, STEP_WAITING.load(Ordering::SeqCst)) {
+                    Follow::Ask => {}
+                    Follow::Wait => { crate::log::line("screen talk: nothing heard, but a walkthrough step waits for its click, so the conversation stays"); return; }
+                    Follow::End(why) => {
+                        TALK.store(false, Ordering::SeqCst);
+                        crate::log::line(&format!("screen talk: ends, {why}"));
+                        if !t.trim().is_empty() { say_later("Okay.", 2.0); }
+                        return;
+                    }
+                }
+            }
             if t.trim().is_empty() { say_later("I didn't catch that.", 3.0); }
             else if answering && (crate::drive::reply_spoken(t) || crate::bridge::permit::answer_with(t)) {} // the take-over or a Claude Code permission heard you
-            else { ask_as(&cfg2, t, look, conv.clone()); }
+            else {
+                // a screen question asked by voice starts a conversation: the mic opens again after the answer
+                if look && conv.is_none() && !TALK.swap(true, Ordering::SeqCst) { crate::log::line("screen talk: starts, the mic opens again after each answer"); }
+                ask_as(&cfg2, t, look, conv.clone());
+            }
         }
     });
     if s.is_none() { crate::pill::set(0); fail_later("I can't start listening."); }
@@ -1260,6 +1415,7 @@ fn close(said: &str, name: &str) -> bool {
 /// Stops a recording in progress and hides the pill (the hotkey pressed a second time).
 pub fn cancel() {
     crate::pill::set(0);
+    if TALK.swap(false, Ordering::SeqCst) { crate::log::line("screen talk: ends, cancelled (Esc or the hotkey)"); }
     WALK.fetch_add(1, Ordering::SeqCst);
     crate::highlight::hide();
     if let Ok(mut l) = LISTENER.lock() { *l = None; } // dropping the stream kills the recorder
@@ -1817,12 +1973,15 @@ mod tests {
     fn follow_ups_keep_the_last_few_and_end_after_a_long_gap() {
         let t0 = std::time::Instant::now();
         let at = |s: u64| t0 + std::time::Duration::from_secs(s);
-        let mut v: Vec<_> = (0..5).map(|i| (at(i * 10), format!("q{i}"), "a".to_string())).collect();
-        keep_recent(&mut v, at(50));
-        assert_eq!(v.iter().map(|l| l.1.as_str()).collect::<Vec<_>>(), ["q2", "q3", "q4"]);
-        keep_recent(&mut v, at(40 + FOLLOW_S));
-        assert_eq!(v.len(), 3, "within the gap of the newest");
-        keep_recent(&mut v, at(41 + FOLLOW_S));
+        let n = FOLLOW_MAX as u64 + 2;
+        let mut v: Vec<_> = (0..n).map(|i| (at(i * 10), format!("q{i}"), "a".to_string())).collect();
+        keep_recent(&mut v, at(n * 10));
+        let kept: Vec<String> = (2..n).map(|i| format!("q{i}")).collect();
+        assert_eq!(v.iter().map(|l| l.1.clone()).collect::<Vec<_>>(), kept, "the oldest two drop out");
+        let newest = (n - 1) * 10;
+        keep_recent(&mut v, at(newest + FOLLOW_S));
+        assert_eq!(v.len(), FOLLOW_MAX, "within the gap of the newest");
+        keep_recent(&mut v, at(newest + 1 + FOLLOW_S));
         assert!(v.is_empty(), "a long pause starts a new conversation");
     }
 
@@ -1842,6 +2001,29 @@ mod tests {
         assert_eq!(spot(&caps, &els, &p(Some(1))), Some(((150, 120), Some([90, 90, 210, 150]))));
         assert_eq!(spot(&caps, &els, &p(Some(9))), None, "a number that isn't listed points nowhere");
         assert_eq!(spot(&caps, &els, &p(None)), Some(((960, 540), None)));
+    }
+
+    #[test]
+    fn a_screen_conversation_goes_on_until_silence_or_a_goodbye() {
+        assert_eq!(follow_heard("and where is the export button?", false), Follow::Ask);
+        assert_eq!(follow_heard("  ", false), Follow::End("nothing was heard"));
+        assert_eq!(follow_heard("", true), Follow::Wait, "silence while a walkthrough step waits keeps the conversation");
+        for s in ["Thanks!", "thank you", "Got it.", "never mind", "that's all", "bye"] { assert!(matches!(follow_heard(s, false), Follow::End(_)), "{s:?}"); }
+        assert_eq!(follow_heard("thanks, now where is save?", false), Follow::Ask, "a question with thanks in it is still asked");
+        assert_eq!(follow_heard("thanks", true), Follow::End("you said that's all"), "a goodbye ends even during a walkthrough");
+    }
+
+    #[test]
+    fn screen_help_names_the_app_in_front_but_never_our_own() {
+        assert_eq!(front_window_line("MySQL Workbench", Some("MySQLWorkbench.exe"), "zorui.exe"), "\n\nThe window in front is \"MySQL Workbench\" (MySQLWorkbench.exe).");
+        assert_eq!(front_window_line("Zor chat", Some("ZorUI.EXE"), "zorui.exe"), "", "our own chat or island is not the app asked about");
+        assert_eq!(front_window_line("  ", Some("notepad.exe"), "zorui.exe"), "\n\nThe app in front is notepad.exe.");
+        assert_eq!(front_window_line("Untitled", None, "zorui.exe"), "\n\nThe window in front is \"Untitled\".");
+        assert_eq!(front_window_line("", Some(" "), "zorui.exe"), "", "nothing to name");
+        assert!(front_window_line(&"x".repeat(300), None, "zorui.exe").chars().count() < 120, "a long title is cut");
+        let p = screen::Point { x: 10.0, y: 20.0, label: "Save".into(), screen: Some(2), el: None };
+        assert_eq!(point_desc(&p), "10,20 in the picture \"Save\" on screen 2");
+        assert_eq!(point_desc(&screen::Point { el: Some(3), screen: None, ..p }), "control #3 \"Save\"");
     }
 
     #[test]

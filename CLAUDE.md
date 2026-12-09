@@ -56,9 +56,11 @@ Follow `AGENTS.md` for the mandatory verification procedure. Every application c
 
 "Tests pass" and "it compiles" are not proof that a feature works, and a report may not use them as proof. Before saying a feature works, run it and watch it work.
 
-`.claude/verify-gate.js` (a Stop hook in `.claude/settings.json`) enforces this. If the app's code under `native/` changed during a turn, the agent can't finish until the installed app is the new release build, the real program has run since the last change, and zorui.log has been read since that run.
+`.claude/verify-gate.js` is the Stop hook for this workflow. For local changes, build with `cargo build --profile dev --bin zorui` from `native/zor-ui`, run the fresh executable by its explicit path, and read `zorui.log` after that run. A fresh optimized executable from the `dev-release` or release profile can also be used for local verification.
 
-- Run the real build: the installed copy after a deploy, or the bridge directly (`zorui.exe --bridge <stream> ...`). Use the feature the way the user will.
+When shipping, run `scripts/build-release.ps1` to build and package the public release. Exercise the public release executable or `dist/app/zorui.exe` and check its log before publishing. The Stop hook detects packaging and `gh release` publishing commands and checks that the packaged app matches the fresh public release build.
+
+- Run the real build by its explicit path, for example `target/debug/zorui.exe --bridge <stream> ...` from `native/zor-ui`. Use the feature the way the user will.
 - When the real input needs the user (their voice, their device), make a stand-in: a Windows text-to-speech WAV, a sample file, a test window. Feed it through the same code path the feature uses.
 - Read zorui.log after the run and check that the feature's lines are there and say what you expected.
 - Check what it costs: memory (private bytes) and CPU of the running app before and after, for anything that runs all the time.

@@ -5,7 +5,7 @@
 //! picker are drawn by `chat_ui`, which the sidebar's AI tab shares. Any empty spot drags the window, its edges resize it, and
 //! the pin keeps it above other windows.
 
-pub(crate) mod live;
+mod live;
 
 use crate::{
     agent::{self, history},

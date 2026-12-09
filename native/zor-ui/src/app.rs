@@ -828,12 +828,6 @@ impl App {
     pub fn command(&mut self, text: &str) {
         // Live mode in the buddy chat: the hotkey taps its orb (cuts the voice and listens) instead of starting a new request
         if text == "buddy listen" && crate::buddy_chat::live_tap() { return; }
-        // a spoken screen conversation opens the mic again for a follow-up (it would match "buddy look" below, so it goes first)
-        if text == assist::LOOK_FOLLOW {
-            if pill::active() || assist::busy() || !assist::talking() { crate::log::line("screen talk: follow-up listen skipped, the mic is in use, a request runs, or the conversation ended"); }
-            else { pill::open(self); assist::listen_follow(&self.cx.cfg); }
-            return;
-        }
         if text == "buddy listen" || text.starts_with("buddy look") || text.starts_with("buddy ask ") || text.starts_with("buddy listen-in ") {
             if !assist::enabled(&self.cx.cfg) { assist::say_later("Voice commands are off. Turn them on in Settings, Voice.", 5.0); return; }
             let hotkey = text == "buddy listen" || text == "buddy look" || text.starts_with("buddy listen-in ");

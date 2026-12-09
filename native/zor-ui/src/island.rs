@@ -26,6 +26,8 @@ const SEEK: u32 = 4;
 const REC_STOP: u32 = 5;
 const TIMER_A: u32 = 6;
 const TIMER_B: u32 = 7;
+const STOPWATCH_A: u32 = 45;
+const STOPWATCH_B: u32 = 46;
 const CLEAR: u32 = 8;
 const LYRICS: u32 = 9;
 /// The volume slider under the transport controls: the playing app's volume (master when it isn't in the mixer).
@@ -66,9 +68,20 @@ const CLIP_THUMB: f32 = 36.0;
 /// Most characters a history row shows: two lines at panel width.
 const CLIP_CHARS: usize = 80;
 
-/// The tab row: TAB + the tab's index (Now, Agents, Inbox, Clipboard). Above NOTIF + index, so input() checks it first.
+/// Tab hits are TAB + index. Check them before the notification rows.
 const TAB: u32 = 200;
 const TABS_H: f32 = 30.0;
+const TAB_TIMERS: usize = 4;
+const TABS: [(&str, &str, &str); 5] = [
+    ("Now", "music_note", "Nothing playing or recording"),
+    ("Agents", "smart_toy", "No agents running"),
+    ("Inbox", "notifications", "No notifications"),
+    ("Clipboard", "content_paste", "Clipboard history is off in Settings"),
+    ("Timers", "timer", "Timers are off in Settings"),
+];
+const TIMER_READOUT_H: f32 = 44.0;
+/// Below this width, give the time and the buttons their own rows.
+const TIMER_INLINE_W: f32 = 360.0;
 /// AI agents spacing: from the usage bars to the first session, between session cards, between agents, and inside a card.
 const SESS_LEAD: f32 = crate::tokens::ISLAND_SESS_LEAD;
 const SESS_GAP: f32 = crate::tokens::ITEM_GAP;
@@ -95,7 +108,17 @@ const SESSION: u32 = 280;
 /// permission); the answer finds its session itself.
 /// Notifs carries the rows shown and how many more the notifCount setting hides.
 /// Tabs(agents running or waiting, notifications) is the tab row; Empty is the note for a tab with nothing in it.
-enum Sec { Ask(String), Permit(String, String, Value), Tabs(usize, usize), Empty(&'static str), Media, Rec, Timer, Countdown, Idle, Agents(Vec<Value>, (usize, usize, usize)), Notifs(Vec<Value>, usize), NotifDetail(Value), Clips(Vec<Value>, String), Send(crate::localsend_panel::Panel) }
+enum Sec { Ask(String), Permit(String, String, Value), Tabs([TabItem; TABS.len()]), Empty(&'static str), Media, Rec, Timer(bool), Countdown, Idle, Agents(Vec<Value>, (usize, usize, usize)), Notifs(Vec<Value>, usize), NotifDetail(Value), Clips(Vec<Value>, String), Send(crate::localsend_panel::Panel) }
+
+#[derive(Default, Clone, Copy)]
+struct TabItem {
+    rect: R,
+    pad: f32,
+    label_w: f32,
+    badge_w: f32,
+    count: usize,
+    show_icon: bool,
+}
 
 const PANEL_SCROLL: u32 = 400;
 const CHOICE_SCROLL: u32 = 401;
@@ -125,8 +148,6 @@ pub struct Island {
     vol_r: R,
     vol: ui::Scrub,
     mix: AppMix,
-    /// What the two timer buttons do: (stopwatch, done) from the last paint.
-    tkind: (bool, bool),
     countdown: countdown::Controls,
     /// frame_ms: 50 while the wave moves, 100 while the recording dot pulses.
     frames: Cell<u32>,
@@ -143,8 +164,8 @@ pub struct Island {
     clips: Arc<Mutex<Option<Value>>>,
     clip_seen: Option<u32>,
     thumbs: Vec<(String, Option<Pixmap>)>,
-    /// The open tab: 0 Now, 1 Agents, 2 Inbox, 3 Clipboard. Asks and permission prompts show above it whatever it is.
-    tab: u8,
+    /// The open tab in TABS. Asks and permission prompts appear above every tab.
+    tab: usize,
     /// The filter chip on: "waiting", "working" or "idle"; None shows every session.
     filter: Option<&'static str>,
     /// Agents whose sessions are folded away, by label.
@@ -165,19 +186,22 @@ impl Island {
             panel_scroll: Default::default(), panel_full: 0.0, panel_view: 0.0,
             choice_scroll: Default::default(), choice_full: 0.0, choice_view: 0.0,
             notifs: Default::default(), asked: false, art: None, ly: 0.0, ly_key: String::new(), scroll: Default::default(), plain_h: 0.0,
-            seek: R::new(0.0, 0.0, 1.0, 22.0), scrub: Default::default(), vol_r: R::default(), vol: Default::default(), mix: AppMix::default(), tkind: (false, false), frames: Cell::new(0),
+            seek: R::new(0.0, 0.0, 1.0, 22.0), scrub: Default::default(), vol_r: R::default(), vol: Default::default(), mix: AppMix::default(), frames: Cell::new(0),
             countdown: Default::default(), reply: ui::TextBox::new(false), reply_focus: false, ask_scroll: Default::default(), ask_full: 0.0,
             notif_open: None, body_scroll: Default::default(), body_full: 0.0, clips: Default::default(), clip_seen: None, thumbs: vec![], tab: if std::env::var_os("ZORUI_SAMPLE").is_some() { 0 } else { 1 }, filter: None, collapsed: Vec::new(), cards: Vec::new(), picks: vec![], picks_for: String::new() } // --render (ZORUI_SAMPLE) opens on Now, where the media is
     }
 
     pub fn with_timer(mut self, active: bool) -> Self {
-        if active { self.tab = 0; }
+        if active {
+            self.tab = TAB_TIMERS;
+            crate::log::line("island opened on Timers for an active countdown");
+        }
         self
     }
 
     /// Whether a section belongs to the open tab (asks and permission prompts are handled before this).
     fn in_tab(&self, sec: &Sec) -> bool {
-        matches!((self.tab, sec), (0, Sec::Media | Sec::Rec | Sec::Timer | Sec::Countdown | Sec::Idle) | (1, Sec::Agents(..)) | (2, Sec::Notifs(..) | Sec::NotifDetail(_)) | (3, Sec::Clips(..)))
+        matches!((self.tab, sec), (0, Sec::Media | Sec::Rec | Sec::Idle) | (1, Sec::Agents(..)) | (2, Sec::Notifs(..) | Sec::NotifDetail(_)) | (3, Sec::Clips(..)) | (TAB_TIMERS, Sec::Timer(_) | Sec::Countdown))
     }
 }
 
@@ -517,6 +541,22 @@ fn timer_act(cx: &Ctx, act: &str, sw: bool) {
         _ => return,
     }
     hub::set("zor-ui.timer", Some(t.to_string()));
+    crate::log::line(&format!("island {}: {act}, running={}", if sw { "stopwatch" } else { "focus timer" }, if sw { &t["sw"]["running"] } else { &t["running"] }));
+}
+
+fn timer_done() -> Option<String> { hub::get("zor-ui.timerDone").filter(|d| !d.is_empty()) }
+
+/// Keep a paused timer available so it can be resumed or reset from the panel.
+fn timer_sections(t: &Value, done: bool) -> impl Iterator<Item = Sec> {
+    let focus = done || t["running"] == true || t["left"].is_number();
+    let stopwatch = t["sw"]["running"] == true || t["sw"]["start"].as_f64().is_some_and(|start| start > 0.0)
+        || t["sw"]["acc"].as_f64().is_some_and(|acc| acc > 0.0);
+    focus.then_some(Sec::Timer(false)).into_iter().chain(stopwatch.then_some(Sec::Timer(true)))
+}
+
+fn timer_height(width: f32) -> f32 {
+    crate::tokens::ISLAND_HEAD_H + TIMER_READOUT_H
+        + if width < TIMER_INLINE_W { crate::tokens::CHIP_H + 2.0 * CHIPS_PAD } else { 0.0 }
 }
 
 /// `st` plus `secs` (calendar arithmetic through FILETIME, like util::add_days).
@@ -540,6 +580,48 @@ fn notifs_h(list: &[Value], more: usize) -> f32 {
 
 fn chip_w(c: &Canvas, label: &str, icon: bool) -> f32 { crate::tokens::CHIP_PAD + if icon { crate::tokens::CHIP_ICON + crate::tokens::CHIP_ICON_GAP } else { 0.0 } + c.g.measure(label, txt(13.0, 400)).0.ceil() + crate::tokens::CHIP_PAD }
 
+fn tab_layout(g: &Gfx, width: f32, running: usize, inbox: usize) -> [TabItem; TABS.len()] {
+    use crate::tokens::{CHIP_ICON_GAP, SP_S};
+    let counts = [0, running, inbox, 0, 0];
+    let mut items: [TabItem; TABS.len()] = std::array::from_fn(|k| {
+        let count = counts[k];
+        let label_w = g.measure(TABS[k].0, txt(13.0, 500)).0.ceil() + 2.0;
+        let badge_w = if count > 0 { g.measure(&count.to_string(), txt(11.0, 500)).0.ceil() + 10.0 } else { 0.0 };
+        let w = label_w + if count > 0 { CHIP_ICON_GAP + badge_w } else { 0.0 };
+        TabItem { rect: R::new(0.0, 0.0, w, TABS_H), label_w, badge_w, count, ..Default::default() }
+    });
+    let icon_w = 16.0 + CHIP_ICON_GAP;
+    let full = items.iter().map(|item| item.rect.w + icon_w + 2.0 * SP_S).sum::<f32>() + (items.len() - 1) as f32 * SP_S;
+    if full <= width {
+        for item in &mut items {
+            item.show_icon = true;
+            item.rect.w += icon_w;
+        }
+    }
+    // Fit as many labeled tabs as possible per row and distribute the remaining width as padding.
+    let (mut start, mut y) = (0, 0.0);
+    while start < items.len() {
+        let (mut end, mut used) = (start + 1, (items[start].rect.w + 2.0 * SP_S).min(width));
+        while end < items.len() {
+            let next = used + SP_S + items[end].rect.w + 2.0 * SP_S;
+            if next > width { break; }
+            used = next;
+            end += 1;
+        }
+        let extra = (width - used) / (end - start) as f32;
+        let mut x = 0.0;
+        for item in &mut items[start..end] {
+            let w = (item.rect.w + 2.0 * SP_S + extra).min(width);
+            item.pad = ((w - item.rect.w) / 2.0).max(0.0);
+            item.rect = R::new(x, y, w, TABS_H);
+            x += item.rect.w + SP_S;
+        }
+        start = end;
+        y += TABS_H + SP_S;
+    }
+    items
+}
+
 impl Island {
     fn adapt_width(&self, g: &Gfx) {
         let choice = crate::bridge::permit::pending().map(|p| p.3).unwrap_or(Value::Null);
@@ -554,19 +636,16 @@ impl Island {
             let h = if choice.is_null() { ask_section_h(g.measure_wrapped(&q, txt(13.0, 400), question_width(self.width.get()))) } else { permit_choice_h(g, &choice, self.width.get(), self.max_h * 0.45) };
             v.push((Sec::Permit(format!("{label} is asking"), q, choice), h));
         }
-        let first_activity = v.len();
         let m = cx.media.as_ref().filter(|m| !m.title.is_empty());
         let ly = Self::lyrics_h(cx);
         let vol = if self.vol_level(cx).is_some() { crate::tokens::ISLAND_VOL_GAP + VOL_H } else { 0.0 };
         if dp(cx, "media") && m.is_some() { v.push((Sec::Media, 92.0 + 22.0 + 60.0 + vol + 20.0 + if ly > 0.0 { crate::tokens::ISLAND_GAP + ly } else { 0.0 })); }
         if dp(cx, "recording") && hub::get("zor-ui.rec").and_then(|r| r.parse::<f64>().ok()).is_some_and(|r| r > 0.0) { v.push((Sec::Rec, 44.0)); }
-        let t = hub::timer();
-        let done = hub::get("zor-ui.timerDone").is_some_and(|d| !d.is_empty());
-        if dp(cx, "timer") && (done || t["running"].as_bool() == Some(true) || t["sw"]["running"].as_bool() == Some(true)) { v.push((Sec::Timer, crate::tokens::ISLAND_HEAD_H + 44.0)); }
         if dp(cx, "clock") && v.is_empty() { v.push((Sec::Idle, 72.0)); }
-        if dp(cx, "timer") {
-            let h = countdown::height(self.width.get() - 2.0 * PAD, cx.countdown.active());
-            v.insert(first_activity, (Sec::Countdown, h));
+        let width = self.width.get() - 2.0 * PAD;
+        if self.tab == TAB_TIMERS && dp(cx, "timer") {
+            v.push((Sec::Countdown, countdown::height(width, cx.countdown.active())));
+            v.extend(timer_sections(&hub::timer(), timer_done().is_some()).map(|sec| (sec, timer_height(width))));
         }
         if dp(cx, "agents") {
             let list = cx.agents.clone();
@@ -615,10 +694,11 @@ impl Island {
         let running: usize = hub::get_json("zor-ui.agents").as_array().map_or(0, |l| l.iter()
             .map(|a| (a["waiting"].as_u64().unwrap_or(0) + a["working"].as_u64().unwrap_or(0)) as usize).sum());
         let inbox = self.notifs.lock().map(|n| n.len()).unwrap_or(0);
-        out.push((Sec::Tabs(running, inbox), TABS_H));
+        let tabs = tab_layout(g, width, running, inbox);
+        out.push((Sec::Tabs(tabs), tabs[TABS.len() - 1].rect.y + TABS_H));
         let shown: Vec<(Sec, f32)> = rest.into_iter().filter(|p| self.in_tab(&p.0)).collect();
         if shown.is_empty() {
-            out.push((Sec::Empty(["Nothing playing, no timer or recording", "No agents running", "No notifications", "Clipboard history is off in Settings"][self.tab as usize]), 16.0));
+            out.push((Sec::Empty(TABS[self.tab].2), 16.0));
         } else {
             out.extend(shown);
         }
@@ -904,27 +984,35 @@ impl Island {
         ui::chip(c, cx, x + w - chip_w(c, l, true), y + 8.0, REC_STOP, Some("stop_circle"), l, false);
     }
 
-    fn timer(&mut self, c: &mut Canvas, cx: &Ctx, x: f32, y: f32) {
+    fn timer(&self, c: &mut Canvas, cx: &Ctx, x: f32, y: f32, sw: bool) {
         let (t, w) = (&cx.theme, self.width.get() - 2.0 * PAD);
-        let (tm, done) = (hub::timer(), hub::get("zor-ui.timerDone").unwrap_or_default());
-        let running = tm["running"].as_bool() == Some(true);
-        let sw = done.is_empty() && !running && tm["sw"]["running"].as_bool() == Some(true);
+        let tm = hub::timer();
+        let done = if sw { None } else { timer_done() };
+        let running = if sw { tm["sw"]["running"] == true } else { tm["running"] == true };
         let phase = tm["phase"].as_str().unwrap_or("focus");
-        let title = if !done.is_empty() { if done == "focus" { "Focus done: break time" } else { "Break over: focus time" } } else if sw { "Stopwatch" } else { phase_name(phase) };
+        let title = match done.as_deref() {
+            Some("focus") => "Focus done: break time",
+            Some(_) => "Break over: focus time",
+            None if sw => "Stopwatch",
+            None => phase_name(phase),
+        };
         c.icon(if sw { "timer_play" } else { "timer" }, R::new(x, y, 16.0, 16.0), ico(16.0, false), t.c("onSurfaceVariant"));
         c.text(title, R::new(x + crate::tokens::ISLAND_TITLE_X, y, w - crate::tokens::ISLAND_TITLE_X, 16.0), txt(12.0, 500), t.c("onSurfaceVariant"), Align::Left);
         let y = y + crate::tokens::ISLAND_HEAD_H;
         let secs = if sw { hub::sw_elapsed(&tm) } else { hub::left(&tm, &cx.cfg) };
-        c.text(&hub::clock(secs), R::new(x, y, 220.0, 44.0), txt(44.0, 500), t.c("onSurface"), Align::Left);
-        self.tkind = (sw, !done.is_empty());
-        if !done.is_empty() {
+        let stacked = w < TIMER_INLINE_W;
+        let action_y = y + if stacked { TIMER_READOUT_H + CHIPS_PAD } else { (TIMER_READOUT_H - crate::tokens::CHIP_H) / 2.0 };
+        let (primary, reset) = if sw { (STOPWATCH_A, STOPWATCH_B) } else { (TIMER_A, TIMER_B) };
+        let readout_w = if stacked { w } else { w - chip_w(c, "Resume", true) - chip_w(c, "Reset", true) - 2.0 * crate::tokens::SP_S };
+        c.text(&hub::clock(secs), R::new(x, y, readout_w, TIMER_READOUT_H), txt(36.0, 500), t.c("onSurface"), Align::Left);
+        if done.is_some() {
             let l = format!("Start {}", phase_name(phase).to_lowercase());
-            ui::chip(c, cx, x + w - chip_w(c, &l, true), y + 8.0, TIMER_A, Some("play_arrow"), &l, false);
+            ui::chip(c, cx, x + w - chip_w(c, &l, true), action_y, primary, Some("play_arrow"), &l, false);
         } else {
-            let (la, lb) = (if sw || running { "Pause" } else { "Resume" }, "Reset");
+            let (la, lb) = (if running { "Pause" } else { "Resume" }, "Reset");
             let (wa, wb) = (chip_w(c, la, true), chip_w(c, lb, true));
-            ui::chip(c, cx, x + w - wa - 8.0 - wb, y + 8.0, TIMER_A, Some(if sw || running { "pause" } else { "play_arrow" }), la, false);
-            ui::chip(c, cx, x + w - wb, y + 8.0, TIMER_B, Some("replay"), lb, false);
+            ui::chip(c, cx, x + w - wa - crate::tokens::SP_S - wb, action_y, primary, Some(if running { "pause" } else { "play_arrow" }), la, false);
+            ui::chip(c, cx, x + w - wb, action_y, reset, Some("replay"), lb, false);
         }
     }
 
@@ -1026,37 +1114,25 @@ impl Island {
         }
     }
 
-    /// The tab row: Now, Agents, Inbox and Clipboard. The open one is filled; a count badge shows what is waiting in it.
-    fn tabs(&self, c: &mut Canvas, cx: &Ctx, x: f32, y: f32, running: usize, inbox: usize) {
-        let (t, w) = (&cx.theme, self.width.get() - 2.0 * PAD);
-        let gap = crate::tokens::SP_XS;
-        let items = [("Now", "music_note", 0), ("Agents", "smart_toy", running), ("Inbox", "notifications", inbox), ("Clipboard", "content_paste", 0)];
+    fn tabs(&self, c: &mut Canvas, cx: &Ctx, x: f32, y: f32, items: &[TabItem; TABS.len()]) {
+        let t = &cx.theme;
         let icon_gap = crate::tokens::CHIP_ICON_GAP;
-        // each tab's label and count badge, measured first, so every tab is as wide as what it holds
-        let parts: Vec<(f32, f32)> = items.iter().map(|(label, _, count)| {
-            let lw = c.g.measure(label, txt(13.0, 500)).0.ceil();
-            let bw = if *count > 0 { c.g.measure(&count.to_string(), txt(11.0, 500)).0.ceil() + 10.0 } else { 0.0 };
-            (lw, bw)
-        }).collect();
-        let content: Vec<f32> = items.iter().zip(&parts).map(|((_, _, count), (lw, bw))| 16.0 + icon_gap + lw + if *count > 0 { icon_gap + bw } else { 0.0 }).collect();
-        // the row's width left over after the gaps is shared out as equal padding on both sides of every tab
-        let pad = (w - 3.0 * gap - content.iter().sum::<f32>()).max(0.0) / (2.0 * items.len() as f32);
-        let mut tab_x = x;
-        for (k, (label, icon, count)) in items.into_iter().enumerate() {
-            let total = content[k];
-            let r = R::new(tab_x, y, total + 2.0 * pad, TABS_H);
-            tab_x += r.w + gap;
+        for (k, &TabItem { rect, pad, label_w, badge_w, count, show_icon }) in items.iter().enumerate() {
+            let (label, icon, _) = TABS[k];
+            let r = R::new(x + rect.x, y + rect.y, rect.w, rect.h);
             let hover = c.hit(r, TAB + k as u32);
-            let on = self.tab as usize == k;
+            let on = self.tab == k;
             if on { c.rect(r, TABS_H / 2.0, t.c("secondaryContainer")); }
             else if hover { c.rect(r, TABS_H / 2.0, alpha(t.c("onSurface"), 0.08)); }
             let fg = if on { t.c("onSecondaryContainer") } else { t.c("onSurfaceVariant") };
-            let (lw, bw) = parts[k];
-            let sx = r.x + pad;
-            c.icon(icon, R::new(sx, r.y + (TABS_H - 16.0) / 2.0, 16.0, 16.0), ico(16.0, false), fg);
-            c.text(label, R::new(sx + 16.0 + icon_gap, r.y, lw + 2.0, TABS_H), txt(13.0, 500), fg, Align::Left);
+            let mut sx = r.x + pad;
+            if show_icon {
+                c.icon(icon, R::new(sx, r.y + (TABS_H - 16.0) / 2.0, 16.0, 16.0), ico(16.0, false), fg);
+                sx += 16.0 + icon_gap;
+            }
+            c.text(label, R::new(sx, r.y, label_w, TABS_H), txt(13.0, 500), fg, Align::Left);
             if count > 0 {
-                let b = R::new(sx + crate::tokens::ISLAND_TITLE_X + lw + crate::tokens::CHIP_ICON_GAP, r.y + (TABS_H - 16.0) / 2.0, bw, 16.0);
+                let b = R::new(sx + label_w + icon_gap, r.y + (TABS_H - 16.0) / 2.0, badge_w, 16.0);
                 c.rect(b, crate::tokens::ISLAND_BADGE_R, t.c("primary"));
                 c.text(&count.to_string(), b, txt(11.0, 500), t.c("onPrimary"), Align::Center);
             }
@@ -1361,10 +1437,10 @@ impl View for Island {
                     Sec::Permit(head, _, choice) => self.permit_choice(c, cx, x, y, head, choice),
                     Sec::Media => self.now_playing(c, cx, x, y, lyr),
                     Sec::Rec => self.rec(c, cx, x, y),
-                    Sec::Timer => self.timer(c, cx, x, y),
+                    Sec::Timer(sw) => self.timer(c, cx, x, y, *sw),
                     Sec::Countdown => self.countdown.paint(c, cx, x, y, self.width.get() - 2.0 * PAD),
                     Sec::Idle => self.idle(c, cx, x, y),
-                    Sec::Tabs(running, inbox) => self.tabs(c, cx, x, y, *running, *inbox),
+                    Sec::Tabs(items) => self.tabs(c, cx, x, y, items),
                     Sec::Empty(msg) => c.text(*msg, R::new(x, y, self.width.get() - 2.0 * PAD, 16.0), txt(12.5, 400), cx.theme.c("onSurfaceVariant"), Align::Left),
                     Sec::Agents(l, counts) => self.agents(c, cx, x, y, l, *counts),
                     Sec::Notifs(l, more) => self.notifs(c, cx, x, y, l, *more),
@@ -1381,10 +1457,11 @@ impl View for Island {
 
     fn input(&mut self, ev: Input, cx: &mut Ctx) {
         if let Input::Key { vk: 9, ctrl: true, shift, alt: false } = ev {
-            self.select_tab((self.tab + if shift { 3 } else { 1 }) % 4);
+            self.select_tab((self.tab + if shift { TABS.len() - 1 } else { 1 }) % TABS.len());
             return;
         }
-        if self.tab == 0 && dp(cx, "timer") {
+        let timers = self.tab == TAB_TIMERS && dp(cx, "timer");
+        if timers {
             if self.countdown.input(&ev, cx, !self.reply_focus) {
                 self.reply_focus = false;
                 return;
@@ -1427,8 +1504,10 @@ impl View for Island {
                     std::thread::spawn(move || { crate::proc::bridge(&cfg, "record", &["stop"]); });
                     cx.actions.push(Action::Close("island-panel".into()));
                 }
-                TIMER_A => timer_act(cx, if self.tkind.1 { "next" } else { "toggle" }, self.tkind.0),
-                TIMER_B => timer_act(cx, "reset", self.tkind.0),
+                TIMER_A if timers => timer_act(cx, if timer_done().is_some() { "next" } else { "toggle" }, false),
+                TIMER_B if timers => timer_act(cx, "reset", false),
+                STOPWATCH_A if timers => timer_act(cx, "toggle", true),
+                STOPWATCH_B if timers => timer_act(cx, "reset", true),
                 AGENT_CLEAR => {
                     let cfg = Config(cx.cfg.0.clone());
                     std::thread::spawn(move || { crate::proc::bridge(&cfg, "agents-dismiss", &[]); });
@@ -1462,7 +1541,7 @@ impl View for Island {
                     std::thread::spawn(move || paste_clip(&cfg, pos));
                     cx.actions.push(Action::Close("island-panel".into()));
                 }
-                i if (TAB..TAB + 4).contains(&i) => self.select_tab((i - TAB) as u8),
+                i if (TAB..TAB + TABS.len() as u32).contains(&i) => self.select_tab((i - TAB) as usize),
                 i if (FILTER..FILTER + 3).contains(&i) => {
                     let want = ["waiting", "working", "idle"][(i - FILTER) as usize];
                     self.filter = if self.filter == Some(want) { None } else { Some(want) };
@@ -1521,8 +1600,11 @@ impl View for Island {
 }
 
 impl Island {
-    fn select_tab(&mut self, tab: u8) {
-        if self.tab != tab { self.panel_scroll = Default::default(); }
+    fn select_tab(&mut self, tab: usize) {
+        if self.tab != tab {
+            self.panel_scroll = Default::default();
+            crate::log::line(&format!("island tab: {}", TABS[tab].0));
+        }
         self.tab = tab;
         self.notif_open = None;
         self.countdown.blur();
@@ -1701,7 +1783,8 @@ mod tests {
     fn each_tab_shows_its_own_sections_and_asks_stay_out_of_the_tabs() {
         let mut island = Island::new((0.0, 0.0));
         island.tab = 0;
-        assert!(island.in_tab(&Sec::Media) && island.in_tab(&Sec::Timer) && island.in_tab(&Sec::Countdown));
+        assert!(island.in_tab(&Sec::Media) && island.in_tab(&Sec::Rec) && island.in_tab(&Sec::Idle));
+        assert!(!island.in_tab(&Sec::Timer(false)) && !island.in_tab(&Sec::Timer(true)) && !island.in_tab(&Sec::Countdown));
         assert!(!island.in_tab(&Sec::Agents(vec![], (0, 0, 0))));
         island.tab = 1;
         assert!(island.in_tab(&Sec::Agents(vec![], (0, 0, 0))) && !island.in_tab(&Sec::Notifs(vec![], 0)));
@@ -1710,23 +1793,63 @@ mod tests {
         assert!(island.in_tab(&Sec::Notifs(vec![], 0)) && island.in_tab(&Sec::NotifDetail(json!({}))) && !island.in_tab(&Sec::Media));
         island.tab = 3;
         assert!(island.in_tab(&Sec::Clips(vec![], String::new())) && !island.in_tab(&Sec::Media) && !island.in_tab(&Sec::Notifs(vec![], 0)));
-        island.tab = 0;
-        assert!(!island.in_tab(&Sec::Clips(vec![], String::new())), "the clipboard has its own tab now");
+        island.tab = TAB_TIMERS;
+        assert!(island.in_tab(&Sec::Timer(false)) && island.in_tab(&Sec::Timer(true)) && island.in_tab(&Sec::Countdown));
+        assert!(!island.in_tab(&Sec::Media) && !island.in_tab(&Sec::Rec) && !island.in_tab(&Sec::Idle));
+        assert!(!island.in_tab(&Sec::Ask("Question".into())));
     }
 
     #[test]
-    fn active_timer_opens_now_and_keyboard_can_return_to_it() {
+    fn active_countdown_opens_timers_and_keyboard_wraps_through_the_new_tab() {
         let mut island = Island::new((664.0, 600.0)).with_timer(true);
         let mut cx = Ctx::new(false);
-        assert_eq!(island.tab, 0);
+        assert_eq!(island.tab, TAB_TIMERS);
         island.input(Input::Key { vk: 9, ctrl: true, shift: false, alt: false }, &mut cx);
-        assert_eq!(island.tab, 1);
-        island.input(Input::Key { vk: 9, ctrl: true, shift: true, alt: false }, &mut cx);
         assert_eq!(island.tab, 0);
+        island.input(Input::Key { vk: 9, ctrl: true, shift: true, alt: false }, &mut cx);
+        assert_eq!(island.tab, TAB_TIMERS);
         island.input(Input::Key { vk: 9, ctrl: false, shift: false, alt: false }, &mut cx);
         assert!(island.countdown.editing());
-        island.input(Input::Click(TAB + 1, Btn::Left), &mut cx);
+        island.input(Input::Click(TAB, Btn::Left), &mut cx);
         assert!(!island.countdown.editing());
+        island.input(Input::Key { vk: 9, ctrl: false, shift: false, alt: false }, &mut cx);
+        assert!(!island.countdown.editing());
+        island.input(Input::Click(TAB + TAB_TIMERS as u32, Btn::Left), &mut cx);
+        assert_eq!(island.tab, TAB_TIMERS);
+    }
+
+    #[test]
+    fn tab_row_keeps_every_hit_inside_the_panel_with_badges() {
+        unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED); }
+        let g = Gfx::new(&crate::conf::pack_dir().join(r"assets\fonts"), &std::env::temp_dir()).unwrap();
+        let normal = crate::tokens::ISLAND_W - 2.0 * PAD;
+        for width in [normal, 220.0] {
+            let items = tab_layout(&g, width, 12, 123);
+            assert_eq!(items[1].count, 12);
+            assert_eq!(items[2].count, 123);
+            assert_eq!(items[TAB_TIMERS].rect.y > 0.0, width < normal);
+            for (k, item) in items.iter().enumerate() {
+                let r = item.rect;
+                assert!(r.x + r.w <= width + 0.5);
+                assert!(item.pad >= crate::tokens::SP_S - 0.5);
+                for other in &items[..k] {
+                    assert!(other.rect.y + other.rect.h <= r.y || other.rect.x + other.rect.w <= r.x);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn focus_and_stopwatch_stay_on_timers_after_pause() {
+        assert_eq!(timer_sections(&json!({}), false).count(), 0);
+        assert!(matches!(timer_sections(&json!({}), true).next(), Some(Sec::Timer(false))));
+        for state in [
+            json!({"running": true, "sw": {"running": true}}),
+            json!({"left": 52.0, "sw": {"start": 1000.0, "acc": 5000.0}}),
+        ] {
+            let sections: Vec<_> = timer_sections(&state, false).collect();
+            assert!(matches!(sections.as_slice(), [Sec::Timer(false), Sec::Timer(true)]));
+        }
     }
 
     #[test]

@@ -16,13 +16,20 @@ const PRIMARY: u32 = 43;
 const RESET: u32 = 44;
 const ROW_H: f32 = tk::CHIP_H + 2.0 * tk::CHIP_EDGE_PAD;
 const FOOT_H: f32 = 20.0;
+/// The widest the duration field gets: room for "99:59:59". It is otherwise as wide as its text.
 const FIELD_W: f32 = 144.0;
+/// Room after the last digit for the caret.
+const CARET_ROOM: f32 = 4.0;
+/// From this width the ready timer's hint sits in the empty space right of Start, instead of on a line of its own: the
+/// widest field (FIELD_W), Start, their gaps and about 150 px of hint.
+const HINT_INLINE_MIN_W: f32 = 360.0;
+const HINT_FONT: f32 = 12.0;
 const INLINE_MIN_W: f32 = 320.0;
 
 pub fn height(width: f32, active: bool) -> f32 {
     tk::ISLAND_HEAD_H + ROW_H
         + if width < INLINE_MIN_W { ROW_H } else { 0.0 }
-        + if active { 0.0 } else { tk::SP_S + FOOT_H }
+        + if active || width >= HINT_INLINE_MIN_W { 0.0 } else { tk::SP_S + FOOT_H }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -103,6 +110,12 @@ impl Countdown {
     }
 }
 
+/// `text` with every digit as 0: its width doesn't change as the time counts down, so the buttons beside it stay put.
+fn digits_as_zero(text: &str) -> String { text.chars().map(|ch| if ch.is_ascii_digit() { '0' } else { ch }).collect() }
+
+/// The duration field's width for text `text_w` wide: the text, its insets and the caret, at most FIELD_W and the room there is.
+fn field_w(text_w: f32, room: f32) -> f32 { (text_w + 2.0 * tk::CARD_INSET + CARET_ROOM).min(FIELD_W).min(room) }
+
 fn parse_duration(text: &str) -> Option<Duration> {
     let parts: Vec<u64> = text.trim().split(':').map(|part| {
         if !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -152,10 +165,13 @@ impl Controls {
         c.text(title, R::new(x + tk::ISLAND_TITLE_X, y, width - tk::ISLAND_TITLE_X, 20.0), txt(13.0, 500), theme.c("onSurfaceVariant"), Align::Left);
 
         let y = y + tk::ISLAND_HEAD_H;
-        let box_rect = R::new(x, y, width.min(FIELD_W), ROW_H);
         let stacked = width < INLINE_MIN_W;
         let font = txt(26.0, 500);
         let ready = !timer.active();
+        // the field and the running time are as wide as their text, so the buttons sit next to it, not after empty space
+        let shown = if ready { self.field(timer).text.clone() } else { timer.display(Instant::now()) };
+        let text_w = c.g.measure(&digits_as_zero(&shown), font).0.max(c.g.measure("0:00", font).0).ceil();
+        let box_rect = R::new(x, y, if ready { field_w(text_w, width) } else { text_w }, ROW_H);
         if ready {
             let editing = self.editing();
             c.rect(box_rect, tk::CARD_R, theme.c("surfaceContainer"));
@@ -187,7 +203,15 @@ impl Controls {
         if ready {
             let (hint, color) = if self.invalid { ("Enter a duration from 0:01 to 99:59:59", "error") }
                 else { ("Minutes, m:ss or h:mm:ss", "onSurfaceVariant") };
-            c.text(hint, R::new(x, action_row + ROW_H + tk::SP_S, width, FOOT_H), txt(12.0, 400), theme.c(color), Align::Left);
+            let font = txt(HINT_FONT, 400);
+            if width >= HINT_INLINE_MIN_W {
+                // beside Start, centered on the row, wrapping to a second line when the field is wide
+                let w = x + width - bx;
+                let h = c.g.measure_wrapped(hint, font, w).min(ROW_H);
+                c.para(hint, R::new(bx, action_row + (ROW_H - h) / 2.0, w, h), font, theme.c(color), Align::Left);
+            } else {
+                c.text(hint, R::new(x, action_row + ROW_H + tk::SP_S, width, FOOT_H), font, theme.c(color), Align::Left);
+            }
         }
     }
 
@@ -261,6 +285,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_wide_ready_timer_puts_its_hint_beside_start_not_below() {
+        let base = tk::ISLAND_HEAD_H + ROW_H;
+        assert_eq!(height(390.0, false), base, "no hint line of its own");
+        assert_eq!(height(340.0, false), base + tk::SP_S + FOOT_H, "too narrow: the hint goes below");
+        assert_eq!(height(390.0, true), base, "a running timer has no hint");
+    }
+
+    #[test]
+    fn the_field_fits_its_text_up_to_its_cap() {
+        assert_eq!(digits_as_zero("12:59"), "00:00");
+        assert_eq!(digits_as_zero("1:05:09"), "0:00:00");
+        let short = field_w(56.0, 400.0);
+        assert_eq!(short, 56.0 + 2.0 * tk::CARD_INSET + CARET_ROOM, "\"5:00\" gets a field its own size");
+        assert!(short < FIELD_W, "no empty space after a short time");
+        assert_eq!(field_w(500.0, 400.0), FIELD_W, "a long time stops at the cap");
+        assert_eq!(field_w(56.0, 60.0), 60.0, "a narrow panel caps it too");
+    }
+
+    #[test]
     fn duration_accepts_minutes_and_clock_formats() {
         for (text, seconds) in [("5", 300), ("0:03", 3), ("01:02:03", 3723), ("99:59:59", MAX_SECONDS)] {
             assert_eq!(parse_duration(text), Some(Duration::from_secs(seconds)));
@@ -318,7 +361,7 @@ mod tests {
         let mut cx = Ctx::new(false);
         let mut controls = Controls::default();
         let now = Instant::now();
-        for width in [240.0, INLINE_MIN_W, 390.0] {
+        for width in [240.0, INLINE_MIN_W, HINT_INLINE_MIN_W, 390.0] {
             for state in [State::Ready, State::Paused(Duration::from_secs(MAX_SECONDS)), State::Finished] {
                 cx.countdown.state = state;
                 let h = height(width, cx.countdown.active());
@@ -329,6 +372,10 @@ mod tests {
                 for (r, _) in &c.hits {
                     assert!(r.x >= 0.0 && r.x + r.w <= width);
                     assert!(r.y >= 0.0 && r.y + r.h <= h);
+                }
+                for t in &c.texts {
+                    assert!(t.rect.x >= 0.0 && t.rect.x + t.rect.w <= width + 0.5, "{:?} runs past the right edge at {width}", t.text);
+                    assert!(t.rect.y >= 0.0 && t.rect.y + t.rect.h <= h + 0.5, "{:?} runs past the bottom at {width}", t.text);
                 }
                 let a = c.hits[0].0;
                 let b = c.hits[1].0;

@@ -1,6 +1,9 @@
 //! A one-shot timer shared by both island panels and the bar.
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::mpsc::{self, RecvTimeoutError, Sender},
+    time::{Duration, Instant},
+};
 
 use crate::{
     app::Ctx,
@@ -56,6 +59,10 @@ impl Default for Countdown {
 impl Countdown {
     pub fn active(&self) -> bool { self.state != State::Ready }
 
+    pub fn deadline(&self) -> Option<Instant> {
+        match self.state { State::Running(deadline) => Some(deadline), _ => None }
+    }
+
     fn start(&mut self, duration: Duration, now: Instant) {
         self.duration = duration;
         self.state = State::Running(now + duration);
@@ -108,6 +115,26 @@ impl Countdown {
             State::Finished => Some((true, "alarm", "Timer done".into())),
         }
     }
+}
+
+/// Wakes the app at the current deadline even when Windows defers its periodic UI timer.
+/// One worker handles replacements and pauses without keeping older countdowns alive.
+pub fn alarm(mut elapsed: impl FnMut() + Send + 'static) -> std::io::Result<Sender<Option<Instant>>> {
+    let (tx, rx) = mpsc::channel::<Option<Instant>>();
+    std::thread::Builder::new().name("countdown-alarm".into()).spawn(move || {
+        let mut deadline: Option<Instant> = None;
+        loop {
+            deadline = match deadline {
+                Some(at) => match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
+                    Ok(next) => next,
+                    Err(RecvTimeoutError::Timeout) => { elapsed(); None }
+                    Err(RecvTimeoutError::Disconnected) => break,
+                },
+                None => match rx.recv() { Ok(next) => next, Err(_) => break },
+            };
+        }
+    })?;
+    Ok(tx)
 }
 
 /// `text` with every digit as 0: its width doesn't change as the time counts down, so the buttons beside it stay put.
@@ -332,6 +359,19 @@ mod tests {
         timer.reset();
         assert!(!timer.active());
         assert_eq!(timer.display(later), "0:03");
+    }
+
+    #[test]
+    fn alarm_waits_for_the_replacement_deadline_and_fires_once() {
+        let (fired, wakes) = mpsc::channel();
+        let updates = alarm(move || { fired.send(Instant::now()).unwrap(); }).unwrap();
+        let later = Instant::now() + Duration::from_secs(30);
+        updates.send(Some(later)).unwrap();
+        updates.send(None).unwrap();
+        let deadline = Instant::now() + Duration::from_millis(15);
+        updates.send(Some(deadline)).unwrap();
+        assert!(wakes.recv_timeout(Duration::from_secs(2)).unwrap() >= deadline);
+        assert_eq!(wakes.recv_timeout(Duration::from_millis(30)), Err(RecvTimeoutError::Timeout));
     }
 
     #[test]

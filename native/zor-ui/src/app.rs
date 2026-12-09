@@ -126,6 +126,13 @@ pub fn post(job: Job) {
     unsafe { let _ = PostMessageW(HWND(MSG_HWND.load(Ordering::Relaxed) as *mut _), WM_APP, WPARAM(0), LPARAM(0)); }
 }
 
+fn tick_countdown(cx: &mut Ctx) {
+    if cx.countdown.tick(std::time::Instant::now()) {
+        cx.ver += 1;
+        proc::run_bg(&cx.cfg, "toggles", &["-Action", "timer-done", "-Value", "countdown"]);
+    }
+}
+
 pub struct App {
     pub g: Gfx,
     pub cx: Ctx,
@@ -165,6 +172,7 @@ pub struct App {
     /// Consecutive ticks that disagreed with `game`.
     game_votes: u8,
     started: bool,
+    countdown_alarm: Option<mpsc::Sender<Option<std::time::Instant>>>,
     _streams: Vec<proc::Stream>,
 }
 
@@ -277,7 +285,8 @@ impl App {
             cfg_file: Watched::new(pack.join("config.json")),
             ws_main: None,
             theme_file: Watched::new(pack.join("theme.json")),
-            cpu: util::Cpu::new(), netmon: sys::NetMon::default(), ticks: 0, msg, frame: FrameSchedule::default(), hires: false, game: None, game_votes: 0, started: false, _streams: vec![],
+            cpu: util::Cpu::new(), netmon: sys::NetMon::default(), ticks: 0, msg, frame: FrameSchedule::default(),
+            hires: false, game: None, game_votes: 0, started: false, countdown_alarm: None, _streams: vec![],
         };
         app.reload();
         assist::wake_sync(&app.cx.cfg);
@@ -551,10 +560,7 @@ impl App {
     }
 
     fn tick(&mut self) {
-        if self.cx.countdown.tick(std::time::Instant::now()) {
-            self.cx.ver += 1;
-            proc::run_bg(&self.cx.cfg, "toggles", &["-Action", "timer-done", "-Value", "countdown"]);
-        }
+        tick_countdown(&mut self.cx);
         self.game_check();
         if self.game.is_some() { return; }
         self.bars_for_fullscreen();
@@ -896,6 +902,19 @@ impl App {
         self.cx.ver += 1;
         // Timer controls also update the compact island immediately.
         if self.cx.countdown != countdown {
+            let deadline = self.cx.countdown.deadline();
+            if deadline != countdown.deadline() {
+                if deadline.is_some() && self.countdown_alarm.is_none() {
+                    match crate::countdown::alarm(|| post(Box::new(tick_countdown))) {
+                        Ok(alarm) => self.countdown_alarm = Some(alarm),
+                        Err(e) => crate::log::line(&format!("island timer: could not start the deadline worker, using the periodic tick: {e}")),
+                    }
+                }
+                if self.countdown_alarm.as_ref().is_some_and(|alarm| alarm.send(deadline).is_err()) {
+                    crate::log::line("island timer: deadline worker stopped, using the periodic tick");
+                    self.countdown_alarm = None;
+                }
+            }
             for bar in &mut self.bars { bar.update(&self.g, &self.cx, false); }
         }
         self.paint_pops(true);

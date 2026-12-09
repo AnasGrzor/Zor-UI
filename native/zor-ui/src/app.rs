@@ -51,6 +51,7 @@ pub struct Ctx {
     pub tray: Vec<tray::Icon>,
     pub notif: Option<Notif>,
     pub osd: Option<Osd>,
+    pub countdown: crate::countdown::Countdown,
     /// The agents (`zor-ui.agents`), read by the island and bar drawing. Passed in, so tests don't read the real data file.
     pub agents: Vec<serde_json::Value>,
     /// The apps holding the microphone and camera (polled every tick while the island shows it).
@@ -100,7 +101,7 @@ impl Ctx {
             cfg: Config::parse(""), theme: Theme::parse(""), state: State::load(conf::data_dir().join("state.json")),
             weather: None, claude: None, host: util::hostname(), cpu: 0.0, mem: 0.0, disk: 0.0,
             wm: Default::default(), media: None, sessions: vec![], audio: None, net: None, battery: sys::battery(), kb: String::new(), tray: vec![],
-            notif: None, osd: None, agents: vec![], privacy: Default::default(), clip_seq: 0, ver: 0, motion: true, all, actions: vec![],
+            notif: None, osd: None, countdown: Default::default(), agents: vec![], privacy: Default::default(), clip_seq: 0, ver: 0, motion: true, all, actions: vec![],
         }
     }
 
@@ -123,6 +124,13 @@ static MSG_HWND: AtomicIsize = AtomicIsize::new(0);
 pub fn post(job: Job) {
     if let Some(tx) = JOBS.get() { let _ = tx.lock().map(|t| t.send(job)); }
     unsafe { let _ = PostMessageW(HWND(MSG_HWND.load(Ordering::Relaxed) as *mut _), WM_APP, WPARAM(0), LPARAM(0)); }
+}
+
+fn tick_countdown(cx: &mut Ctx) {
+    if cx.countdown.tick(std::time::Instant::now()) {
+        cx.ver += 1;
+        proc::run_bg(&cx.cfg, "toggles", &["-Action", "timer-done", "-Value", "countdown"]);
+    }
 }
 
 pub struct App {
@@ -164,6 +172,7 @@ pub struct App {
     /// Consecutive ticks that disagreed with `game`.
     game_votes: u8,
     started: bool,
+    countdown_alarm: Option<mpsc::Sender<Option<std::time::Instant>>>,
     _streams: Vec<proc::Stream>,
 }
 
@@ -276,7 +285,8 @@ impl App {
             cfg_file: Watched::new(pack.join("config.json")),
             ws_main: None,
             theme_file: Watched::new(pack.join("theme.json")),
-            cpu: util::Cpu::new(), netmon: sys::NetMon::default(), ticks: 0, msg, frame: FrameSchedule::default(), hires: false, game: None, game_votes: 0, started: false, _streams: vec![],
+            cpu: util::Cpu::new(), netmon: sys::NetMon::default(), ticks: 0, msg, frame: FrameSchedule::default(),
+            hires: false, game: None, game_votes: 0, started: false, countdown_alarm: None, _streams: vec![],
         };
         app.reload();
         assist::wake_sync(&app.cx.cfg);
@@ -550,6 +560,7 @@ impl App {
     }
 
     fn tick(&mut self) {
+        tick_countdown(&mut self.cx);
         self.game_check();
         if self.game.is_some() { return; }
         self.bars_for_fullscreen();
@@ -696,7 +707,7 @@ impl App {
         let Some(rect) = mons.iter().copied().find(|m| pt.0 >= m.left && pt.0 < m.right && pt.1 >= m.top && pt.1 < m.bottom).or(mons.first().copied()) else { return };
         let s = dpi_scale(rect);
         let area = popup::area(name, (rect.right - rect.left) as f32 / s, (rect.bottom - rect.top) as f32 / s, self.cx.bar_edge());
-        let Some(view) = popup::make(name, area) else { return };
+        let Some(view) = popup::make(name, area, self.cx.countdown.active() && self.cx.cfg.get("island.panel.timer").as_bool() != Some(false)) else { return };
         // Other panels may still be finishing their exits.
         self.closing.retain(|w| w.part_name() != crate::perf::group(&format!("Zor UI / {name}")));
         let Ok(mut w) = Win::new(view, &format!("Zor UI / {name}"), rect.left, rect.top, if is_settings { Z::Normal } else { Z::Top }, false) else { return };
@@ -873,6 +884,7 @@ impl App {
 
     fn pop_msg(&mut self, pi: usize, msg: u32, wp: WPARAM, lp: LPARAM) {
         let name = self.pops[pi].name.clone();
+        let countdown = self.cx.countdown;
         match msg {
             WM_KEYDOWN if wp.0 == 0x1B && !self.pops[pi].win.view.captures_esc() => { self.close(&name); return; }
             WM_ACTIVATE if wp.0 & 0xFFFF == 0 => {
@@ -888,6 +900,23 @@ impl App {
             },
         }
         self.cx.ver += 1;
+        // Timer controls also update the compact island immediately.
+        if self.cx.countdown != countdown {
+            let deadline = self.cx.countdown.deadline();
+            if deadline != countdown.deadline() {
+                if deadline.is_some() && self.countdown_alarm.is_none() {
+                    match crate::countdown::alarm(|| post(Box::new(tick_countdown))) {
+                        Ok(alarm) => self.countdown_alarm = Some(alarm),
+                        Err(e) => crate::log::line(&format!("island timer: could not start the deadline worker, using the periodic tick: {e}")),
+                    }
+                }
+                if self.countdown_alarm.as_ref().is_some_and(|alarm| alarm.send(deadline).is_err()) {
+                    crate::log::line("island timer: deadline worker stopped, using the periodic tick");
+                    self.countdown_alarm = None;
+                }
+            }
+            for bar in &mut self.bars { bar.update(&self.g, &self.cx, false); }
+        }
         self.paint_pops(true);
         self.frames();
     }

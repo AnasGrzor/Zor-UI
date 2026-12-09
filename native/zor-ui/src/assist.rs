@@ -1152,14 +1152,14 @@ pub fn follow_heard(text: &str, step_waiting: bool) -> Follow {
     if t.is_empty() { return if step_waiting { Follow::Wait } else { Follow::End("nothing was heard") }; }
     let bare: String = t.to_lowercase().chars().filter(|c| c.is_alphanumeric() || *c == ' ' || *c == '\'').collect();
     let bare = bare.split_whitespace().collect::<Vec<_>>().join(" ");
-    if crate::buddy_chat::live::is_end(t) || THANKS.contains(&bare.as_str()) { return Follow::End("you said that's all"); }
+    if crate::buddy_chat::is_live_end(t) || THANKS.contains(&bare.as_str()) { return Follow::End("you said that's all"); }
     Follow::Ask
 }
 
 /// After an answer: waits until the buddy's voice is quiet, then asks the app to open the mic for a follow-up. Gives up when a
 /// newer request or a cancel came meanwhile (`WALK` moved on from `id`) or the conversation ended.
 fn listen_after_voice(id: u32) {
-    std::thread::sleep(crate::buddy_chat::live::SPEAK_GRACE); // the answer reaches the voice queue a moment after the bubble
+    std::thread::sleep(crate::buddy_chat::LIVE_SPEAK_GRACE); // the answer reaches the voice queue a moment after the bubble
     let t0 = std::time::Instant::now();
     while !crate::voice::idle() && t0.elapsed().as_secs() < VOICE_WAIT_S {
         if WALK.load(Ordering::SeqCst) != id || !talking() { return; }

@@ -7,6 +7,8 @@
 
 mod live;
 
+pub(crate) use live::{is_end as is_live_end, SPEAK_GRACE as LIVE_SPEAK_GRACE};
+
 use crate::{
     agent::{self, history},
     app::{Action, Ctx},

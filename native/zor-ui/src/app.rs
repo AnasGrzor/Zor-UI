@@ -84,6 +84,8 @@ pub enum Action {
     CloseMenu,
     /// Runs a command as if `zorui.exe --open` had sent it ("buddy listen").
     Command(String),
+    Dictate(Option<crate::dictation::Focus>, std::sync::Arc<std::sync::atomic::AtomicBool>),
+    CopyDictation,
     /// Shows the dock's window previews for an app, or closes them (None).
     Peek(Option<crate::peek::Req>),
 }
@@ -785,6 +787,8 @@ impl App {
                     Action::Menu(items, at) => self.show_menu(items, at),
                     Action::CloseMenu => { self.menu = None; self.frames(); }
                     Action::Command(t) => self.command(&t),
+                    Action::Dictate(target, released) => crate::dictation::start(self, target, released),
+                    Action::CopyDictation => crate::dictation::copy(self.msg),
                     Action::Peek(r) => crate::peek::apply(self, r),
                 }
             }
@@ -832,18 +836,22 @@ impl App {
 
     /// A message from `zorui.exe --open <name>`.
     pub fn command(&mut self, text: &str) {
+        let voice_shortcut = matches!(text, "buddy listen" | "buddy look") || text.starts_with("buddy listen-in ");
+        if voice_shortcut && crate::dictation::active() {
+            crate::log::line("dictation: Buddy shortcut ignored while dictation is active");
+            return;
+        }
         // Live mode in the buddy chat: the hotkey taps its orb (cuts the voice and listens) instead of starting a new request
         if text == "buddy listen" && crate::buddy_chat::live_tap() { return; }
         // Handle screen follow-ups before the general "buddy look" command.
         if text == assist::LOOK_FOLLOW {
-            if pill::active() || assist::busy() || !assist::talking() { crate::log::line("screen talk: follow-up listen skipped, the mic is in use, a request runs, or the conversation ended"); }
+            if pill::active() || crate::dictation::active() || assist::busy() || !assist::talking() { crate::log::line("screen talk: follow-up listen skipped, the mic is in use, a request runs, or the conversation ended"); }
             else { pill::open(self); assist::listen_follow(&self.cx.cfg); }
             return;
         }
         if text == "buddy listen" || text.starts_with("buddy look") || text.starts_with("buddy ask ") || text.starts_with("buddy listen-in ") {
             if !assist::enabled(&self.cx.cfg) { assist::say_later("Voice commands are off. Turn them on in Settings, Voice.", 5.0); return; }
-            let hotkey = text == "buddy listen" || text == "buddy look" || text.starts_with("buddy listen-in ");
-            if hotkey && pill::active() { if !assist::press_again(&self.cx.cfg) { assist::cancel(); } return; } // the hotkey toggles
+            if voice_shortcut && pill::active() { if !assist::press_again(&self.cx.cfg) { assist::cancel(); } return; } // the hotkey toggles
             // the chat window's mic: what is said goes to that chat
             if let Some(conv) = text.strip_prefix("buddy listen-in ") { pill::open(self); assist::listen_into(&self.cx.cfg, false, Some(conv.to_string())); return; }
             if let Some(said) = text.strip_prefix("buddy look ") { assist::ask_look(&self.cx.cfg, said); return; }

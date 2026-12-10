@@ -1292,6 +1292,7 @@ impl Bar {
                 match crate::app::Notif::target(&cx.notif, hub::now_ms()) {
                     Some(crate::bridge::claude_acct::CANCEL) => crate::bridge::claude_acct::cancel(), // the auto-switch banner
                     Some(crate::assist::OPEN_CHAT) => cx.actions.push(crate::app::Action::open("buddy-chat")), // the buddy's answer
+                    Some(crate::dictation::COPY) => cx.actions.push(crate::app::Action::CopyDictation),
                     // a notification: show what it said in the island (its Open button launches the app)
                     Some(_) => if let Some(last) = hub::get("zor-ui.notifLast") {
                         hub::set("zor-ui.notifOpen", Some(last));

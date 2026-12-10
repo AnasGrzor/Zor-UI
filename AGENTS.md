@@ -17,6 +17,8 @@ For changes to the application:
 
 For Zor UI changes, run `cargo build --profile dev --bin zorui` from `native/zor-ui` and exercise the changed feature in `target/debug/zorui.exe`. The repo-wide Codex and Claude Code hooks run the same build on every Stop and SubagentStop event. Cargo reuses the cached build on unchanged turns.
 
+Every Zor UI installation must use an optimized executable, including local installs for testing. For a local install, run `cargo build --locked --profile dev-release --bin zorui` from `native/zor-ui` and install `target/dev-release/zorui.exe`. The `dev` profile is for verification only. Before starting the installed app, verify that `%LOCALAPPDATA%\zor-ui\zorui.exe` matches the optimized build by SHA-256.
+
 For shipping, build and package with `scripts/build-release.ps1`. Verify the public release executable and read its log before publishing.
 
 Before returning to the user, state what you ran and what you observed in the new build. "It compiles" and "tests pass" are supporting evidence only; neither is an acceptable completion claim by itself. Never claim runtime verification you did not perform.

@@ -2,7 +2,7 @@
 //! edited in Settings works at once. Window commands still go to GlazeWM over its IPC (`glaze::command`).
 
 use crate::conf::Config;
-use std::sync::{atomic::{AtomicBool, AtomicU64, Ordering}, mpsc, Mutex, OnceLock};
+use std::{cell::RefCell, sync::{atomic::{AtomicBool, AtomicU64, Ordering}, mpsc, Arc, Mutex, OnceLock}};
 
 pub const WIN: u32 = 1;
 pub const ALT: u32 = 2;
@@ -20,6 +20,7 @@ const TAPS: &[(&str, u32)] = &[("LWin", 0x5B), ("RWin", 0x5C), ("LAlt", 0xA4), (
 pub enum Do {
     /// A command for the app, as `zorui.exe --open` sends it ("open settings", "buddy listen", "restart").
     Zor(String),
+    Dictate,
     /// `zorui.exe --script <args>`, no window.
     Script(String),
     /// A program from PATH or App Paths ("wt", "explorer ms-screenclip:").
@@ -105,6 +106,7 @@ pub const BINDS: &[Bind] = &[
     b!("dock-new-7", "Dock", "Dock app 7: a new window", ["{d}+Shift+7"], Zor, "dock new 7"),
     b!("dock-new-8", "Dock", "Dock app 8: a new window", ["{d}+Shift+8"], Zor, "dock new 8"),
     b!("dock-new-9", "Dock", "Dock app 9: a new window", ["{d}+Shift+9"], Zor, "dock new 9"),
+    Bind { id: "dictate", group: "Shell", label: "Dictate into the focused app (hold to talk)", keys: &["{m}+Shift+D"], act: || Do::Dictate },
 ];
 
 /// Group names in the order the page shows them, with their icon.
@@ -306,6 +308,17 @@ static RECORDED: Mutex<Option<Option<String>>> = Mutex::new(None);
 static TX: OnceLock<Mutex<mpsc::Sender<Do>>> = OnceLock::new();
 static HELD_TX: OnceLock<Mutex<mpsc::Sender<Vec<u32>>>> = OnceLock::new();
 
+thread_local! {
+    // The hook sees the release even when the app is busy or the eaten key never reaches Windows.
+    static DICTATION_KEY: RefCell<Option<(u32, Arc<AtomicBool>)>> = const { RefCell::new(None) };
+}
+
+fn release_dictation_key(held: &mut Option<(u32, Arc<AtomicBool>)>, vk: u32) {
+    if held.as_ref().is_some_and(|(key, _)| *key == vk) {
+        if let Some((_, released)) = held.take() { released.store(true, Ordering::Release); }
+    }
+}
+
 /// Where the hook lists the keys it ate while they are down. Windows never sees those keys, so a program that
 /// waits for a release (the buddy's Hold dictation runs in its own process) reads them here.
 fn held_file() -> std::path::PathBuf { std::env::temp_dir().join("zorui-keys-held") }
@@ -364,6 +377,9 @@ unsafe extern "system" fn hook(code: i32, wp: windows::Win32::Foundation::WPARAM
         let k = &*(lp.0 as *const KBDLLHOOKSTRUCT);
         if k.flags.0 & LLKHF_INJECTED.0 == 0 {
             let down = matches!(wp.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+            if !down {
+                DICTATION_KEY.with_borrow_mut(|held| release_dictation_key(held, k.vkCode));
+            }
             // try_lock: never make the whole keyboard wait for another thread
             if let Ok(mut s) = SHARED.try_lock() {
                 // the real state, since a key-up the hook missed would leave Win "held" (Win+Enter after unlock)
@@ -379,7 +395,19 @@ unsafe extern "system" fn hook(code: i32, wp: windows::Win32::Foundation::WPARAM
                     Out::Swallow => return LRESULT(1),
                     Out::Quiet => quiet(bit),
                     Out::Fire(i) => {
-                        if let Some(Ok(tx)) = TX.get().map(|t| t.lock()) { let _ = tx.send(s.combos[i].2.clone()); }
+                        let action = &s.combos[i].2;
+                        if *action == Do::Dictate {
+                            DICTATION_KEY.with_borrow_mut(|held| {
+                                if held.is_none() {
+                                    let released = Arc::new(AtomicBool::new(false));
+                                    let target = crate::dictation::Focus::capture();
+                                    *held = Some((k.vkCode, released.clone()));
+                                    crate::app::post(Box::new(move |cx| cx.actions.push(crate::app::Action::Dictate(target, released))));
+                                }
+                            });
+                        } else if let Some(Ok(tx)) = TX.get().map(|t| t.lock()) {
+                            let _ = tx.send(action.clone());
+                        }
                         quiet(mods | bit);
                         if bit == 0 { return LRESULT(1); }
                     }
@@ -414,6 +442,7 @@ fn run(d: Do) {
     const NO_WINDOW: u32 = 0x0800_0000;
     match d {
         Do::Zor(c) => crate::app::post(Box::new(move |cx| cx.actions.push(crate::app::Action::Command(c)))),
+        Do::Dictate => unreachable!("dictation starts in the hook so it can track key release"),
         Do::Wm(c) => crate::glaze::command(&c),
         Do::Script(a) => {
             let Ok(exe) = std::env::current_exe() else { return };
@@ -557,6 +586,28 @@ mod tests {
         assert_eq!(t.event(false, 0xA4, &combos, false), Out::Pass);
         assert_eq!(t.event(true, I, &combos, false), Out::Pass, "no Alt, no fire");
         assert_eq!(t.mods(), 0);
+    }
+
+    #[test]
+    fn dictation_uses_the_configured_shortcut_and_finishes_only_on_its_key_up() {
+        let c = cfg(r#"{"keybinds":{"dictate":["Alt+Shift+Y"]}}"#);
+        let binds = resolve(&c);
+        let index = binds.iter().position(|b| b.2 == Do::Dictate).unwrap();
+        let combos: Vec<_> = binds.iter().map(|b| (b.0, b.1)).collect();
+        let key = u32::from(b'Y');
+        let mut tracker = Tracker::new();
+        assert_eq!(tracker.event(true, 0xA4, &combos, false), Out::Pass);
+        assert_eq!(tracker.event(true, 0xA0, &combos, false), Out::Pass);
+        assert_eq!(tracker.event(true, key, &combos, false), Out::Fire(index));
+        assert_eq!(tracker.event(true, key, &combos, false), Out::Swallow);
+        let released = Arc::new(AtomicBool::new(false));
+        let mut held = Some((key, released.clone()));
+        release_dictation_key(&mut held, 0xA0);
+        assert!(!released.load(Ordering::Acquire));
+        release_dictation_key(&mut held, key);
+        assert!(released.load(Ordering::Acquire));
+        assert!(held.is_none());
+        assert_eq!(tracker.event(false, key, &combos, false), Out::Swallow);
     }
 
     #[test]

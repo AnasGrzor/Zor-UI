@@ -1178,7 +1178,7 @@ fn stop_listening() {
 
 /// Test stand-in for the microphone: `ZORUI_TEST_WAVS` (comma-separated WAV paths) feeds one file to each listen, in order,
 /// through the recorder's `--wav`. Unset, the mic is used.
-fn test_wav() -> Option<String> {
+pub(crate) fn test_wav() -> Option<String> {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let list = std::env::var("ZORUI_TEST_WAVS").ok()?;
     let w = list.split(',').map(str::trim).filter(|w| !w.is_empty()).nth(NEXT.fetch_add(1, Ordering::SeqCst))?.to_string();
@@ -1214,13 +1214,13 @@ pub fn fallback_note(err: &str) -> String {
 }
 
 /// Bridge flags that turn off echo cancellation or noise suppression, when Settings has them off.
-fn clean_args(cfg: &Config) -> Vec<String> {
+pub(crate) fn clean_args(cfg: &Config) -> Vec<String> {
     let off = |k: &str| cfg.get(k).as_bool() == Some(false);
     [("buddies.echoCancel", "--no-echo"), ("buddies.denoise", "--no-denoise")].iter().filter(|(k, _)| off(k)).map(|(_, f)| f.to_string()).collect()
 }
 
 /// Bridge arguments for the speech model folder and microphone name; empty ones are left out.
-fn listen_args(model: &str, mic: &str, mode: &str) -> Vec<String> {
+pub(crate) fn listen_args(model: &str, mic: &str, mode: &str) -> Vec<String> {
     let mode = if mode == "auto" { "" } else { mode }; // Auto is what the recorder does without the flag
     [("--model", model), ("--mic", mic), ("--mode", mode)].iter().filter(|(_, v)| !v.trim().is_empty()).flat_map(|(k, v)| [k.to_string(), v.trim().to_string()]).collect()
 }
@@ -1308,10 +1308,11 @@ pub fn press_again(cfg: &Config) -> bool {
 static WAKE: Mutex<Option<(proc::Stream, Vec<String>)>> = Mutex::new(None);
 /// The latest settings, for the listener's thread: names and switches changed in Settings apply without restarting it.
 static WAKE_CFG: Mutex<Option<Config>> = Mutex::new(None);
+static WAKE_GENERATION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Starts or stops the "hey <name>" listener to match Settings, and restarts it when the microphone or speech model changes.
 pub fn wake_sync(cfg: &Config) {
-    let on = enabled(cfg) && cfg.get("buddies.wake").as_bool().unwrap_or(false);
+    let on = enabled(cfg) && cfg.get("buddies.wake").as_bool().unwrap_or(false) && !crate::dictation::active();
     if let Ok(mut c) = WAKE_CFG.lock() { *c = Some(Config(cfg.0.clone())); }
     let Ok(mut w) = WAKE.lock() else { return };
     let mut args = listen_args(cfg.str("buddies.model"), cfg.str("buddies.mic"), "auto");
@@ -1319,17 +1320,23 @@ pub fn wake_sync(cfg: &Config) {
     args.push("--wake".into());
     // the wake loop matches these words, so a new name restarts it
     args.extend(["--words".into(), wake_words(cfg).join(",")]);
-    if !on { *w = None; return; }
+    if !on {
+        if w.is_some() { WAKE_GENERATION.fetch_add(1, Ordering::SeqCst); }
+        *w = None;
+        return;
+    }
     if w.as_ref().is_some_and(|(_, a)| *a == args) { return; }
+    let generation = WAKE_GENERATION.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
     *w = None; // the old one lets go of the model first
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     // in a child process: its onnxruntime models (17 MB always, ~750 MB while Parakeet checks a phrase) stay out of this
     // process's heap. Hotkey dictation stays in-process, since hold-to-talk reads this process's keyboard hook state.
-    let s = proc::stream_child("buddy-listen", &a, |line| {
+    let s = proc::stream_child("buddy-listen", &a, move |line| {
         let v: Value = serde_json::from_str(line).unwrap_or(Value::Null);
         if let Some(e) = v["error"].as_str() { crate::log::line(&format!("wake listener: {e}")); }
         let Some(heard) = v["heard"].as_str() else { return };
         // the hotkey's recording or a running request already has these words
+        if generation != WAKE_GENERATION.load(Ordering::SeqCst) || crate::dictation::active() { return; }
         if crate::pill::active() || busy() { crate::log::line(&format!("wake: ignored {heard:?}, already listening or busy")); return; }
         let Some(cfg) = WAKE_CFG.lock().ok().and_then(|c| c.as_ref().map(|c| Config(c.0.clone()))) else { return };
         let words = wake_words(&cfg);

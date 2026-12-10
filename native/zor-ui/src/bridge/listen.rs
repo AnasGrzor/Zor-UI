@@ -37,7 +37,12 @@ const MODEL_FILES: [&str; 4] = ["encoder.int8.onnx", "decoder.int8.onnx", "joine
 const DLLS: [&str; 3] = ["sherpa-onnx-c-api.dll", "onnxruntime.dll", "onnxruntime_providers_shared.dll"];
 
 pub fn stream(_cfg: &crate::conf::Config, _name: &str, args: &[String], _stdin: &str, out: &Sink) {
-    listen(args, out);
+    listen(args, out, None);
+}
+
+/// The desktop dictation shortcut supplies its own release signal from the key hook.
+pub fn dictate(args: &[String], out: &Sink, released: &AtomicBool) {
+    listen(args, out, Some(released));
 }
 
 fn arg<'a>(args: &'a [String], flag: &str) -> &'a str {
@@ -93,7 +98,7 @@ fn windows_transcribe(audio: &[f32]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
 
-fn listen(args: &[String], out: &Sink) {
+fn listen(args: &[String], out: &Sink, released: Option<&AtomicBool>) {
     if args.iter().any(|a| a == "--wake") { return wake(args, out); }
     let wav = arg(args, "--wav");
     let dir = parakeet_dir(arg(args, "--model"));
@@ -106,7 +111,7 @@ fn listen(args: &[String], out: &Sink) {
     std::thread::scope(|sc| {
         let worker = loader.map(|l| sc.spawn(|| partials(l, &live, &stop, out)));
         let audio = if wav.is_empty() {
-            record(arg(args, "--mic"), dictate_mode(arg(args, "--mode")), out, worker.is_some().then_some(&live), &stop_file(), clean(args))
+            record(arg(args, "--mic"), dictate_mode(arg(args, "--mode")), out, worker.is_some().then_some(&live), &stop_file(), clean(args), released)
         } else {
             out.emit(&json!({ "state": "listening" }));
             read_wav(Path::new(wav))
@@ -150,7 +155,7 @@ fn wake(args: &[String], out: &Sink) {
     };
     let never = std::env::temp_dir().join("zorui-wake-never"); // nobody writes it: only dropping the stream ends the loop
     while !out.stopped() {
-        match record(mic, Dictate::Auto, out, None, &never, clean) {
+        match record(mic, Dictate::Auto, out, None, &never, clean, None) {
             // a muted or missing mic: try again later instead of spinning
             Err(e) => { out.emit(&json!({ "error": e })); for _ in 0..300 { if out.stopped() { return; } std::thread::sleep(Duration::from_millis(100)); } }
             // under half a second is a cough or a click, not "hey" and a name
@@ -177,7 +182,7 @@ fn spot(k: Spotter, words: &[String], dir: &str, mic: &str, wav: &str, clean: Cl
     let mut once = false;
     while !out.stopped() && !once {
         once = !wav.is_empty();
-        match if once { read_wav(Path::new(wav)) } else { record(mic, Dictate::Auto, out, None, &never, clean) } {
+        match if once { read_wav(Path::new(wav)) } else { record(mic, Dictate::Auto, out, None, &never, clean, None) } {
             // a muted or missing mic: try again later instead of spinning
             Err(e) => { out.emit(&json!({ "error": e })); for _ in 0..300 { if out.stopped() { return; } std::thread::sleep(Duration::from_millis(100)); } }
             // under half a second is a cough or a click, not "hey" and a name
@@ -338,11 +343,11 @@ pub fn clean(args: &[String]) -> Clean {
 static ECHO_BROKEN: AtomicBool = AtomicBool::new(false);
 
 /// `stop`: the file whose appearance ends the recording (`stop_file` for the hotkey).
-fn record(mic: &str, mode: Dictate, out: &Sink, live: Option<&Mutex<Vec<f32>>>, stop: &Path, clean: Clean) -> Result<Option<Vec<f32>>, String> {
-    let held = if mode == Dictate::Hold { keys_down() } else { vec![] };
+fn record(mic: &str, mode: Dictate, out: &Sink, live: Option<&Mutex<Vec<f32>>>, stop: &Path, clean: Clean, released: Option<&AtomicBool>) -> Result<Option<Vec<f32>>, String> {
+    let held = if mode == Dictate::Hold && released.is_none() { keys_down() } else { vec![] };
     // released before we even started: nothing to hold, so stop on silence like Auto
-    let mode = if mode == Dictate::Hold && held.is_empty() { Dictate::Auto } else { mode };
-    let _ = std::fs::remove_file(stop);
+    let mode = if mode == Dictate::Hold && held.is_empty() && released.is_none() { Dictate::Auto } else { mode };
+    if released.is_none() { let _ = std::fs::remove_file(stop); }
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let e = |what: &str| { let what = what.to_string(); move |err: windows::core::Error| format!("{what}: {err}") };
@@ -369,8 +374,9 @@ fn record(mic: &str, mode: Dictate, out: &Sink, live: Option<&Mutex<Vec<f32>>>, 
         let result = (|| -> windows::core::Result<()> {
             while !out.stopped() {
                 std::thread::sleep(Duration::from_millis(10));
-                if stop_wanted(mode, &held, stop) { return Ok(()); }
-                if !any && started.elapsed() > Duration::from_secs(3) { stalled = true; break; } // a muted or unplugged mic delivers nothing
+                if released.is_none() && stop_wanted(mode, &held, stop) { return Ok(()); }
+                let finishing = released.is_some_and(|key| key.load(Ordering::Acquire));
+                if !finishing && !any && started.elapsed() > Duration::from_secs(3) { stalled = true; break; } // a muted or unplugged mic delivers nothing
                 if let Some(a) = &echo { a.read(&mut pending)?; }
                 while let Some((_, cap)) = plain.as_ref().filter(|(_, c)| c.GetNextPacketSize().is_ok_and(|n| n > 0)) {
                     let (mut data, mut frames, mut flags) = (std::ptr::null_mut::<u8>(), 0u32, 0u32);
@@ -380,8 +386,9 @@ fn record(mic: &str, mode: Dictate, out: &Sink, live: Option<&Mutex<Vec<f32>>>, 
                     else { pending.extend_from_slice(std::slice::from_raw_parts(data as *const f32, frames as usize)); }
                     cap.ReleaseBuffer(frames)?;
                 }
-                while pending.len() >= chunk {
-                    let a: Vec<f32> = pending.drain(..chunk).collect();
+                // Dictation keeps the last partial chunk so releasing the key doesn't cut off a word.
+                while pending.len() >= chunk || (finishing && !pending.is_empty()) {
+                    let a: Vec<f32> = pending.drain(..chunk.min(pending.len())).collect();
                     let a = match denoise.as_mut() { Some(d) => d.run(&a), None => a };
                     any = true;
                     if let Some(l) = live { if let Ok(mut l) = l.lock() { l.extend_from_slice(&a); } }
@@ -390,6 +397,7 @@ fn record(mic: &str, mode: Dictate, out: &Sink, live: Option<&Mutex<Vec<f32>>>, 
                     out.emit(&json!({ "level": (rms * 1e4).round() / 1e4, "peak": (peak * 1e4).round() / 1e4, "floor": (vad.level * 1e4).round() / 1e4 })); // the pill's waveform, clipping and silence
                     if done { return Ok(()); }
                 }
+                if finishing { return Ok(()); }
             }
             Ok(())
         })();
@@ -399,7 +407,7 @@ fn record(mic: &str, mode: Dictate, out: &Sink, live: Option<&Mutex<Vec<f32>>>, 
             crate::log::line(&format!("echo cancellation gave no audio, recording without it: {result:?}"));
             ECHO_BROKEN.store(true, Ordering::Relaxed);
             drop((echo, denoise));
-            return record(mic, mode, out, live, stop, clean);
+            return record(mic, mode, out, live, stop, clean, released);
         }
         result.map_err(e("microphone"))?;
         if stalled { return Err("No audio is coming from the microphone. Check that it is plugged in, not muted, and allowed under Settings > Privacy > Microphone.".into()); }

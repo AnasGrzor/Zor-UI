@@ -185,7 +185,7 @@ pub fn open(app: &mut App) {
 /// Closes the window once the pill is hidden (every second), or if it was never told to hide.
 pub fn sync(app: &mut App) {
     let stuck = SINCE.lock().ok().and_then(|s| *s).is_some_and(|t| t.elapsed().as_secs() > 45);
-    if stuck { set(0); }
+    if stuck && !crate::dictation::active() { set(0); }
     if STATE.load(Ordering::Relaxed) != 0 || closing().is_some_and(|k| k < 1.1) { return; }
     let at = HWND_PILL.load(Ordering::Relaxed);
     if let Some(i) = app.wins.iter().position(|w| at != 0 && w.hwnd.0 as isize == at) {
@@ -238,7 +238,7 @@ impl View for Pill {
 
     fn input(&mut self, ev: Input, _cx: &mut Ctx) {
         // the stop button ends the recording and sends what was said, like the hotkey in Toggle mode
-        if let Input::Click(STOP, Btn::Left) = ev { if listening() { crate::bridge::listen::request_finish(); } }
+        if let Input::Click(STOP, Btn::Left) = ev { if listening() && !crate::dictation::active() { crate::bridge::listen::request_finish(); } }
     }
 
     fn paint(&mut self, c: &mut Canvas, cx: &Ctx) {
@@ -302,7 +302,7 @@ impl View for Pill {
             c.rect(R::new(x0 + (i as f32 - phase) * 6.5, mid - h / 2.0, 3.5, h), 1.75, alpha(col, fade * edge * lit));
         }
         let lx = x0 + BARS as f32 * 6.5 + 4.0;
-        let stop = listening && out == 0.0;
+        let stop = listening && out == 0.0 && !crate::dictation::active();
         let w = p.x + p.w - lx - 12.0 - if stop { STOP_D + 6.0 } else { 0.0 };
         let secs = self.listen_since.map_or(0.0, |s| s.elapsed().as_secs_f32());
         c.text(status(state, speaking, clipping, look), R::new(lx, p.y + 6.0, w, 22.0), txt(13.0, 500), alpha(col, fade), Align::Left);

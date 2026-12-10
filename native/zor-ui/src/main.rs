@@ -14,6 +14,7 @@ mod conf;
 mod countdown;
 mod creator;
 mod desk;
+mod dictation;
 mod drive;
 mod driveframe;
 mod dock;

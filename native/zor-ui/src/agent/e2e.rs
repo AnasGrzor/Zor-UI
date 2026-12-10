@@ -78,14 +78,16 @@ fn tools(rec: &Shared, answer: impl Fn(&Call) -> Result<String, String> + 'stati
     })
 }
 
-/// One test at a time on the shared database. The task table is emptied first, so each test sees only its own rows.
-fn fresh_db() -> MutexGuard<'static, ()> {
+/// One test at a time on the shared database. The task table is emptied first, so each test sees only its own rows. The scheduled-run
+/// mark is read when a task is saved, so the RUNNING lock is held too (jobs.rs).
+fn fresh_db() -> (MutexGuard<'static, ()>, MutexGuard<'static, ()>) {
+    let running = jobs::RUNNING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
     let guard = memory::SHARED_DB_TESTS.lock().unwrap_or_else(|e| e.into_inner());
     memory::with_app(|c| {
         tasks::setup(c).unwrap();
         c.execute("DELETE FROM tasks", []).unwrap();
     }).unwrap();
-    guard
+    (running, guard)
 }
 
 fn cfg() -> Config { Config::parse(&json!({ "ai": { "model": "fake-model" } }).to_string()) }

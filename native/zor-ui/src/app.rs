@@ -296,6 +296,8 @@ impl App {
         buddy::sync(&mut app);
         // an interrupted task with a plan resumes from its next step, or waits for the user (agent::resume_on_start)
         crate::agent::resume_on_start();
+        // scheduled requests: one thread that checks every minute (agent::jobs)
+        crate::agent::jobs::start();
         // the chat bots (Discord, when built with the feature and enabled in Settings), on their own threads
         crate::messaging::sync();
         dock::sync(&mut app);
@@ -1113,7 +1115,7 @@ fn restart() {
         .creation_flags(0x0800_0000).spawn();
     if spawned.is_ok() {
         crate::appicon::remove(HWND(MSG_HWND.load(Ordering::Relaxed) as *mut _));
-        crate::voice::shutdown();
+        crate::voice::shutdown(); crate::mcp_user::shutdown();
         crate::taskband::release("restart");
         // not process::exit: its cleanup drops the windows, whose handlers panic on the already destroyed thread-locals (a crash report each restart)
         unsafe { let _ = windows::Win32::System::Threading::TerminateProcess(windows::Win32::System::Threading::GetCurrentProcess(), 0); }

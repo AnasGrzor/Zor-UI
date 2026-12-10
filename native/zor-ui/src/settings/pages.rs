@@ -160,6 +160,41 @@ fn shows_jump(sections: usize) -> bool { sections >= JUMP_MIN }
 
 fn px(min: f64, max: f64, step: f64) -> Sl { Sl { min, max, step, fmt: Fmt::Px } }
 
+/// Height of a scheduled-job row: a chip with `CHIP_EDGE_PAD` above and below.
+const JOB_ROW_H: f32 = crate::tokens::CHIP_H + 2.0 * crate::tokens::CHIP_EDGE_PAD;
+
+/// One scheduled job: its request and small line on the left, Pause or Resume and Cancel at the right end. Returns the row.
+fn job_row(p: &mut Pen, l: &crate::agent::jobs::Listed, offset: i64) -> Option<R> {
+    use crate::tokens::{SP_M, SP_S};
+    let j = &l.job;
+    let (pause, name) = if j.paused { ("Resume", "job-resume") } else { ("Pause", "job-pause") };
+    let wc = chip_w(p.c, "Cancel", false);
+    // the buttons and the gap between them, then SP_M between them and the text, as `Pen::left` leaves it
+    let right = chip_w(p.c, pause, false) + SP_S + wc + SP_M;
+    let (request, sub) = crate::agent::jobs::row_text(j, offset);
+    let r = p.row_sub(JOB_ROW_H, "schedule", &sub, right)?;
+    // the room `left` gives the label, as the row's own layout computes it
+    let room = p.left_w("schedule", right);
+    let label = fit_line(&request, room, |t| p.c.g.measure(t, txt(13.5, 400)).0);
+    p.left(r, "schedule", &label, &sub, right);
+    let id = l.key();
+    p.chip_right(r, None, "Cancel", Act::Do("job-cancel", id.clone()));
+    p.chip_right(R::new(r.x, r.y, r.w - wc - SP_S, r.h), None, pause, Act::Do(name, id));
+    Some(r)
+}
+
+/// `s` cut to fit `w` px on one line, with "…" when it was cut. `width` measures a text. Pure, so a test can check it.
+fn fit_line(s: &str, w: f32, width: impl Fn(&str) -> f32) -> String {
+    if width(s) <= w { return s.to_string(); }
+    let chars: Vec<char> = s.chars().collect();
+    let (mut lo, mut hi) = (0, chars.len());
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if width(&format!("{}…", chars[..mid].iter().collect::<String>().trim_end())) <= w { lo = mid } else { hi = mid - 1 }
+    }
+    format!("{}…", chars[..lo].iter().collect::<String>().trim_end())
+}
+
 /// One tile of the wallpaper / preset galleries.
 pub struct Tile { pub img: Option<PathBuf>, pub badge: String, pub title: String, pub sub: String, pub busy: bool, pub icon: &'static str, pub act: Act, pub current: bool, pub link: Option<String> }
 
@@ -256,6 +291,18 @@ impl Settings {
             let id = p.act(Act::Do("forget-memory", m.id.to_string()));
             ui::icon_btn(p.c, p.cx, R::new(r.x + r.w - 36.0, r.y + 4.0, 36.0, 36.0), id, "delete", IconKind::Plain, 20.0, false);
         }
+    }
+
+    /// The scheduled jobs, each with Pause or Resume and Cancel. They act on any conversation: this is the owner's page. Read through a
+    /// cache (`jobs::listing`), so a repaint never opens the database.
+    fn job_rows(&mut self, p: &mut Pen) {
+        let jobs = match crate::agent::jobs::listing() {
+            Ok(j) => j,
+            Err(_) => { p.note("Could not read the scheduled jobs.", 12.0); return; }
+        };
+        if jobs.is_empty() { p.note("No scheduled jobs.", 12.0); return; }
+        let offset = crate::agent::jobs::local_offset();
+        for l in &jobs { job_row(p, l, offset); }
     }
 
     fn custom_agents(&mut self, p: &mut Pen) {
@@ -1595,6 +1642,9 @@ impl Settings {
                 self.field_ui(p, &format!("key-{id}"), None, super::Kind::Secret, R::new(right - wsave - 12.0 - 240.0, r.y, 240.0, 40.0), ph, 17.0, false);
             }
         });
+        // every scheduled job of every conversation, desktop and Discord. A list with two buttons per row, not a look setting: no preview.
+        p.h2("schedule", "Scheduled jobs", "");
+        p.card(|p| self.job_rows(p));
         // the Discord bot, only in the build that has it. Its token goes in the same secret store as the keys above, through the same
         // save-key and clear-key actions. The switch and the token are not looks, so this card has no preview.
         #[cfg(feature = "discord")]
@@ -2093,6 +2143,51 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_long_job_request_is_cut_to_one_line_that_fits() {
+        let one_px = |t: &str| t.chars().count() as f32;
+        assert_eq!(fit_line("short", 10.0, one_px), "short");
+        let cut = fit_line("check my email and then my calendar", 12.0, one_px);
+        assert_eq!(cut, "check my em…");
+        assert!(one_px(&cut) <= 12.0);
+        assert_eq!(fit_line("anything", 0.0, one_px), "…", "no room still returns a valid line");
+    }
+
+    /// Draws one sample job row `w` wide and returns the row and the rects of its two buttons.
+    fn drawn_job_row(w: f32, paused: bool) -> (R, Vec<R>) {
+        use crate::{app::Ctx, gfx::{Canvas, Gfx}};
+        unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED); }
+        let g = Gfx::new(&conf::pack_dir().join(r"assets\fonts"), &std::env::temp_dir()).unwrap();
+        let mut px = vec![0u8; 800 * 800 * 4];
+        let mut c = Canvas::new(&g, &mut px, 800, 800, 1.0, 0).unwrap();
+        let cx = Ctx::new(false);
+        let job = crate::agent::jobs::Job { id: 1, schedule: "every day at 09:00".into(), request: "check my email".into(), conversation: "desktop".into(), next_run: 0, paused };
+        let l = crate::agent::jobs::Listed { job, created: 1 };
+        let row = {
+            let mut p = Pen::new(&mut c, &cx, 0.0, 0.0, w, 0.0, 800.0);
+            job_row(&mut p, &l, 0).expect("the row is on screen")
+        };
+        let mut chips: Vec<R> = c.hits.iter().map(|(r, _)| *r).collect();
+        chips.sort_by(|a, b| a.x.total_cmp(&b.x));
+        (row, chips)
+    }
+
+    #[test]
+    fn a_job_row_leaves_room_above_and_below_its_buttons() {
+        // CLAUDE.md: 6 px above and below a chip in its row, 8 px between neighbours, at a roomy width and a narrow one
+        for (w, paused) in [(600.0, false), (600.0, true), (360.0, false)] {
+            let (row, chips) = drawn_job_row(w, paused);
+            assert_eq!(chips.len(), 2, "Pause or Resume, and Cancel");
+            for c in &chips {
+                assert!(c.y - row.y >= 6.0, "{w}: {} px above a button", c.y - row.y);
+                assert!(row.y + row.h - (c.y + c.h) >= 6.0, "{w}: {} px below a button", row.y + row.h - (c.y + c.h));
+                assert!(c.x >= row.x && c.x + c.w <= row.x + row.w + 0.5, "{w}: a button leaves the row");
+            }
+            let (first, last) = (&chips[0], &chips[1]);
+            assert!(last.x - (first.x + first.w) >= 8.0, "{w}: buttons are {} px apart", last.x - (first.x + first.w));
+        }
+    }
 
     fn model_list() -> Vec<(String, String)> {
         [("claude-cli:haiku", "Claude subscription: Haiku"), ("gemini-cli:default", "Gemini subscription"), ("codex-cli:default", "ChatGPT subscription"),

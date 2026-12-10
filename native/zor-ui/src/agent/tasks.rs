@@ -2,7 +2,7 @@
 //! A task still running when the app closes is marked Interrupted on the next start. A request whose text looks like a
 //! secret is saved as "[private request]".
 
-use super::{memory, plan, provider, DESKTOP};
+use super::{jobs, memory, plan, provider, DESKTOP};
 use super::state::TaskStatus;
 use rusqlite::{params, Connection};
 use std::sync::{atomic::{AtomicBool, Ordering}, Once};
@@ -32,7 +32,9 @@ pub fn setup(conn: &Connection) -> rusqlite::Result<()> {
     add_missing(conn, "plan", "TEXT")?;
     add_missing(conn, "resumes", "INTEGER NOT NULL DEFAULT 0")?;
     // the conversation the request came from (agent.rs DESKTOP, or a remote chat's id); tasks made before it are desktop tasks
-    add_missing(conn, "conversation", "TEXT NOT NULL DEFAULT 'desktop'")
+    add_missing(conn, "conversation", "TEXT NOT NULL DEFAULT 'desktop'")?;
+    // a task of a scheduled run (jobs.rs): never resumed at start, and never the conversation's latest request
+    add_missing(conn, "scheduled", "INTEGER NOT NULL DEFAULT 0")
 }
 
 fn add_missing(conn: &Connection, col: &str, decl: &str) -> rusqlite::Result<()> { add_column(conn, "tasks", col, decl) }
@@ -93,7 +95,7 @@ pub struct Candidate { pub id: i64, pub request: String, pub steps: String, pub 
 /// The newest such task, if any.
 pub fn resume_candidate_on(conn: &Connection) -> rusqlite::Result<Option<Candidate>> {
     let mut stmt = conn.prepare("SELECT id, request, steps, plan, conversation FROM tasks WHERE status = 'Interrupted' AND plan IS NOT NULL
-        AND resumes = 0 AND request <> '[private request]' ORDER BY id DESC LIMIT 1")?;
+        AND resumes = 0 AND scheduled = 0 AND request <> '[private request]' ORDER BY id DESC LIMIT 1")?;
     let mut rows = stmt.query_map([], |r| Ok(Candidate { id: r.get(0)?, request: r.get(1)?, steps: r.get(2)?, plan: r.get(3)?, conversation: r.get(4)? }))?;
     rows.next().transpose()
 }
@@ -104,17 +106,17 @@ pub fn resume_mark_on(conn: &Connection, id: i64, now: i64) -> rusqlite::Result<
     Ok(())
 }
 
-/// Saves a new task of `conversation` in its first state. Returns its id.
-pub fn begin_in_on(conn: &Connection, request: &str, conversation: &str, now: i64) -> rusqlite::Result<i64> {
+/// Saves a new task of `conversation` in its first state. Returns its id. `scheduled` marks a task of a scheduled run (jobs.rs).
+pub fn begin_in_on(conn: &Connection, request: &str, conversation: &str, now: i64, scheduled: bool) -> rusqlite::Result<i64> {
     let saved = if memory::is_sensitive(request) { "[private request]" } else { request };
-    conn.execute("INSERT INTO tasks (request, status, started, updated, conversation) VALUES (?1, ?2, ?3, ?3, ?4)",
-        params![saved, format!("{:?}", TaskStatus::Planning), now, conversation])?;
+    conn.execute("INSERT INTO tasks (request, status, started, updated, conversation, scheduled) VALUES (?1, ?2, ?3, ?3, ?4, ?5)",
+        params![saved, format!("{:?}", TaskStatus::Planning), now, conversation, scheduled as i64])?;
     Ok(conn.last_insert_rowid())
 }
 
 /// `begin_in_on` for a request at the desktop.
 pub fn begin_on(conn: &Connection, request: &str, now: i64) -> rusqlite::Result<i64> {
-    begin_in_on(conn, request, DESKTOP, now)
+    begin_in_on(conn, request, DESKTOP, now, false)
 }
 
 pub fn set_on(conn: &Connection, id: i64, status: TaskStatus, verdict: &str, tool_calls: i64, now: i64) -> rusqlite::Result<()> {
@@ -133,9 +135,10 @@ pub fn recover_on(conn: &Connection, now: i64) -> rusqlite::Result<usize> {
     Ok(n)
 }
 
-/// The newest task of `conversation`, if it has one. Other conversations' tasks are never returned.
+/// The newest task of `conversation`, if it has one. Other conversations' tasks are never returned, and neither are a scheduled run's
+/// (nobody asked it, so the person's next request does not answer it).
 pub fn latest_on(conn: &Connection, conversation: &str) -> rusqlite::Result<Option<Row>> {
-    let mut stmt = conn.prepare("SELECT id, request, status, verdict, tool_calls FROM tasks WHERE conversation = ?1 ORDER BY id DESC LIMIT 1")?;
+    let mut stmt = conn.prepare("SELECT id, request, status, verdict, tool_calls FROM tasks WHERE conversation = ?1 AND scheduled = 0 ORDER BY id DESC LIMIT 1")?;
     let mut rows = stmt.query_map(params![conversation], |r| Ok(Row { id: r.get(0)?, request: r.get(1)?, status: r.get(2)?, verdict: r.get(3)?, tool_calls: r.get(4)? }))?;
     rows.next().transpose()
 }
@@ -207,9 +210,11 @@ pub fn wait(id: i64) {
     *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
-/// Saves a new task for `request` from `conversation`. None when the database can't be used; the request still runs.
+/// Saves a new task for `request` from `conversation`, marked when a scheduled run makes it. None when the database can't be used;
+/// the request still runs.
 pub fn begin_in(request: &str, conversation: &str) -> Option<i64> {
-    let id = with_db(|c| begin_in_on(c, request, conversation, now()).ok())?;
+    let scheduled = jobs::running();
+    let id = with_db(|c| begin_in_on(c, request, conversation, now(), scheduled).ok())?;
     *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     id
 }
@@ -276,7 +281,7 @@ mod tests {
             INSERT INTO tasks (request, status, started, updated) VALUES ('old', 'Completed', 1, 1);").unwrap();
         setup(&c).unwrap();
         setup(&c).unwrap(); // a second setup finds the column and changes nothing
-        let remote = begin_in_on(&c, "text sam", "discord:1:2", 2).unwrap();
+        let remote = begin_in_on(&c, "text sam", "discord:1:2", 2, false).unwrap();
         let desk = begin_on(&c, "what time is it", 3).unwrap();
         let conv = |id: i64| -> String { c.query_row("SELECT conversation FROM tasks WHERE id = ?1", [id], |r| r.get(0)).unwrap() };
         assert_eq!(conv(remote), "discord:1:2");
@@ -289,7 +294,7 @@ mod tests {
     fn latest_is_the_newest_task_of_its_own_conversation() {
         let c = mem();
         let desk = begin_on(&c, "open Spotify", 1).unwrap();
-        let remote = begin_in_on(&c, "text sam", "discord:1:2", 2).unwrap();
+        let remote = begin_in_on(&c, "text sam", "discord:1:2", 2, false).unwrap();
         assert_eq!(latest_on(&c, DESKTOP).unwrap().map(|r| r.id), Some(desk), "the remote task is not the desktop's latest");
         assert_eq!(latest_on(&c, "discord:1:2").unwrap().map(|r| r.id), Some(remote));
         assert!(latest_on(&c, "discord:9:9").unwrap().is_none(), "a chat with no tasks has no latest");
@@ -394,11 +399,28 @@ mod tests {
     #[test]
     fn a_resume_candidate_carries_its_conversation() {
         let c = mem();
-        let remote = begin_in_on(&c, "compare two laptops and then book one", "discord:1:2", 1).unwrap();
+        let remote = begin_in_on(&c, "compare two laptops and then book one", "discord:1:2", 1, false).unwrap();
         plan_on(&c, remote, "{\"steps\":[]}").unwrap();
         set_on(&c, remote, TaskStatus::Interrupted, "", 0, 2).unwrap();
         let got = resume_candidate_on(&c).unwrap().expect("the remote task is the candidate");
         assert_eq!((got.id, got.conversation.as_str()), (remote, "discord:1:2"));
+    }
+
+    #[test]
+    fn a_scheduled_task_is_never_resumed_and_is_not_a_conversations_latest() {
+        let c = mem();
+        let user = begin_on(&c, "open Spotify", 1).unwrap();
+        let scheduled = begin_in_on(&c, "compare two laptops and then book one", DESKTOP, 2, true).unwrap();
+        plan_on(&c, scheduled, "{\"steps\":[]}").unwrap();
+        set_on(&c, scheduled, TaskStatus::Interrupted, "", 0, 3).unwrap();
+        assert!(resume_candidate_on(&c).unwrap().is_none(), "an interrupted scheduled run is not resumed at start");
+        assert_eq!(latest_on(&c, DESKTOP).unwrap().map(|r| r.id), Some(user), "the scheduled run is not the desktop's latest request");
+        // the same task made by a person is resumed, so the mark is what keeps it back
+        let person = begin_in_on(&c, "compare two laptops and then book one", DESKTOP, 4, false).unwrap();
+        plan_on(&c, person, "{\"steps\":[]}").unwrap();
+        set_on(&c, person, TaskStatus::Interrupted, "", 0, 5).unwrap();
+        assert_eq!(resume_candidate_on(&c).unwrap().map(|r| r.id), Some(person), "a person's interrupted task is resumed");
+        assert_eq!(latest_on(&c, DESKTOP).unwrap().map(|r| r.id), Some(person), "and it is the latest request");
     }
 
     #[test]
@@ -415,7 +437,9 @@ mod tests {
 
     #[test]
     fn a_request_opens_the_shared_connection_at_most_once() {
-        // the counter is process-wide, so compare before and after rather than assume a count
+        // the counter is process-wide, so compare before and after rather than assume a count. The mark is read by begin, so the
+        // RUNNING lock comes first (jobs.rs)
+        let _running = jobs::RUNNING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let _db = memory::SHARED_DB_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let before = memory::opens();
         let id = begin("open Spotify").expect("the task is saved");

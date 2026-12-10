@@ -22,9 +22,9 @@ pub enum Risk {
 pub fn risk_of(call: &Call) -> Risk {
     use Call::*;
     match call {
-        Search(_) | WebSearch(_) | ReadUrl(_) | FindApp(_) | FindFile(_) | SeeScreen(_) | ListTree(_) | ReadFile(_) | SearchCode(_) | GitStatus | Metrics(_) | SessionSearch(_) | SearchMemory(_) => Risk::ReadOnly,
+        Search(_) | WebSearch(_) | ReadUrl(_) | FindApp(_) | FindFile(_) | SeeScreen(_) | ListTree(_) | ReadFile(_) | SearchCode(_) | GitStatus | Metrics(_) | SessionSearch(_) | SearchMemory(_) | ScheduleList => Risk::ReadOnly,
         Open(_) | Url(_) | Play { .. } | Media(_) | Volume(_) | Brightness(_) | Radio { .. } | Clip(_) | OpenFile(_)
-        | Wallpaper(_) | Message { .. } | Remember(_) | Forget(_) => Risk::Reversible,
+        | Wallpaper(_) | Message { .. } | Remember(_) | Forget(_) | ScheduleCreate(_) | ScheduleCancel(_) => Risk::Reversible,
         // lock can be undone by signing in; every other power action ends the session
         Power(what) => if what.trim().eq_ignore_ascii_case("lock") { Risk::Reversible } else { Risk::Destructive },
         // a check builds and runs the project's code, so it asks once per workspace (agent::approve)
@@ -35,6 +35,8 @@ pub fn risk_of(call: &Call) -> Risk {
         // a command can do anything, and a write, delete or move changes the user's files: each one asks
         RunCommand(_) | WriteFile { .. } | SaveScreenshot { .. } | DeleteFile(_) | MoveFile { .. } => Risk::Consequential,
         // each browser tool has its own level (`BROWSER_RISK`); an unknown name is Consequential here and refused by `check_browser`
+        // an MCP tool asks first unless the user marked it safe; one that was never discovered fails closed
+        Mcp { tool, .. } => crate::mcp_user::risk(tool),
         Browser { tool, .. } => browser_risk(tool).unwrap_or(Risk::Consequential),
     }
 }
@@ -249,6 +251,7 @@ pub fn approval_for(call: &Call) -> Option<String> {
         },
         Call::TakeOver(goal) => Some(crate::drive::question(goal)),
         Call::Browser { .. } => Some("The buddy wants to use its browser for this. Allow it?".into()),
+        Call::Mcp { tool, args } => Some(crate::mcp_user::question(tool, crate::mcp_user::server_of(tool).as_deref(), args)),
         Call::RunCheck(name) => Some(format!("Run \"{}\" in the developer workspace? It builds or tests the project's code.", name.trim())),
         Call::RunCommand(c) => Some(format!("Run this PowerShell command on the PC?\n{}", crate::assist::short(c, 300))),
         Call::WriteFile { path, text } => Some(format!("Write {} characters to {}? If the file is there, the old one goes to the Recycle Bin.", text.chars().count(), path.trim())),
@@ -268,6 +271,15 @@ pub fn approval_for(call: &Call) -> Option<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn an_mcp_call_that_was_never_discovered_asks_first() {
+        let c = Call::Mcp { tool: "mcp_nobody_nothing".into(), args: json!({}) };
+        assert_eq!(risk_of(&c), Risk::Consequential);
+        assert!(needs_approval(risk_of(&c)));
+        assert!(approval_for(&c).is_some());
+        assert!(crate::agent::remote_question("chat", &c).is_some(), "a chat is asked too");
+    }
 
     #[test]
     fn reading_is_read_only_and_opening_or_saving_is_reversible() {

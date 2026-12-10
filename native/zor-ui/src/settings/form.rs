@@ -281,7 +281,7 @@ impl<'p, 'a> Pen<'p, 'a> {
     }
 
     /// Width of the label and small text of a row that has an icon (or not) and `right` px for its control.
-    fn left_w(&self, ic: &str, right: f32) -> f32 { (self.w - right - 12.0 - if ic.is_empty() { 0.0 } else { 32.0 }).max(20.0) }
+    pub(super) fn left_w(&self, ic: &str, right: f32) -> f32 { (self.w - right - 12.0 - if ic.is_empty() { 0.0 } else { 32.0 }).max(20.0) }
 
     /// A row slot like `row(h)`, but tall enough for `sub` to wrap onto more lines in the room `left` gives it.
     pub fn row_sub(&mut self, h: f32, ic: &str, sub: &str, right: f32) -> Option<R> {
@@ -312,7 +312,7 @@ impl<'p, 'a> Pen<'p, 'a> {
     pub fn chip_right(&mut self, r: R, icon: Option<&str>, label: &str, act: Act) -> f32 {
         let w = chip_w(self.c, label, icon.is_some());
         let id = self.act(act);
-        ui::chip(self.c, self.cx, r.x + r.w - w, r.y + (r.h - 32.0) / 2.0, id, icon, label, false);
+        ui::chip(self.c, self.cx, r.x + r.w - w, r.y + (r.h - crate::tokens::CHIP_H) / 2.0, id, icon, label, false);
         w
     }
 

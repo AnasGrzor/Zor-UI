@@ -59,7 +59,7 @@ pub const PAGES: [PageDef; 15] = [
     PageDef { page: Page::Contacts, key: "contacts", icon: "contacts", title: "Contacts", blurb: "The people the buddy can message by voice", cat: Category::BuddiesVoice },
     PageDef { page: Page::Commands, key: "commands", icon: "bolt", title: "Commands", blurb: "Your own phrases that make the buddy do several things", cat: Category::BuddiesVoice },
     PageDef { page: Page::Creator, key: "creator", icon: "person_add", title: "Create a buddy", blurb: "Turn a picture into a buddy that looks like your character", cat: Category::BuddiesVoice },
-    PageDef { page: Page::Voice, key: "voice", icon: "mic", title: "Voice", blurb: "Talk to the buddy, what it may do for you, and the speech model", cat: Category::BuddiesVoice },
+    PageDef { page: Page::Voice, key: "voice", icon: "mic", title: "Voice", blurb: "Choose how your Buddies sound and how they listen", cat: Category::BuddiesVoice },
     PageDef { page: Page::Services, key: "services", icon: "hub", title: "Services", blurb: "API keys, models and sign-ins", cat: Category::System },
     PageDef { page: Page::Usage, key: "usage", icon: "memory", title: "Usage", blurb: "What the AI tools have used", cat: Category::System },
     PageDef { page: Page::About, key: "about", icon: "info", title: "About", blurb: "Version and updates", cat: Category::System },

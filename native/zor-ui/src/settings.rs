@@ -235,6 +235,7 @@ const MAX_SIZE: (f32, f32) = (4000.0, 3000.0);
 const SIZE_KEY: &str = "settings.size";
 /// shared.json key holding the page key the user was on. Close and Esc remove it, so the next open starts on Quick.
 const PAGE_KEY: &str = "settings.page";
+const DRAFT_VOICE: &str = "$voice-draft";
 
 /// Index of the saved page key in PAGES; 0 (Quick) when it is missing or unknown.
 fn page_from_key(key: Option<&str>) -> usize {
@@ -322,6 +323,7 @@ impl Settings {
     // ------------------------------------------------------------ config values
 
     fn lookup(&self, cfg: &Config, path: &str) -> Value {
+        if path == DRAFT_VOICE { return json!(crate::voice::library::draft().voice); }
         if let Some(key) = path.strip_prefix("$theme.") {
             if let Some(d) = &self.wallpaper_draft {
                 return match key {
@@ -996,8 +998,25 @@ impl Settings {
                 let first = crate::voice::provider_voices(&arg).first().map(|v| v.id.clone()).unwrap_or_default();
                 crate::voice::library::update_draft(|d| { d.provider = arg.clone(); d.voice = first; });
             }
-            "voice-draft-voice" => crate::voice::library::update_draft(|d| d.voice = arg.clone()),
             "voice-draft-speed" => { if let Ok(s) = arg.parse::<f32>() { crate::voice::library::update_draft(|d| d.speed = s); } }
+            "voice-browse" => {
+                if !arg.is_empty() && crate::voice::library::draft().provider != arg {
+                    self.do_named(cx, "voice-draft-provider", arg);
+                }
+                self.do_named(cx, "section-tab", "Browse voices".into());
+            }
+            "voice-draft-preview" => {
+                let result = crate::voice::preview_draft(crate::voice::library::draft(), move |error| {
+                    inbox.send(move |s| s.toast(&format!("Could not preview voice. {error}")));
+                });
+                match result {
+                    Ok(()) => self.toast("Preparing voice preview…"),
+                    Err(error) => {
+                        crate::log::line(&format!("voice preview: {error}"));
+                        self.toast(&error);
+                    }
+                }
+            }
             "voice-add" => {
                 use crate::voice::library;
                 let name = self.fields.get("voice-name").map(|f| f.tb.text.clone()).unwrap_or_default();
@@ -1008,7 +1027,7 @@ impl Settings {
                     Ok(()) => {
                         self.set("voice.profiles", json!(list));
                         if let Some(f) = self.fields.get_mut("voice-name") { f.tb.set(""); f.orig.clear(); }
-                        self.toast("Voice saved. Put it on a Buddy below");
+                        self.toast("Voice saved. Assign it to a Buddy in Voice library.");
                     }
                     Err(e) => self.toast(&e),
                 }
@@ -1430,6 +1449,13 @@ impl View for Settings {
                 else if (MENU0..MENU0 + 980).contains(&id) {
                     if let Some(m) = self.menu.take() {
                         if let Some((v, _)) = m.opts.get((id - MENU0) as usize) {
+                            if m.path == DRAFT_VOICE {
+                                if let Some(voice) = v.as_str() {
+                                    crate::voice::library::update_draft(|d| d.voice = voice.into());
+                                    crate::log::line(&format!("settings: selected draft voice {voice}"));
+                                }
+                                return;
+                            }
                             self.set(&m.path, v.clone());
                             self.toast("Saved");
                             // a Parakeet that isn't on this PC yet is downloaded as soon as it is picked

@@ -1276,6 +1276,9 @@ impl Settings {
     }
 
     fn voice(&mut self, p: &mut Pen) {
+        self.speech_output(p);
+        self.voice_create(p);
+        self.voice_library(p);
         p.h2("mic", "Voice commands", "");
         p.card(|p| {
             self.sw(p, "buddies.listen", "Talk to the primary buddy", "The hotkey (default Alt+B) records you and the buddy acts on what you say. Tap Right Alt twice to ask about your screen", "mic");
@@ -1325,9 +1328,6 @@ impl Settings {
             p.note("The people you can message are on the Contacts page. Voice needs the hotkey in GlazeWM's config; re-run install.ps1 to add it.", 12.0);
             p.note("Talk to the primary buddy with the hotkey (default Alt+B), or tap Right Alt twice to ask about what is on your screen. Say \"search for ...\", \"open ...\" with an app or game name, or \"message ... saying ...\" with a contact name. Contact names come from buddies.contacts in config.json. The message opens in the app, and you press Enter to send it.", 12.0);
         });
-        self.speech_output(p);
-        self.voice_library(p);
-        self.voice_create(p);
         self.voice_studio(p);
     }
 
@@ -1453,29 +1453,42 @@ impl Settings {
         use crate::voice::library;
         let d = library::draft();
         let voices = crate::voice::provider_voices(&d.provider);
-        p.h2("add_circle", "New custom voice", "");
+        p.h2("record_voice_over", "Browse voices", "");
         p.card(|p| {
             p.tag("Provider", "");
             let providers = [("windows", "Windows"), ("piper", "Piper"), ("kokoro", "Kokoro"), ("openai", "OpenAI"), ("elevenlabs", "ElevenLabs"), ("endpoint", "Custom endpoint")].iter()
                 .map(|(id, label)| (label.to_string(), None, d.provider == *id, Act::Do("voice-draft-provider", id.to_string())))
                 .collect();
             p.chips(providers);
-            p.tag("Voice", if voices.is_empty() { "Piper's and Kokoro's voices appear once they are installed above" } else { "" });
-            let choices = library::choices(&voices).into_iter()
-                .map(|(id, name)| (name, None, d.voice == id, Act::Do("voice-draft-voice", id)))
-                .collect();
-            p.chips(choices);
+            if voices.is_empty() {
+                p.note("No voices available. Check the provider setup in Speech output.", 12.0);
+            } else {
+                let label = "Preview voice";
+                let chip = chip_w(p.c, label, true);
+                let picker = 230.0;
+                let gap = 8.0;
+                let controls = picker + gap + chip;
+                let sub = "Listen before saving";
+                p.tag("Voice", sub);
+                if let Some(r) = p.row_sub(44.0, "record_voice_over", sub, controls) {
+                    p.left(r, "record_voice_over", "Voice", sub, controls);
+                    let options = library::choices(&voices).into_iter().map(|(id, name)| (json!(id), name)).collect();
+                    let field = R::new(r.x + r.w - controls, r.y + (r.h - 40.0) / 2.0, picker, 40.0);
+                    self.select_box(p, super::DRAFT_VOICE, options, field);
+                    p.chip_right(r, Some("play_arrow"), label, Act::Do("voice-draft-preview", String::new()));
+                }
+            }
             p.tag("Speed", "");
             let speeds = [("Slower", 0.85f32), ("Normal", 1.0), ("Faster", 1.2)].iter()
                 .map(|(label, s)| (label.to_string(), None, (d.speed - s).abs() < 0.001, Act::Do("voice-draft-speed", s.to_string())))
                 .collect();
             p.chips(speeds);
-            p.tag("Name", "");
+            p.tag("Save to Voice library", "Assign a saved voice to a Buddy from the library");
             if let Some(r) = p.row(40.0) {
-                let w = chip_w(p.c, "Create", true);
+                let w = chip_w(p.c, "Save voice", true);
                 let fw = (r.w - w - 12.0).max(40.0);
                 self.field_ui(p, "voice-name", None, super::Kind::Plain, R::new(r.x, r.y + (r.h - 40.0) / 2.0, fw, 40.0), "Name for the voice", 17.0, false);
-                p.chip_right(r, Some("add"), "Create", Act::Do("voice-add", String::new()));
+                p.chip_right(r, Some("add"), "Save voice", Act::Do("voice-add", String::new()));
             }
         });
     }
@@ -1493,7 +1506,14 @@ impl Settings {
                 (json!("elevenlabs"), "ElevenLabs (cloud voices, cloning)".to_string()),
                 (json!("endpoint"), "Custom endpoint".to_string()),
             ];
-            self.pick(p, "voice.provider", opts, "Voice provider", "Piper, Kokoro and OpenAI need the steps below first", "record_voice_over", 260.0);
+            self.pick(p, "voice.provider", opts, "Voice provider", "Used when your Buddies speak", "record_voice_over", 260.0);
+            let browse = "Browse voices";
+            let sub = "Listen to voices before saving one";
+            let w = chip_w(p.c, browse, true) + 12.0;
+            if let Some(r) = p.row_sub(44.0, "library_music", sub, w) {
+                p.left(r, "library_music", "Find a voice", sub, w);
+                p.chip_right(r, Some("play_arrow"), browse, Act::Do("voice-browse", self.gs(p.cx, "voice.provider")));
+            }
             let piper_update = (crate::voice::installed("piper") && !crate::voice::jarvis_installed()).then(|| {
                 let mb = crate::voice::download_bytes("piper").map(|b| (b as f64 / 1_048_576.0).round() as u64).unwrap_or(0);
                 format!("JARVIS available. {mb} MB download")

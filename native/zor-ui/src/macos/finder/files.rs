@@ -14,7 +14,7 @@ use windows::{
     core::{Interface, GUID, HSTRING, PCWSTR},
     Win32::{
         Foundation::HANDLE,
-        Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW},
+        Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetLongPathNameW, GetVolumeInformationW},
         System::Com::{CoCreateInstance, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ},
         UI::Shell::*,
     },
@@ -384,9 +384,17 @@ fn shell_op(func: u32, from: &[PathBuf], to: &[PathBuf], flags: FILEOPERATION_FL
     }
 }
 
+/// The path without short names such as `RUNNER~1`, or the path itself when Windows can't say.
+fn long(p: &Path) -> PathBuf {
+    let mut b = vec![0u16; 32768];
+    let n = unsafe { GetLongPathNameW(&HSTRING::from(p), Some(&mut b)) } as usize;
+    if n == 0 || n > b.len() { p.to_path_buf() } else { String::from_utf16_lossy(&b[..n]).into() }
+}
+
 /// Moves files to the Recycle Bin. Windows asks first about anything the bin can't hold.
 pub fn throw_away(paths: &[PathBuf]) -> Result<Option<Undo>, String> {
-    Ok(shell_op(FO_DELETE, paths, &[], FOF_ALLOWUNDO | FOF_WANTNUKEWARNING | FOF_NOCONFIRMATION)?.then(|| Undo::Trashed(paths.to_vec())))
+    let from = paths.iter().map(|p| long(p)).collect(); // the bin records long paths, and Undo looks for them there
+    Ok(shell_op(FO_DELETE, paths, &[], FOF_ALLOWUNDO | FOF_WANTNUKEWARNING | FOF_NOCONFIRMATION)?.then(|| Undo::Trashed(from)))
 }
 
 /// Puts files from the Trash (their `$R` paths) back where they came from.
@@ -651,9 +659,10 @@ mod tests {
         let d = room("trash");
         let f = d.join("zorui trash test.txt");
         fs::write(&f, "keep me").unwrap();
+        let from = long(&f); // CI's temp folder has a short name in its path
         let u = throw_away(std::slice::from_ref(&f)).unwrap().unwrap();
         assert!(!f.exists());
-        assert!(trash().iter().any(|i| i.from.as_ref() == Some(&f) && i.name == "zorui trash test.txt"));
+        assert!(trash().iter().any(|i| i.from.as_ref() == Some(&from) && i.name == "zorui trash test.txt"));
         undo(&u).unwrap();
         assert_eq!(fs::read_to_string(&f).unwrap(), "keep me");
         fs::remove_dir_all(d).unwrap();

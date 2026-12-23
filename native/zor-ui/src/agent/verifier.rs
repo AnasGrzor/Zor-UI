@@ -71,7 +71,7 @@ pub fn kind_of(call: &Call) -> Kind {
     match call {
         Play { .. } => Kind::Play,
         Remember(_) | Forget(_) => Kind::Memory,
-        WebSearch(_) | ReadUrl(_) | FindApp(_) | SeeScreen(_) | ListTree(_) | ReadFile(_) | SearchCode(_) | GitStatus | Metrics(_) | SessionSearch(_) | SearchMemory(_) => Kind::Lookup,
+        WebSearch(_) | ReadUrl(_) | FindApp(_) | SeeScreen(_) | ListTree(_) | ReadFile(_) | SearchCode(_) | GitStatus | Metrics(_) | SessionSearch(_) | SearchMemory(_) | ScheduleList => Kind::Lookup,
         FindFile(_) => Kind::FileSearch,
         // brightness, radio, clipboard and wallpaper read the state back (`brightness_reply`, `readback::radio_reply`, `clip_reply`, `wallpaper_reply`)
         Radio { .. } | Brightness(_) | Clip(_) | Wallpaper(_) => Kind::ReadBack,
@@ -84,6 +84,8 @@ pub fn kind_of(call: &Call) -> Kind {
         EditFile { .. } => Kind::Edit,
         // a page that loads or is read is evidence; the other browser tools report nothing back
         Browser { tool, .. } if matches!(tool.as_str(), "browser_navigate" | "browser_snapshot" | "browser_find") => Kind::Lookup,
+        // a schedule is only written down; its run is the reply, and an MCP tool's result is the server's word
+        ScheduleCreate(_) | ScheduleCancel(_) | Mcp { .. } => Kind::Action,
         Browser { .. } | Search(_) | Url(_) | Media(_) | OpenFile(_) | Message { .. } | Power(_) | TakeOver(_) | StartAgent { .. } => Kind::Action,
     }
 }
@@ -92,6 +94,8 @@ pub fn kind_of(call: &Call) -> Kind {
 pub fn unverified_reason(call: &Call) -> Option<&'static str> {
     use Call::*;
     match call {
+        ScheduleCreate(_) | ScheduleCancel(_) => Some("the schedule is saved to the job table; its run is checked when it fires, not here"),
+        Mcp { .. } => Some("the MCP server's answer is its own word; nothing on this PC reads the result back"),
         Browser { .. } if kind_of(call) == Kind::Action => Some("a click, key press, typed text or dialog answer on a page has no read-back"),
         Search(_) | Url(_) => Some("the page is handed to the default browser; Windows reports only that the handoff worked"),
         Media(_) => Some("the player command is sent to the media session without waiting; there is no synchronous playback-state read"),

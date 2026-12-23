@@ -8,10 +8,15 @@ use std::collections::VecDeque;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Priority { Ambient, Reply, Urgent }
 
-#[derive(Debug)]
 pub struct Job {
     pub priority: Priority,
     pub req: SynthesisRequest,
+    pub preview: Option<Preview>,
+}
+
+pub struct Preview {
+    pub provider: String,
+    pub on_error: Box<dyn FnOnce(String) + Send>,
 }
 
 /// The most text `Queue::append` lets wait, for every caller: about a minute of speech.
@@ -95,7 +100,7 @@ mod tests {
     use crate::voice::contract::SpeechSettings;
 
     fn job(priority: Priority, text: &str) -> Job {
-        Job { priority, req: SynthesisRequest { voice_id: "v".into(), model_id: None, text: text.into(), settings: SpeechSettings::default() } }
+        Job { priority, req: SynthesisRequest { voice_id: "v".into(), model_id: None, text: text.into(), settings: SpeechSettings::default() }, preview: None }
     }
 
     #[test]

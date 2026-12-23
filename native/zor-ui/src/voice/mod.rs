@@ -35,7 +35,7 @@ pub mod download;
 pub mod mock;
 
 use contract::{AudioOutput, Cancel, ProviderCapabilities, ProviderError, SharedProvider, SpeechSettings, SynthesisRequest};
-use queue::{Job, Priority, Push, Queue};
+use queue::{Job, Preview, Priority, Push, Queue};
 use registry::Registry;
 use config::VoiceConfig;
 use serde_json::Value;
@@ -76,7 +76,7 @@ pub struct Engine {
 }
 
 /// A line made ahead, handed from the maker thread to the player: its cancel, its text and its audio.
-type Made = (Cancel, String, Result<contract::SynthesisResult, ProviderError>);
+type Made = (Cancel, Job, Result<contract::SynthesisResult, ProviderError>);
 
 /// Locks, and reads through a poisoned lock: a panic in one synthesis must not silence every later line.
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { m.lock().unwrap_or_else(|p| p.into_inner()) }
@@ -117,34 +117,48 @@ impl Engine {
             };
             // a provider that plays while it synthesizes (Windows) is heard now, so its caption is set now
             { let mut s = lock(&self.saying); if !self.playing.load(Ordering::Relaxed) { s.clone_from(&job.req.text); } }
-            let active = lock(&self.registry).active();
-            let outcome = match active {
-                Some(p) => p.synthesize(&job.req, &cancel),
-                None => Err(ProviderError::Other("no voice provider is active".into())),
+            let provider = {
+                let registry = lock(&self.registry);
+                match &job.preview {
+                    Some(preview) => registry.get(&preview.provider),
+                    None => registry.active(),
+                }
             };
-            if tx.send((cancel, job.req.text, outcome)).is_err() { return; }
+            let outcome = match provider {
+                Some(p) => p.synthesize(&job.req, &cancel),
+                None => Err(ProviderError::Other("the voice provider is unavailable".into())),
+            };
+            if tx.send((cancel, job, outcome)).is_err() { return; }
         }
     }
 
     /// The player thread: plays each made line in turn, then marks it finished in the queue.
     fn play(&self, rx: std::sync::mpsc::Receiver<Made>) {
-        for (cancel, text, outcome) in rx {
-            match outcome {
-                Ok(r) => if let AudioOutput::Pcm { samples, rate, .. } = r.audio {
-                    if !cancel.is_cancelled() {
-                        { *lock(&self.saying) = text; self.playing.store(true, Ordering::Relaxed); }
-                        if let Err(e) = playback::play(&samples, rate, &cancel) {
-                            if e != ProviderError::Cancelled { crate::log::line(&format!("voice: {e}")); }
-                        }
-                        self.playing.store(false, Ordering::Relaxed);
-                    }
-                },
-                Err(ProviderError::Cancelled) => {}
-                Err(e) => crate::log::line(&format!("voice: {e}")),
+        for (cancel, job, outcome) in rx {
+            let Job { req, preview, .. } = job;
+            let outcome = outcome.and_then(|result| {
+                if cancel.is_cancelled() { return Err(ProviderError::Cancelled); }
+                let AudioOutput::Pcm { samples, rate, .. } = result.audio else { return Ok(()) };
+                { *lock(&self.saying) = req.text; self.playing.store(true, Ordering::Relaxed); }
+                let result = playback::play(&samples, rate, &cancel);
+                self.playing.store(false, Ordering::Relaxed);
+                result
+            });
+            {
+                let mut q = lock(&self.queue);
+                q.finish(&cancel);
+                if q.is_idle() { lock(&self.saying).clear(); }
             }
-            let mut q = lock(&self.queue);
-            q.finish(&cancel);
-            if q.is_idle() { lock(&self.saying).clear(); }
+            match (preview, outcome) {
+                (Some(preview), Ok(())) => crate::log::line(&format!("voice preview: played {} / {}", preview.provider, req.voice_id)),
+                (Some(preview), Err(ProviderError::Cancelled)) => crate::log::line(&format!("voice preview: cancelled {} / {}", preview.provider, req.voice_id)),
+                (Some(preview), Err(e)) => {
+                    crate::log::line(&format!("voice preview: {} / {} failed: {e}", preview.provider, req.voice_id));
+                    (preview.on_error)(e.to_string());
+                }
+                (None, Err(e)) if e != ProviderError::Cancelled => crate::log::line(&format!("voice: {e}")),
+                _ => {}
+            }
         }
     }
 
@@ -187,10 +201,26 @@ impl Engine {
         if text.trim().is_empty() { return Err("there is nothing to say".into()); }
         let provider_id = lock(&self.registry).active().map(|p| p.id()).ok_or("no voice provider is active")?;
         let (voice, model, settings) = resolve(&lock(&self.config), voice_id, provider_id)?;
-        let job = Job { priority, req: SynthesisRequest { voice_id: voice, model_id: model, text: text.into(), settings } };
+        let job = Job { priority, req: SynthesisRequest { voice_id: voice, model_id: model, text: text.into(), settings }, preview: None };
         let push = { let mut q = lock(&self.queue); if after { q.append(job) } else { q.push(job) } };
         self.wake.notify_one();
         Ok(push)
+    }
+
+    fn preview_draft(&self, draft: library::Draft, on_error: Box<dyn FnOnce(String) + Send>) -> Result<(), String> {
+        if draft.voice.is_empty() { return Err("Choose a voice to preview".into()); }
+        if lock(&self.registry).get(&draft.provider).is_none() {
+            return Err(format!("Set up {} in Speech output first", library::provider_name(&draft.provider)));
+        }
+        let provider = draft.provider;
+        let voice_id = draft.voice;
+        let speed = draft.speed;
+        crate::log::line(&format!("voice preview: requested {provider} / {voice_id} at {speed}×"));
+        let req = SynthesisRequest { voice_id, model_id: None, text: contract::PREVIEW_TEXT.into(), settings: SpeechSettings { speed, ..Default::default() } };
+        let job = Job { priority: Priority::Reply, req, preview: Some(Preview { provider, on_error }) };
+        if lock(&self.queue).push(job) == Push::Dropped { return Err("Voice playback is busy. Try again shortly".into()); }
+        self.wake.notify_one();
+        Ok(())
     }
 
     pub fn stop(&self) {
@@ -282,6 +312,11 @@ pub fn provider_caps(id: &str) -> Option<contract::ProviderCapabilities> {
 /// Speaks the test sentence in voice `id` on the active provider. The error says why it cannot.
 pub fn preview_voice(id: &str) -> Result<(), String> {
     engine().speak_as(id, contract::PREVIEW_TEXT, Priority::Reply).map(|_| ())
+}
+
+/// Auditions a provider voice directly, before it has a library profile or is assigned to a Buddy.
+pub fn preview_draft(draft: library::Draft, on_error: impl FnOnce(String) + Send + 'static) -> Result<(), String> {
+    engine().preview_draft(draft, Box::new(on_error))
 }
 
 /// Whether a voice in `profiles` (the list the Settings page shows) can speak on the active provider. The page
@@ -540,6 +575,35 @@ mod tests {
         e.configure(cfg_for("mock", "v1")).unwrap();
         assert!(e.speak(0, "hello there", Priority::Reply).is_some());
         assert!(wait_for(&spoken, "hello there"), "the mock provider spoke the line");
+    }
+
+    #[test]
+    fn an_unsaved_voice_previews_on_its_provider_without_switching_buddy_speech() {
+        let active = MockTts::new("active");
+        let active_lines = active.spoken.clone();
+        let candidate = MockTts::new("candidate");
+        let preview_lines = candidate.spoken.clone();
+        let e = Engine::start_with(vec![Arc::new(active), Arc::new(candidate)], cfg_for("active", "v1"), "active");
+        let draft = library::Draft { provider: "candidate".into(), voice: "v1".into(), speed: 1.2 };
+
+        e.preview_draft(draft, Box::new(|err| panic!("preview failed: {err}"))).unwrap();
+        assert!(wait_for(&preview_lines, contract::PREVIEW_TEXT));
+        assert_eq!(lock(&e.registry).active().unwrap().id(), "active");
+        assert!(e.speak_after(0, "Buddy reply.").is_some());
+        assert!(wait_for(&active_lines, "Buddy reply."));
+        assert_eq!(*lock(&preview_lines), [contract::PREVIEW_TEXT]);
+    }
+
+    #[test]
+    fn a_draft_preview_reports_provider_errors() {
+        let candidate = MockTts::new("candidate").failing_preview();
+        let e = Engine::start(vec![Arc::new(candidate)], cfg_for("windows", "v1"));
+        let (send_error, errors) = std::sync::mpsc::channel();
+        let draft = library::Draft { provider: "candidate".into(), voice: "v1".into(), speed: 1.0 };
+
+        e.preview_draft(draft, Box::new(move |error| send_error.send(error).unwrap())).unwrap();
+        let error = errors.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(error.contains("mock preview failed"), "{error}");
     }
 
     #[test]

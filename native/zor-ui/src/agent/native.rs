@@ -40,6 +40,9 @@ pub fn tool_schemas() -> Vec<Value> {
         tool("forget", "Deletes the remembered fact that matches, when the user asks you to forget something.", &[("arg", "words from the fact to forget")], &["arg"]),
         tool("search_memory", "Looks up facts you stored about the user that were not given with this request. Use it when the answer depends on something about the user you were not told here.", &[("arg", "words to look for")], &["arg"]),
         tool("session_search", "Finds past conversations with the buddy that mention the words, including ones older than the last few turns. Only when the user asks what was said or done before.", &[("arg", "words to look for")], &["arg"]),
+        tool("schedule_create", "Runs a request again on a schedule and sends the reply to this chat. Only when the user asks for a reminder or a repeated task.", &[("arg", "schedule | request, for example: every weekday at 9am | check my email")], &["arg"]),
+        tool("schedule_list", "Lists this chat's scheduled requests with their numbers and next runs.", &[], &[]),
+        tool("schedule_cancel", "Cancels one of this chat's scheduled requests.", &[("arg", "number of the schedule")], &["arg"]),
         tool("take_over","Controls the mouse and keyboard for a task no other tool can reach. The user is asked first; use it last.", &[("arg", "the task")], &["arg"]),
         tool("list_tree", "Lists the files and folders in the developer workspace set in Settings. Only for a request about the project or its code.", &[("arg", "folder inside the workspace, or empty for its top")], &[]),
         tool("read_file", "Reads a text file in the developer workspace. Secret files are refused.", &[("arg", "file path inside the workspace")], &["arg"]),
@@ -129,7 +132,7 @@ mod tests {
         assert_eq!(r, Ok("Opened Spotify.".into()));
         let second = seen.borrow()[1].clone();
         assert_eq!(second["temperature"], 0.4);
-        assert_eq!(second["tools"].as_array().unwrap().len(), 36, "the tool list goes with every turn");
+        assert_eq!(second["tools"].as_array().unwrap().len(), 39, "the tool list goes with every turn");
         let msgs = second["messages"].as_array().unwrap();
         assert_eq!(msgs[1]["content"][0]["type"], "tool_use");
         assert_eq!(msgs[1]["content"][0]["id"], "toolu_1");
@@ -255,7 +258,7 @@ mod tests {
     #[test]
     fn the_schema_lists_the_same_tools_as_the_system_text() {
         let names: Vec<String> = tool_schemas().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
-        assert_eq!(names.len(), 36);
+        assert_eq!(names.len(), 39);
         for n in &names {
             assert!(super::super::SYSTEM.contains(&format!("\"do\":\"{n}\"")), "{n} is not in SYSTEM");
         }

@@ -9,18 +9,19 @@ use super::{conversation_id, pairing, split, Seen, DISCORD_LIMIT};
 use crate::conf::Config;
 use serenity::{
     async_trait,
-    builder::{CreateActionRow, CreateButton, CreateInteractionResponse, CreateInteractionResponseMessage, CreateMessage},
+    builder::{CreateActionRow, CreateButton, CreateInteractionResponse, CreateInteractionResponseMessage, CreateMessage, EditMessage},
     client::{Client, Context, EventHandler},
     http::Http,
     model::{
         application::{ButtonStyle, Interaction},
         channel::Message,
         gateway::{GatewayIntents, Ready},
-        id::ChannelId,
+        id::{ChannelId, MessageId},
     },
 };
 use std::{
     collections::{hash_map::RandomState, BTreeMap},
+    future::Future,
     hash::{BuildHasher, Hasher},
     sync::{mpsc, Arc, Mutex, OnceLock},
     time::{Duration, Instant},
@@ -45,18 +46,22 @@ pub fn status() -> String {
     s
 }
 
-fn set_status(s: &str) {
+pub(crate) fn set_status(s: &str) {
     *STATUS.lock().unwrap_or_else(|e| e.into_inner()) = s.to_string();
     crate::log::line(&format!("discord: {s}"));
 }
 
 struct Handler {
     seen: Mutex<Seen>,
+    /// This bot's stop flag: set when the bot is told to stop, before a new bot may start.
+    stop: watch::Receiver<bool>,
 }
 
 #[async_trait]
 impl EventHandler for Handler {
-    async fn ready(&self, _ctx: Context, _ready: Ready) {
+    async fn ready(&self, ctx: Context, _ready: Ready) {
+        if !takes_link(*self.stop.borrow()) { return; }
+        *LINK.lock().unwrap_or_else(|e| e.into_inner()) = Some((ctx.http.clone(), Handle::current()));
         set_status("connected");
     }
 
@@ -121,18 +126,18 @@ impl EventHandler for Handler {
         let typing = msg.channel_id.start_typing(&ctx.http);
         let conv = conversation_id(PROVIDER, user, msg.channel_id.get());
         crate::log::line(&format!("discord request: {} characters", text.chars().count()));
-        let chat = chat_in(ctx.http.clone(), Handle::current(), msg.channel_id, user);
-        let answer = tokio::task::spawn_blocking(move || crate::agent::ask_remote(&Config::load(), &text, &conv, chat)).await;
-        let answer = match answer {
-            Ok(Ok(a)) => a,
-            Ok(Err(e)) => e,
-            Err(_) => "Something went wrong on my side.".to_string(),
-        };
+        let streamed = Arc::new(Mutex::new(Streamed::default()));
+        let chat = chat_in(ctx.http.clone(), Handle::current(), msg.channel_id, user, streamed.clone());
+        // the reply is shown as it is written, and finished on the same thread with the same bounded sends (`finish_answer`)
+        let (http, handle, channel) = (ctx.http.clone(), Handle::current(), msg.channel_id);
+        let done = tokio::task::spawn_blocking(move || {
+            let answer = crate::agent::ask_remote(&Config::load(), &text, &conv, chat).unwrap_or_else(|e| e);
+            finish_answer(&handle, &http, channel, &streamed, &answer);
+        }).await;
         drop(typing);
-        for piece in split(&answer, DISCORD_LIMIT) {
-            if let Err(e) = msg.channel_id.say(&ctx.http, piece).await {
+        if done.is_err() {
+            if let Err(e) = msg.channel_id.say(&ctx.http, "Something went wrong on my side.").await {
                 crate::log::line(&format!("discord: could not send an answer: {e}"));
-                break;
             }
         }
     }
@@ -183,7 +188,8 @@ fn approve_in_chat(handle: &Handle, http: &Arc<Http>, channel: ChannelId, user: 
         CreateButton::new(format!("no:{id}")).label("Deny").style(ButtonStyle::Danger),
     ]);
     let message = CreateMessage::new().content(question).components(vec![buttons]);
-    let sent = handle.block_on(channel.send_message(http, message));
+    let http_for_send = http.clone();
+    let sent = run_on(handle, async move { channel.send_message(&http_for_send, message).await.map(|_| ()).map_err(|e| e.to_string()) });
     let yes = sent.is_ok() && heard.recv_timeout(Duration::from_secs(APPROVAL_SECS)).unwrap_or(false);
     WAITING.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
     crate::log::line(&format!("discord approval: {}", if yes { "allowed" } else { "not allowed" }));
@@ -220,13 +226,17 @@ fn model_reply(arg: &str) -> Option<String> {
 
 /// The DM as a `Chat`: its questions are Allow and Deny buttons that `user` presses, and what it is told goes to the same channel.
 /// Both can be used from the request's thread or a take-over's thread, which is outside the runtime.
-fn chat_in(http: Arc<Http>, handle: Handle, channel: ChannelId, user: u64) -> crate::agent::Chat {
+fn chat_in(http: Arc<Http>, handle: Handle, channel: ChannelId, user: u64, streamed: Arc<Mutex<Streamed>>) -> crate::agent::Chat {
     let (ask_handle, ask_http) = (handle.clone(), http.clone());
+    let (live_handle, live_http, live_state) = (handle.clone(), http.clone(), streamed.clone());
+    let (ask_state, tell_state) = (streamed.clone(), streamed);
     crate::agent::Chat {
-        ask: Arc::new(move |question: &str| approve_in_chat(&ask_handle, &ask_http, channel, user, question)),
+        live: Some(Arc::new(move |text: &str| show_live(&live_handle, &live_http, channel, &live_state, text, Instant::now()))),
+        ask: Arc::new(move |question: &str| { detach_live(&ask_handle, &ask_http, channel, &ask_state); approve_in_chat(&ask_handle, &ask_http, channel, user, question) }),
         tell: Arc::new(move |text: &str| {
+            detach_live(&handle, &http, channel, &tell_state);
             for piece in split(text, DISCORD_LIMIT) {
-                if let Err(e) = handle.block_on(channel.say(&http, piece)) {
+                if let Err(e) = say_on(&handle, &http, channel, piece.to_string()) {
                     crate::log::line(&format!("discord: could not send a result: {e}"));
                     break;
                 }
@@ -237,6 +247,237 @@ fn chat_in(http: Arc<Http>, handle: Handle, channel: ChannelId, user: u64) -> cr
 
 /// The file the pairing code is written to, for the PC owner to read.
 fn code_file() -> std::path::PathBuf { crate::conf::data_dir().join("remote-pairing.txt") }
+
+/// The connected bot's HTTP client and its runtime, kept while it is connected, so a scheduled reply can be sent outside a request
+/// (`send_to`). Cleared when the bot's runtime ends.
+static LINK: Mutex<Option<(Arc<Http>, Handle)>> = Mutex::new(None);
+
+/// Sends `text` to a Discord chat, given as "<user>:<channel>" (the part of a conversation id after "discord:"). Used for a scheduled
+/// reply. Fails when the bot is not connected.
+pub fn send_to(rest: &str, text: &str) -> Result<(), String> {
+    // ChannelId::new panics on 0, so a zero id is refused here
+    let channel = rest.rsplit(':').next().and_then(|c| c.parse::<u64>().ok()).filter(|&c| c != 0).ok_or("that is not a Discord chat")?;
+    let (http, handle) = LINK.lock().unwrap_or_else(|e| e.into_inner()).clone().ok_or("the Discord bot is not connected")?;
+    for piece in split(text, DISCORD_LIMIT) {
+        say_on(&handle, &http, ChannelId::new(channel), piece.to_string()).map_err(|e| format!("could not send to Discord: {e}"))?;
+    }
+    Ok(())
+}
+
+/// The least time between two edits of one streamed reply. Discord rate-limits message edits (about five per five seconds in a
+/// channel, and an approval or a result may be sent in the same channel), so one edit per 1.5 s stays well under it and still reads
+/// as live typing.
+const EDIT_EVERY: Duration = Duration::from_millis(1500);
+
+/// The message a reply streams into: its id once the first text sent it, when it was last sent or edited, and the text it shows.
+#[derive(Default)]
+struct Streamed {
+    msg: Option<MessageId>,
+    last: Option<Instant>,
+    shown: String,
+    /// A live send or edit failed or was slow: the rest of the request streams nothing, so a slow Discord never holds the model again.
+    failed: bool,
+    /// The newest text the model wrote (cut to one message), shown or not: a detach shows it before the message is left behind.
+    latest: String,
+    /// The placeholder's send timed out, so it may still post later and its id is unknown: the answer goes out as new messages.
+    lost: bool,
+}
+
+/// How long a live send or edit may take. Short, because the model's stream waits on it; the final answer keeps `SEND_WAIT_SECS`.
+const LIVE_WAIT_SECS: u64 = 4;
+
+/// Another message is about to be posted in the chat (an approval, a result): the streamed message is no longer the newest, so the
+/// rest of the reply goes out as new messages below it.
+fn detach(s: &mut Streamed) {
+    s.msg = None;
+    s.shown.clear();
+    s.latest.clear();
+    s.last = None;
+}
+
+/// The one edit a detach does first, so the message does not stay on cut-off text: the newest text, when it differs from what is
+/// shown, a message exists and nothing has failed.
+fn pending_edit(s: &Streamed) -> Option<(MessageId, String)> {
+    let id = s.msg?;
+    (!s.failed && !s.latest.is_empty() && s.latest != s.shown).then(|| (id, s.latest.clone()))
+}
+
+/// `detach`, after one bounded edit with the newest text (`pending_edit`).
+fn detach_live(handle: &Handle, http: &Arc<Http>, channel: ChannelId, streamed: &Mutex<Streamed>) {
+    let mut s = streamed.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((id, text)) = pending_edit(&s) {
+        let started = Instant::now();
+        let result = edit_on(handle, http, channel, id, text.clone(), Duration::from_secs(LIVE_WAIT_SECS));
+        live_done(&mut s, text, started, Instant::now(), result);
+    }
+    detach(&mut s);
+}
+
+/// The message the final edit goes to: none when the placeholder's send timed out, because that message may still post and is not
+/// known, so editing is off and the answer is sent new.
+fn final_target(s: &Streamed) -> Option<MessageId> {
+    if s.lost { None } else { s.msg }
+}
+
+/// Whether a live update shows now: not after a failure, nothing that is already shown, nothing before the
+/// interval has passed.
+fn live_update(s: &Streamed, shown: &str, now: Instant) -> bool {
+    !s.failed && shown != s.shown && edit_due(s.last, now, EDIT_EVERY)
+}
+
+/// Records the result of a live send or edit that ran from `started` to `finished`. The next one is due `EDIT_EVERY` after it
+/// finished, not after it started, so deltas that queued while it ran are skipped. A failure, or a send slower than `EDIT_EVERY`,
+/// stops live updates for the request.
+fn live_done(s: &mut Streamed, shown: String, started: Instant, finished: Instant, result: Result<(), String>) {
+    s.last = Some(finished);
+    match result {
+        Ok(()) => s.shown = shown,
+        Err(e) => { s.failed = true; crate::log::line(&format!("discord: could not show the reply so far, streaming stops: {e}")); }
+    }
+    if finished.saturating_duration_since(started) > EDIT_EVERY && !s.failed {
+        s.failed = true;
+        crate::log::line("discord: a live update was slow, streaming stops");
+    }
+}
+
+/// The pieces to send as new messages after the final edit: the rest, and the first piece too when its edit failed.
+fn after_edit(first: String, edit: Result<(), String>, more: Vec<String>) -> Vec<String> {
+    if edit.is_ok() { return more; }
+    std::iter::once(first).chain(more).collect()
+}
+
+/// What an answer with nothing to say is sent as: Discord refuses an empty message.
+const EMPTY_ANSWER: &str = "(no answer)";
+
+/// Whether a send or an edit is due: the first one always is, the next ones when `every` has passed since the last.
+fn edit_due(last: Option<Instant>, now: Instant, every: Duration) -> bool {
+    last.is_none_or(|t| now.saturating_duration_since(t) >= every)
+}
+
+/// What the end of a reply does.
+#[derive(Debug, PartialEq, Eq)]
+enum Finish {
+    /// No text streamed, so there is no message: send these pieces as new messages.
+    Say(Vec<String>),
+    /// Put the first piece in the streamed message, then send the rest as new messages, in order.
+    Edit { first: String, more: Vec<String> },
+}
+
+/// How `answer` ends: `streamed` says whether a message already shows its first text.
+fn finish_plan(answer: &str, streamed: bool) -> Finish {
+    let mut pieces = split(answer, DISCORD_LIMIT);
+    if pieces[0].trim().is_empty() { pieces[0] = EMPTY_ANSWER.to_string(); }
+    if !streamed { return Finish::Say(pieces); }
+    let first = pieces.remove(0); // `split` always gives one piece
+    Finish::Edit { first, more: pieces }
+}
+
+/// Shows `text` (the reply so far): the first text sends the message, later text edits it, at most once per `EDIT_EVERY`. Only the
+/// first `DISCORD_LIMIT` characters are shown while streaming; the end sends the rest (`finish_answer`). A failure is logged and the
+/// next text tries again.
+fn show_live(handle: &Handle, http: &Arc<Http>, channel: ChannelId, streamed: &Mutex<Streamed>, text: &str, now: Instant) {
+    let mut s = streamed.lock().unwrap_or_else(|e| e.into_inner());
+    let shown = split(text, DISCORD_LIMIT).swap_remove(0);
+    s.latest = shown.clone();
+    if !live_update(&s, &shown, now) { return; }
+    let wait = Duration::from_secs(LIVE_WAIT_SECS);
+    let started = Instant::now();
+    let result = match s.msg {
+        None => send_on(handle, http, channel, shown.clone(), wait).map(|id| s.msg = Some(id)),
+        Some(id) => edit_on(handle, http, channel, id, shown.clone(), wait),
+    };
+    // a send that timed out may still post (its task is aborted, which may be too late): that message is never edited
+    if s.msg.is_none() && result.as_ref().is_err_and(|e| timed_out(e)) { s.lost = true; }
+    live_done(&mut s, shown, started, Instant::now(), result);
+}
+
+/// Ends a reply: the streamed message gets the complete first piece and the rest follows as new messages; with no streamed message
+/// the pieces are sent as before. A failed edit is logged and the next piece still goes out.
+fn finish_answer(handle: &Handle, http: &Arc<Http>, channel: ChannelId, streamed: &Mutex<Streamed>, answer: &str) {
+    let msg = final_target(&streamed.lock().unwrap_or_else(|e| e.into_inner()));
+    let pieces = match (finish_plan(answer, msg.is_some()), msg) {
+        (Finish::Edit { first, more }, Some(id)) => {
+            let edit = edit_on(handle, http, channel, id, first.clone(), Duration::from_secs(SEND_WAIT_SECS));
+            if let Err(e) = &edit { crate::log::line(&format!("discord: could not finish the reply, sending it as a new message: {e}")); }
+            after_edit(first, edit, more)
+        }
+        (Finish::Edit { first, more }, None) => std::iter::once(first).chain(more).collect(),
+        (Finish::Say(all), _) => all,
+    };
+    for piece in pieces {
+        if let Err(e) = say_on(handle, http, channel, piece) {
+            crate::log::line(&format!("discord: could not send an answer: {e}"));
+            break;
+        }
+    }
+}
+
+/// How long a send to Discord may take before it is given up. Past it the send is an error, so no caller waits on a runtime that is
+/// shutting down.
+const SEND_WAIT_SECS: u64 = 20;
+
+/// Runs `send` on the bot's runtime and waits up to `SEND_WAIT_SECS` for its result. `block_on` is not used: it can panic when the
+/// runtime is shutting down, and a panic aborts a release build (panic = "abort").
+fn run_on<T: Send + 'static>(handle: &Handle, send: impl Future<Output = Result<T, String>> + Send + 'static) -> Result<T, String> {
+    run_on_for(handle, send, Duration::from_secs(SEND_WAIT_SECS))
+}
+
+/// `run_on` with its own wait.
+fn run_on_for<T: Send + 'static>(handle: &Handle, send: impl Future<Output = Result<T, String>> + Send + 'static, wait: Duration) -> Result<T, String> {
+    let (done, result) = mpsc::channel();
+    let task = handle.spawn(async move { let _ = done.send(send.await); });
+    let r = wait_for_send(&result, wait);
+    // a send that ran out of time is stopped where it still can be, so it does not post after the answer has started
+    if r.as_ref().is_err_and(|e| timed_out(e)) { task.abort(); }
+    r
+}
+
+/// Whether a send's error is `wait_for_send`'s timeout.
+fn timed_out(e: &str) -> bool { e.starts_with(TIMEOUT_PREFIX) }
+
+/// How `wait_for_send`'s timeout error starts.
+const TIMEOUT_PREFIX: &str = "Discord did not answer";
+
+/// Says `text` in `channel`, on the bot's runtime (`run_on`).
+fn say_on(handle: &Handle, http: &Arc<Http>, channel: ChannelId, text: String) -> Result<(), String> {
+    let http = http.clone();
+    run_on(handle, async move { channel.say(&http, text).await.map(|_| ()).map_err(|e| e.to_string()) })
+}
+
+/// Sends `text` in `channel` and gives the new message's id, on the bot's runtime (`run_on`).
+fn send_on(handle: &Handle, http: &Arc<Http>, channel: ChannelId, text: String, wait: Duration) -> Result<MessageId, String> {
+    let http = http.clone();
+    run_on_for(handle, async move { channel.send_message(&http, CreateMessage::new().content(text)).await.map(|m| m.id).map_err(|e| e.to_string()) }, wait)
+}
+
+/// Replaces the text of message `id` in `channel`, on the bot's runtime (`run_on`).
+fn edit_on(handle: &Handle, http: &Arc<Http>, channel: ChannelId, id: MessageId, text: String, wait: Duration) -> Result<(), String> {
+    let http = http.clone();
+    run_on_for(handle, async move { channel.edit_message(&http, id, EditMessage::new().content(text)).await.map(|_| ()).map_err(|e| e.to_string()) }, wait)
+}
+
+/// The result of a send that ran on the bot's runtime: its own result, or an Err when it did not finish within `wait`, or when its task
+/// was dropped (the runtime ended before it ran).
+fn wait_for_send<T>(result: &mpsc::Receiver<Result<T, String>>, wait: Duration) -> Result<T, String> {
+    match result.recv_timeout(wait) {
+        Ok(r) => r,
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(format!("{TIMEOUT_PREFIX} within {} s", wait.as_secs())),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err("the Discord send was dropped".into()),
+    }
+}
+
+/// Whether a bot's `ready` event takes the link and the status. A bot told to stop must not: the bot that replaces it may hold them.
+fn takes_link(told_to_stop: bool) -> bool { !told_to_stop }
+
+/// Whether the bot is connected now: its link is kept.
+pub fn connected() -> bool { LINK.lock().unwrap_or_else(|e| e.into_inner()).is_some() }
+
+/// Clears the link, but only while it still holds `http`: a bot that ends after a restart with a new token must not clear the new
+/// bot's link.
+fn unlink(http: &Arc<Http>) {
+    let mut link = LINK.lock().unwrap_or_else(|e| e.into_inner());
+    if link.as_ref().is_some_and(|(h, _)| Arc::ptr_eq(h, http)) { *link = None; }
+}
 
 /// The running bot: the sender that stops it, and the token it runs with. A different token restarts it.
 struct Running {
@@ -389,6 +630,144 @@ mod tests {
         assert_eq!(step(true, "t", Some("t")), Step::Keep, "a reload with nothing changed does not restart it");
         assert_eq!(step(true, "new", Some("old")), Step::Start, "a new token starts the bot again with it");
     }
+
+    #[test]
+    fn a_bot_told_to_stop_does_not_take_the_link_when_it_is_ready() {
+        assert!(takes_link(false), "a bot that is not stopping links itself when it is ready");
+        assert!(!takes_link(true), "a bot told to stop leaves the link and the status to the bot that replaces it");
+    }
+
+    #[test]
+    fn a_send_that_does_not_finish_in_time_or_is_dropped_is_an_error() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(())).unwrap();
+        assert_eq!(wait_for_send(&rx, Duration::from_secs(1)), Ok(()));
+        let (tx, rx) = mpsc::channel::<Result<(), String>>();
+        tx.send(Err("refused".to_string())).unwrap();
+        assert_eq!(wait_for_send(&rx, Duration::from_secs(1)), Err("refused".to_string()), "the send's own error is kept");
+        let (tx, rx) = mpsc::channel::<Result<(), String>>();
+        assert!(wait_for_send(&rx, Duration::from_millis(10)).unwrap_err().contains("did not answer"), "no result in time is an error");
+        drop(tx);
+        assert!(wait_for_send(&rx, Duration::from_millis(10)).unwrap_err().contains("dropped"), "a dropped task is an error");
+    }
+
+    #[test]
+    fn an_edit_is_due_at_the_first_text_and_then_once_per_interval() {
+        let t0 = Instant::now();
+        assert!(edit_due(None, t0, EDIT_EVERY), "the first text goes out at once");
+        assert!(!edit_due(Some(t0), t0 + Duration::from_millis(1499), EDIT_EVERY), "too soon after the last edit");
+        assert!(edit_due(Some(t0), t0 + EDIT_EVERY, EDIT_EVERY), "the interval has passed");
+        assert!(!edit_due(Some(t0 + Duration::from_secs(1)), t0, EDIT_EVERY), "a clock that went back does not edit");
+    }
+
+    #[test]
+    fn a_streamed_answer_edits_its_message_and_sends_the_rest_as_new_ones() {
+        assert_eq!(finish_plan("short", true), Finish::Edit { first: "short".into(), more: vec![] });
+        let long = format!("{} {}", "a".repeat(DISCORD_LIMIT - 10), "b".repeat(DISCORD_LIMIT));
+        let Finish::Edit { first, more } = finish_plan(&long, true) else { panic!("a streamed answer is an edit") };
+        assert!(first.chars().count() <= DISCORD_LIMIT && first.starts_with('a'), "the edit holds the first chunk");
+        assert_eq!(more.len(), 1, "the rest follows as a new message");
+        assert!(more[0].starts_with('b'), "in order");
+    }
+
+    #[test]
+    fn an_answer_with_no_streamed_text_is_sent_as_before() {
+        assert_eq!(finish_plan("hello", false), Finish::Say(vec!["hello".into()]));
+        let long = "x".repeat(DISCORD_LIMIT + 5);
+        assert_eq!(finish_plan(&long, false), Finish::Say(split(&long, DISCORD_LIMIT)), "the same chunks as `say` always sent");
+    }
+
+    #[test]
+    fn a_failed_live_update_stops_live_updates_for_the_request() {
+        let t0 = Instant::now();
+        let mut s = Streamed::default();
+        assert!(live_update(&s, "Hi", t0), "the first text shows");
+        live_done(&mut s, "Hi".into(), t0, t0, Err("slow".into()));
+        assert!(s.failed);
+        assert!(!live_update(&s, "Hi there", t0 + Duration::from_secs(60)), "no update after a failure, however late");
+        let mut ok = Streamed::default();
+        live_done(&mut ok, "Hi".into(), t0, t0, Ok(()));
+        assert!(!ok.failed && ok.shown == "Hi");
+        assert!(!live_update(&ok, "Hi", t0 + Duration::from_secs(60)), "text already shown is not sent again");
+    }
+
+    #[test]
+    fn the_next_edit_is_due_after_the_last_one_finished_and_a_slow_one_stops_streaming() {
+        let t0 = Instant::now();
+        // a quick edit: the next is due EDIT_EVERY after it finished
+        let mut fast = Streamed::default();
+        live_done(&mut fast, "a".into(), t0, t0 + Duration::from_millis(300), Ok(()));
+        assert!(!fast.failed);
+        assert!(!live_update(&fast, "ab", t0 + Duration::from_millis(1700)), "1.4 s after it finished: too soon, though 1.7 s after it started");
+        assert!(live_update(&fast, "ab", t0 + Duration::from_millis(1800)), "1.5 s after it finished");
+        // a slow edit that did not fail: it stops streaming, so queued deltas do not each edit
+        let mut slow = Streamed::default();
+        live_done(&mut slow, "a".into(), t0, t0 + Duration::from_secs(3), Ok(()));
+        assert!(slow.failed && slow.shown == "a", "slower than EDIT_EVERY stops live updates, the text did show");
+        assert!(!live_update(&slow, "ab", t0 + Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn a_detach_first_edits_the_message_to_the_newest_text_unless_streaming_failed() {
+        let mut s = Streamed { msg: Some(MessageId::new(5)), shown: "I'll open your cal".into(), latest: "I'll open your calendar".into(), ..Default::default() };
+        assert_eq!(pending_edit(&s), Some((MessageId::new(5), "I'll open your calendar".to_string())));
+        s.shown = s.latest.clone();
+        assert_eq!(pending_edit(&s), None, "already showing the newest text");
+        let failed = Streamed { msg: Some(MessageId::new(5)), latest: "x".into(), failed: true, ..Default::default() };
+        assert_eq!(pending_edit(&failed), None, "no edit after a failure");
+        assert_eq!(pending_edit(&Streamed { latest: "x".into(), ..Default::default() }), None, "no message, nothing to edit");
+        detach(&mut s);
+        assert!(s.latest.is_empty() && s.msg.is_none());
+    }
+
+    #[test]
+    fn a_placeholder_whose_send_timed_out_is_not_edited_and_the_answer_goes_out_new() {
+        let s = Streamed { msg: Some(MessageId::new(5)), ..Default::default() };
+        assert_eq!(final_target(&s), Some(MessageId::new(5)));
+        let lost = Streamed { lost: true, ..Default::default() };
+        assert_eq!(final_target(&lost), None);
+        assert_eq!(finish_plan("answer", final_target(&lost).is_some()), Finish::Say(vec!["answer".into()]));
+        let (_keep, quiet) = mpsc::channel::<Result<(), String>>();
+        assert!(timed_out(&wait_for_send(&quiet, Duration::from_millis(5)).unwrap_err()), "the wait's timeout is recognised");
+        assert!(!timed_out("refused"));
+    }
+
+    #[test]
+    fn a_failed_final_edit_sends_the_first_chunk_as_a_new_message() {
+        let more = vec!["two".to_string()];
+        assert_eq!(after_edit("one".into(), Ok(()), more.clone()), vec!["two".to_string()]);
+        assert_eq!(after_edit("one".into(), Err("x".into()), more), vec!["one".to_string(), "two".to_string()], "nothing is lost, in order");
+    }
+
+    #[test]
+    fn a_message_posted_after_the_placeholder_detaches_it() {
+        let mut s = Streamed { msg: Some(MessageId::new(5)), last: Some(Instant::now()), shown: "partial".into(), failed: false, ..Default::default() };
+        detach(&mut s);
+        assert!(s.msg.is_none() && s.shown.is_empty() && s.last.is_none(), "the rest of the answer goes out as a new message");
+        assert_eq!(finish_plan("done", s.msg.is_some()), Finish::Say(vec!["done".into()]));
+    }
+
+    #[test]
+    fn an_empty_answer_is_sent_as_a_note_not_as_empty_content() {
+        assert_eq!(finish_plan("", true), Finish::Edit { first: EMPTY_ANSWER.into(), more: vec![] });
+        assert_eq!(finish_plan("  ", false), Finish::Say(vec![EMPTY_ANSWER.into()]));
+    }
+
+    #[test]
+    fn a_chat_with_channel_zero_is_refused_before_the_bot_is_used() {
+        assert_eq!(send_to("42:0", "hi"), Err("that is not a Discord chat".into()));
+    }
+
+    #[test]
+    fn a_bot_that_ends_clears_only_its_own_link() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let (old, new) = (Arc::new(Http::new("old")), Arc::new(Http::new("new")));
+        *LINK.lock().unwrap() = Some((new.clone(), rt.handle().clone()));
+        unlink(&old);
+        assert!(connected(), "the old bot ending leaves the new bot's link");
+        unlink(&new);
+        assert!(!connected(), "a bot that ends clears its own link");
+    }
 }
 
 fn run(token: String, mut stop: watch::Receiver<bool>) {
@@ -396,28 +775,39 @@ fn run(token: String, mut stop: watch::Receiver<bool>) {
         Ok(rt) => rt,
         Err(e) => { set_status(&format!("could not start the runtime: {e}")); return; }
     };
-    rt.block_on(async move {
+    // the HTTP client of the last connection this bot made, which the bot's ready event links (LINK)
+    let ours = rt.block_on(async move {
         // a dropped connection is made again after a wait that doubles up to five minutes
         let mut wait = 5u64;
+        let mut ours: Option<Arc<Http>> = None;
         loop {
             set_status("connecting");
             let intents = GatewayIntents::DIRECT_MESSAGES | GatewayIntents::MESSAGE_CONTENT;
-            let handler = Handler { seen: Mutex::new(Seen::new(512)) };
+            let handler = Handler { seen: Mutex::new(Seen::new(512)), stop: stop.clone() };
             match Client::builder(&token, intents).event_handler(handler).await {
                 Ok(mut client) => {
+                    let http = client.http.clone();
+                    ours = Some(http.clone());
                     let shards = client.shard_manager.clone();
                     tokio::select! {
-                        r = client.start() => { if let Err(e) = r { set_status(&format!("stopped: {e}")); } }
-                        _ = stop.changed() => { shards.shutdown_all().await; set_status("off"); return; }
+                        r = client.start() => {
+                            // the client has stopped: its link goes now, so a scheduled reply is not sent through a dead client
+                            unlink(&http);
+                            if let Err(e) = r { set_status(&format!("stopped: {e}")); }
+                        }
+                        _ = stop.changed() => { shards.shutdown_all().await; set_status("off"); break; }
                     }
                 }
                 Err(e) => set_status(&format!("could not connect: {e}")),
             }
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(wait)) => {}
-                _ = stop.changed() => { set_status("off"); return; }
+                _ = stop.changed() => { set_status("off"); break; }
             }
             wait = (wait * 2).min(300);
         }
+        ours
     });
+    // the runtime is gone now, so a scheduled reply must not use its handle
+    if let Some(http) = ours { unlink(&http); }
 }

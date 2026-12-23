@@ -239,6 +239,7 @@ const MAX_SIZE: (f32, f32) = (4000.0, 3000.0);
 const SIZE_KEY: &str = "settings.size";
 /// shared.json key holding the page key the user was on. Close and Esc remove it, so the next open starts on Quick.
 const PAGE_KEY: &str = "settings.page";
+const DRAFT_VOICE: &str = "$voice-draft";
 
 /// Index of the saved page key in PAGES; 0 (Quick) when it is missing or unknown.
 fn page_from_key(key: Option<&str>) -> usize {
@@ -266,6 +267,7 @@ impl Settings {
         let area = hub::get(SIZE_KEY).and_then(|s| parse_size(&s)).unwrap_or(area);
         let env = std::env::var("ZORUI_RENDER_PAGE").ok();
         let page = env.as_deref().and_then(|e| registry::index_of_key(e)).unwrap_or_else(|| page_from_key(hub::get(PAGE_KEY).as_deref()));
+        crate::agent::jobs::changed();
         let mut s = Settings {
             area, page, scroll: Scroll::default(), content_h: 0.0, view_h: 0.0, nav_scroll: Scroll::default(), nav_h: 0.0, nav_view: 0.0, nav_n: 0,
             nav_collapsed: false, page_scrolls: HashMap::new(), inbox: Inbox::default(), cfgc: Config::parse(""),
@@ -292,6 +294,8 @@ impl Settings {
     fn set_page(&mut self, i: usize) {
         if self.page != i {
             self.keyboard.remember(self.page);
+            // the scheduled jobs are read again when a page opens: the scheduler and the AI change them while Settings is open
+            crate::agent::jobs::changed();
             self.page_scrolls.insert(self.page, self.scroll.y);
             self.page = i;
             self.keyboard.restore(i);
@@ -327,6 +331,7 @@ impl Settings {
     // ------------------------------------------------------------ config values
 
     fn lookup(&self, cfg: &Config, path: &str) -> Value {
+        if path == DRAFT_VOICE { return json!(crate::voice::library::draft().voice); }
         if let Some(key) = path.strip_prefix("$theme.") {
             if let Some(d) = &self.wallpaper_draft {
                 return match key {
@@ -1035,8 +1040,25 @@ impl Settings {
                 let first = crate::voice::provider_voices(&arg).first().map(|v| v.id.clone()).unwrap_or_default();
                 crate::voice::library::update_draft(|d| { d.provider = arg.clone(); d.voice = first; });
             }
-            "voice-draft-voice" => crate::voice::library::update_draft(|d| d.voice = arg.clone()),
             "voice-draft-speed" => { if let Ok(s) = arg.parse::<f32>() { crate::voice::library::update_draft(|d| d.speed = s); } }
+            "voice-browse" => {
+                if !arg.is_empty() && crate::voice::library::draft().provider != arg {
+                    self.do_named(cx, "voice-draft-provider", arg);
+                }
+                self.do_named(cx, "section-tab", "Browse voices".into());
+            }
+            "voice-draft-preview" => {
+                let result = crate::voice::preview_draft(crate::voice::library::draft(), move |error| {
+                    inbox.send(move |s| s.toast(&format!("Could not preview voice. {error}")));
+                });
+                match result {
+                    Ok(()) => self.toast("Preparing voice preview…"),
+                    Err(error) => {
+                        crate::log::line(&format!("voice preview: {error}"));
+                        self.toast(&error);
+                    }
+                }
+            }
             "voice-add" => {
                 use crate::voice::library;
                 let name = self.fields.get("voice-name").map(|f| f.tb.text.clone()).unwrap_or_default();
@@ -1047,7 +1069,7 @@ impl Settings {
                     Ok(()) => {
                         self.set("voice.profiles", json!(list));
                         if let Some(f) = self.fields.get_mut("voice-name") { f.tb.set(""); f.orig.clear(); }
-                        self.toast("Voice saved. Put it on a Buddy below");
+                        self.toast("Voice saved. Assign it to a Buddy in Voice library.");
                     }
                     Err(e) => self.toast(&e),
                 }
@@ -1208,6 +1230,15 @@ impl Settings {
             "forget-memory" => {
                 if let Err(e) = arg.parse::<i64>().map_err(|e| e.to_string()).and_then(crate::agent::memory::forget_id) { crate::log::line(&format!("could not forget a memory: {e}")); }
             }
+            // the owner's Settings list acts on any conversation; each write clears the cached list, so the next frame reads it again
+            "job-pause" | "job-resume" | "job-cancel" => {
+                // the argument is "id:created": a stale row whose id was reused matches nothing and the list is read again
+                match if name == "job-cancel" { crate::agent::jobs::cancel_any(&arg) } else { crate::agent::jobs::set_paused(&arg, name == "job-pause") } {
+                    Ok(true) => {}
+                    Ok(false) => self.toast("That job has changed. The list is up to date now"),
+                    Err(e) => self.toast(&e),
+                }
+            }
             "del-agent" => {
                 let mut cur = self.get(cx, "customAgents").as_array().cloned().unwrap_or_default();
                 cur.retain(|a| a["name"] != arg.as_str());
@@ -1239,7 +1270,17 @@ impl Settings {
             "discord-pair" => { crate::messaging::pairing::new_code(std::time::Instant::now()); }
             // the account stops reaching the buddy from its next message
             "discord-revoke" => {
-                if let Ok(id) = arg.parse::<u64>() { crate::messaging::pairing::unpair(crate::messaging::DISCORD, id); }
+                if let Ok(id) = arg.parse::<u64>() {
+                    if !crate::messaging::pairing::unpair(crate::messaging::DISCORD, id) {
+                        // the file did not save, so the account is still paired: say so, do not show it as removed
+                        crate::log::line("discord: could not save the removal of a paired account");
+                        #[cfg(feature = "discord")]
+                        crate::messaging::discord::set_status("could not remove the account: the pairing file could not be saved");
+                    } else if let Err(e) = crate::agent::jobs::forget_discord_account(id) {
+                        // its scheduled jobs would run for an account that is no longer paired, so they go with it
+                        crate::log::line(&format!("discord: {e}"));
+                    }
+                }
             }
             "save-key" => {
                 let Some(f) = self.fields.get_mut(&format!("key-{arg}")) else { return };
@@ -1478,6 +1519,13 @@ impl View for Settings {
                 else if (MENU0..MENU0 + 980).contains(&id) {
                     if let Some(m) = self.menu.take() {
                         if let Some((v, _)) = m.opts.get((id - MENU0) as usize) {
+                            if m.path == DRAFT_VOICE {
+                                if let Some(voice) = v.as_str() {
+                                    crate::voice::library::update_draft(|d| d.voice = voice.into());
+                                    crate::log::line(&format!("settings: selected draft voice {voice}"));
+                                }
+                                return;
+                            }
                             self.set(&m.path, v.clone());
                             self.toast("Saved");
                             // a Parakeet that isn't on this PC yet is downloaded as soon as it is picked

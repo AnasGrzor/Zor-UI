@@ -75,18 +75,24 @@ static LAST: Mutex<Option<String>> = Mutex::new(None);
 static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Holds the busy flag for one request. Dropping it (the request ends, errors, or panics) frees the buddy for the next.
-pub struct Busy;
+pub struct Busy(&'static std::sync::atomic::AtomicBool);
+
+/// Whether the AI is on (Settings: buddies.listenAi). Off, a request gets AI_OFF, and a scheduled run waits (jobs.rs).
+pub fn ai_on(cfg: &Config) -> bool { cfg.get("buddies.listenAi").as_bool().unwrap_or(true) }
 
 /// Takes the busy flag, or None while another request holds it.
-pub fn try_busy() -> Option<Busy> {
-    BUSY.compare_exchange(false, true, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst).ok().map(|_| Busy)
+pub fn try_busy() -> Option<Busy> { try_busy_on(&BUSY) }
+
+/// `try_busy` on a given flag, so a test can hold its own flag and not the app's.
+fn try_busy_on(flag: &'static std::sync::atomic::AtomicBool) -> Option<Busy> {
+    flag.compare_exchange(false, true, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst).ok().map(|_| Busy(flag))
 }
 
 /// True while a request runs; the lead buddy shows his working phase then.
 pub fn busy() -> bool { BUSY.load(std::sync::atomic::Ordering::Relaxed) }
 
 impl Drop for Busy {
-    fn drop(&mut self) { BUSY.store(false, std::sync::atomic::Ordering::SeqCst); }
+    fn drop(&mut self) { self.0.store(false, std::sync::atomic::Ordering::SeqCst); }
 }
 /// How long an answer stays in the island banner (ms), so one you looked away from can still be read.
 const ANSWER_BANNER_MS: f64 = 60_000.0;
@@ -96,7 +102,7 @@ pub const OPEN_CHAT: &str = "zorui:buddy-chat";
 
 /// Says what a task returned: a success is a short bubble (cut to `MAX_SAY`; the chat has it all) and an island banner whose
 /// click opens the chat, a failure stays (see `fail_later`).
-fn report(r: Result<String, String>) {
+pub fn report(r: Result<String, String>) {
     match r {
         Ok(s) => {
             if let Ok(mut l) = LAST.lock() { *l = Some(s.clone()); }
@@ -1071,7 +1077,7 @@ pub fn ask_in(cfg: &Config, said: &str, conv: &str) { ask_as(cfg, said, false, S
 /// a request from outside a chat, which gets its own (`agent::desktop_conversation`).
 fn ask_as(cfg: &Config, said: &str, look: bool, conv: Option<String>) {
     let Some(busy) = try_busy() else {
-        let busy_line = "I'm still working on the last request.";
+        let busy_line = crate::agent::jobs::busy_refusal(crate::agent::jobs::running());
         say_later(busy_line, 3.0);
         if let Some(c) = &conv { push_event(c, ChatEvent::Answered { said: said.to_string(), result: Err(busy_line.into()) }); }
         return;
@@ -1474,10 +1480,12 @@ mod tests {
 
     #[test]
     fn a_second_request_is_refused_while_one_runs_and_the_flag_frees_on_drop() {
-        let first = try_busy().expect("the first request gets the flag");
-        assert!(try_busy().is_none(), "a request during the first is refused");
+        // its own flag: other tests hold the app's flag while they run
+        static FLAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let first = try_busy_on(&FLAG).expect("the first request gets the flag");
+        assert!(try_busy_on(&FLAG).is_none(), "a request during the first is refused");
         drop(first);
-        assert!(try_busy().is_some(), "the flag is free once the first ends");
+        assert!(try_busy_on(&FLAG).is_some(), "the flag is free once the first ends");
     }
 
     #[test]

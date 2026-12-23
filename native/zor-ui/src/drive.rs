@@ -695,7 +695,8 @@ fn give(ans: Answer, how: &'static str) {
 /// How the waiting question was answered: the island button, a typed reply or a spoken one.
 static ANSWERED_BY: std::sync::Mutex<&'static str> = std::sync::Mutex::new("");
 
-/// Why the last island question did not get a yes: 0 you said no, 1 no answer in time, 2 you stopped it (Esc or voice).
+/// Why the last island question did not get a yes: 0 you said no, 1 no answer in time, 2 you stopped it (Esc or voice), 3 another
+/// question was open, so this one was refused at once.
 static LAST_NO: AtomicU32 = AtomicU32::new(0);
 
 /// The last island question ended because nobody answered in time.
@@ -706,6 +707,7 @@ pub fn refusal_text(code: u32) -> &'static str {
     match code {
         1 => "I got no answer in time, so I stopped.",
         2 => "You stopped me, so I stopped.",
+        3 => "Another question was open, so I stopped.",
         _ => "You said no, so I stopped.",
     }
 }
@@ -714,9 +716,23 @@ fn island_open() -> bool {
     unsafe { FindWindowW(None, w!("Zor UI / island-panel")).is_ok_and(|h| IsWindowVisible(h).as_bool()) }
 }
 
-/// Asks in the island panel and waits for Allow, Deny or a typed reply. No answer in 90 s, Esc, or your voice is a no.
+/// Puts a question in the island's slot, unless one is already there: then the slot keeps the first one and this returns false.
+fn open_question(slot: &mut Option<(String, Option<Answer>)>, q: &str) -> bool {
+    if slot.is_some() { return false; }
+    *slot = Some((q.chars().take(MAX_ASK).collect(), None));
+    true
+}
+
+/// Asks in the island panel and waits for Allow, Deny or a typed reply. No answer in 90 s, Esc, or your voice is a no. A question
+/// asked while another is open is refused at once (No), and the open one stays.
 pub fn ask_island(q: &str) -> Answer {
-    if let Ok(mut a) = ASK.lock() { *a = Some((q.chars().take(MAX_ASK).collect(), None)); }
+    let opened = ASK.lock().map(|mut a| open_question(&mut a, q)).unwrap_or(false);
+    if !opened {
+        // set here too, or the take-over would report the previous question's reason
+        LAST_NO.store(3, Ordering::Relaxed);
+        crate::log::line(&format!("island question \"{}\": refused, another question is open", assist::short(q, 60)));
+        return Answer::No;
+    }
     // opening a panel that is already open would close it
     if !island_open() { crate::app::post(Box::new(|cx| cx.actions.push(crate::app::Action::open("island-panel")))); }
     let start = std::time::Instant::now();
@@ -1192,6 +1208,7 @@ mod tests {
         let chat = crate::agent::Chat {
             ask: std::sync::Arc::new(move |q: &str| { seen.lock().unwrap().push(q.to_string()); false }),
             tell: std::sync::Arc::new(|_: &str| {}),
+            live: None,
         };
         let cfg = Config::parse("{}");
         let mut live = Live { cfg: &cfg, model: String::new(), held: vec![], button: false, t0: std::time::Instant::now(), limit_ms: 1000, chat: Some(chat) };
@@ -1203,6 +1220,15 @@ mod tests {
     static ASK_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
     use serde_json::json;
     use std::collections::VecDeque;
+
+    #[test]
+    fn a_second_island_question_gets_no_and_does_not_replace_the_first() {
+        let mut slot = None;
+        assert!(open_question(&mut slot, "Send it?"), "the first question takes the slot");
+        assert!(!open_question(&mut slot, "Delete it?"), "a second one is refused while the first is open");
+        assert_eq!(slot.as_ref().map(|a| a.0.as_str()), Some("Send it?"), "the first question is kept");
+        assert!(slot.as_ref().is_some_and(|a| a.1.is_none()), "and it is still unanswered");
+    }
 
     fn act(v: Value) -> Option<Action> { parse_action(&v) }
 
@@ -1351,6 +1377,18 @@ mod tests {
         assert_eq!(refusal_text(0), "You said no, so I stopped.", "a button or a typed no");
         assert_eq!(refusal_text(1), "I got no answer in time, so I stopped.", "the 90 s timeout");
         assert_eq!(refusal_text(2), "You stopped me, so I stopped.", "Esc or voice");
+        assert_eq!(refusal_text(3), "Another question was open, so I stopped.", "a second question while one is open");
+    }
+
+    #[test]
+    fn a_refused_second_island_question_sets_its_own_reason() {
+        let _one = ASK_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        *ASK.lock().unwrap() = Some(("Send it?".into(), None));
+        assert_eq!(ask_island("Delete it?"), Answer::No, "the second question is refused at once");
+        assert_eq!(LAST_NO.load(Ordering::Relaxed), 3, "its reason is the open question, not an earlier one");
+        assert_eq!(refusal_text(LAST_NO.load(Ordering::Relaxed)), "Another question was open, so I stopped.");
+        assert_eq!(ASK.lock().unwrap().as_ref().map(|a| a.0.as_str()), Some("Send it?"), "the first question stays open");
+        *ASK.lock().unwrap() = None;
     }
 
     #[test]

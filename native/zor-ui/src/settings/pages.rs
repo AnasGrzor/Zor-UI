@@ -175,6 +175,41 @@ fn shows_jump(sections: usize) -> bool { sections >= JUMP_MIN }
 
 fn px(min: f64, max: f64, step: f64) -> Sl { Sl { min, max, step, fmt: Fmt::Px } }
 
+/// Height of a scheduled-job row: a chip with `CHIP_EDGE_PAD` above and below.
+const JOB_ROW_H: f32 = crate::tokens::CHIP_H + 2.0 * crate::tokens::CHIP_EDGE_PAD;
+
+/// One scheduled job: its request and small line on the left, Pause or Resume and Cancel at the right end. Returns the row.
+fn job_row(p: &mut Pen, l: &crate::agent::jobs::Listed, offset: i64) -> Option<R> {
+    use crate::tokens::{SP_M, SP_S};
+    let j = &l.job;
+    let (pause, name) = if j.paused { ("Resume", "job-resume") } else { ("Pause", "job-pause") };
+    let wc = chip_w(p.c, "Cancel", false);
+    // the buttons and the gap between them, then SP_M between them and the text, as `Pen::left` leaves it
+    let right = chip_w(p.c, pause, false) + SP_S + wc + SP_M;
+    let (request, sub) = crate::agent::jobs::row_text(j, offset);
+    let r = p.row_sub(JOB_ROW_H, "schedule", &sub, right)?;
+    // the room `left` gives the label, as the row's own layout computes it
+    let room = p.left_w("schedule", right);
+    let label = fit_line(&request, room, |t| p.c.g.measure(t, txt(13.5, 400)).0);
+    p.left(r, "schedule", &label, &sub, right);
+    let id = l.key();
+    p.chip_right(r, None, "Cancel", Act::Do("job-cancel", id.clone()));
+    p.chip_right(R::new(r.x, r.y, r.w - wc - SP_S, r.h), None, pause, Act::Do(name, id));
+    Some(r)
+}
+
+/// `s` cut to fit `w` px on one line, with "…" when it was cut. `width` measures a text. Pure, so a test can check it.
+fn fit_line(s: &str, w: f32, width: impl Fn(&str) -> f32) -> String {
+    if width(s) <= w { return s.to_string(); }
+    let chars: Vec<char> = s.chars().collect();
+    let (mut lo, mut hi) = (0, chars.len());
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if width(&format!("{}…", chars[..mid].iter().collect::<String>().trim_end())) <= w { lo = mid } else { hi = mid - 1 }
+    }
+    format!("{}…", chars[..lo].iter().collect::<String>().trim_end())
+}
+
 /// One tile of the wallpaper / preset galleries.
 pub struct Tile { pub img: Option<PathBuf>, pub badge: String, pub title: String, pub sub: String, pub busy: bool, pub icon: &'static str, pub act: Act, pub current: bool, pub link: Option<String> }
 
@@ -273,6 +308,18 @@ impl Settings {
             let id = p.act(Act::Do("forget-memory", m.id.to_string()));
             ui::icon_btn(p.c, p.cx, R::new(r.x + r.w - 36.0, r.y + 4.0, 36.0, 36.0), id, "delete", IconKind::Plain, 20.0, false);
         }
+    }
+
+    /// The scheduled jobs, each with Pause or Resume and Cancel. They act on any conversation: this is the owner's page. Read through a
+    /// cache (`jobs::listing`), so a repaint never opens the database.
+    fn job_rows(&mut self, p: &mut Pen) {
+        let jobs = match crate::agent::jobs::listing() {
+            Ok(j) => j,
+            Err(_) => { p.note("Could not read the scheduled jobs.", 12.0); return; }
+        };
+        if jobs.is_empty() { p.note("No scheduled jobs.", 12.0); return; }
+        let offset = crate::agent::jobs::local_offset();
+        for l in &jobs { job_row(p, l, offset); }
     }
 
     fn custom_agents(&mut self, p: &mut Pen) {
@@ -1661,6 +1708,9 @@ impl Settings {
     }
 
     fn voice(&mut self, p: &mut Pen) {
+        self.speech_output(p);
+        self.voice_create(p);
+        self.voice_library(p);
         p.h2("mic", "Voice commands", "");
         p.card(|p| {
             self.sw(p, "buddies.listen", "Talk to the primary buddy", "The hotkey (default Alt+B) records you and the buddy acts on what you say. Tap Right Alt twice to ask about your screen", "mic");
@@ -1710,9 +1760,6 @@ impl Settings {
             p.note("The people you can message are on the Contacts page. Voice needs the hotkey in GlazeWM's config; re-run install.ps1 to add it.", 12.0);
             p.note("Talk to the primary buddy with the hotkey (default Alt+B), or tap Right Alt twice to ask about what is on your screen. Say \"search for ...\", \"open ...\" with an app or game name, or \"message ... saying ...\" with a contact name. Contact names come from buddies.contacts in config.json. The message opens in the app, and you press Enter to send it.", 12.0);
         });
-        self.speech_output(p);
-        self.voice_library(p);
-        self.voice_create(p);
         self.voice_studio(p);
     }
 
@@ -1838,29 +1885,42 @@ impl Settings {
         use crate::voice::library;
         let d = library::draft();
         let voices = crate::voice::provider_voices(&d.provider);
-        p.h2("add_circle", "New custom voice", "");
+        p.h2("record_voice_over", "Browse voices", "");
         p.card(|p| {
             p.tag("Provider", "");
             let providers = [("windows", "Windows"), ("piper", "Piper"), ("kokoro", "Kokoro"), ("openai", "OpenAI"), ("elevenlabs", "ElevenLabs"), ("endpoint", "Custom endpoint")].iter()
                 .map(|(id, label)| (label.to_string(), None, d.provider == *id, Act::Do("voice-draft-provider", id.to_string())))
                 .collect();
             p.chips(providers);
-            p.tag("Voice", if voices.is_empty() { "Piper's and Kokoro's voices appear once they are installed above" } else { "" });
-            let choices = library::choices(&voices).into_iter()
-                .map(|(id, name)| (name, None, d.voice == id, Act::Do("voice-draft-voice", id)))
-                .collect();
-            p.chips(choices);
+            if voices.is_empty() {
+                p.note("No voices available. Check the provider setup in Speech output.", 12.0);
+            } else {
+                let label = "Preview voice";
+                let chip = chip_w(p.c, label, true);
+                let picker = 230.0;
+                let gap = 8.0;
+                let controls = picker + gap + chip;
+                let sub = "Listen before saving";
+                p.tag("Voice", sub);
+                if let Some(r) = p.row_sub(44.0, "record_voice_over", sub, controls) {
+                    p.left(r, "record_voice_over", "Voice", sub, controls);
+                    let options = library::choices(&voices).into_iter().map(|(id, name)| (json!(id), name)).collect();
+                    let field = R::new(r.x + r.w - controls, r.y + (r.h - 40.0) / 2.0, picker, 40.0);
+                    self.select_box(p, super::DRAFT_VOICE, options, field);
+                    p.chip_right(r, Some("play_arrow"), label, Act::Do("voice-draft-preview", String::new()));
+                }
+            }
             p.tag("Speed", "");
             let speeds = [("Slower", 0.85f32), ("Normal", 1.0), ("Faster", 1.2)].iter()
                 .map(|(label, s)| (label.to_string(), None, (d.speed - s).abs() < 0.001, Act::Do("voice-draft-speed", s.to_string())))
                 .collect();
             p.chips(speeds);
-            p.tag("Name", "");
+            p.tag("Save to Voice library", "Assign a saved voice to a Buddy from the library");
             if let Some(r) = p.row(40.0) {
-                let w = chip_w(p.c, "Create", true);
+                let w = chip_w(p.c, "Save voice", true);
                 let fw = (r.w - w - 12.0).max(40.0);
                 self.field_ui(p, "voice-name", None, super::Kind::Plain, R::new(r.x, r.y + (r.h - 40.0) / 2.0, fw, 40.0), "Name for the voice", 17.0, false);
-                p.chip_right(r, Some("add"), "Create", Act::Do("voice-add", String::new()));
+                p.chip_right(r, Some("add"), "Save voice", Act::Do("voice-add", String::new()));
             }
         });
     }
@@ -1878,7 +1938,14 @@ impl Settings {
                 (json!("elevenlabs"), "ElevenLabs (cloud voices, cloning)".to_string()),
                 (json!("endpoint"), "Custom endpoint".to_string()),
             ];
-            self.pick(p, "voice.provider", opts, "Voice provider", "Piper, Kokoro and OpenAI need the steps below first", "record_voice_over", 260.0);
+            self.pick(p, "voice.provider", opts, "Voice provider", "Used when your Buddies speak", "record_voice_over", 260.0);
+            let browse = "Browse voices";
+            let sub = "Listen to voices before saving one";
+            let w = chip_w(p.c, browse, true) + 12.0;
+            if let Some(r) = p.row_sub(44.0, "library_music", sub, w) {
+                p.left(r, "library_music", "Find a voice", sub, w);
+                p.chip_right(r, Some("play_arrow"), browse, Act::Do("voice-browse", self.gs(p.cx, "voice.provider")));
+            }
             let piper_update = (crate::voice::installed("piper") && !crate::voice::jarvis_installed()).then(|| {
                 let mb = crate::voice::download_bytes("piper").map(|b| (b as f64 / 1_048_576.0).round() as u64).unwrap_or(0);
                 format!("JARVIS available. {mb} MB download")
@@ -1960,6 +2027,9 @@ impl Settings {
                 self.field_ui(p, &format!("key-{id}"), None, super::Kind::Secret, R::new(right - wsave - 12.0 - 240.0, r.y, 240.0, 40.0), ph, 17.0, false);
             }
         });
+        // every scheduled job of every conversation, desktop and Discord. A list with two buttons per row, not a look setting: no preview.
+        p.h2("schedule", "Scheduled jobs", "");
+        p.card(|p| self.job_rows(p));
         // the Discord bot, only in the build that has it. Its token goes in the same secret store as the keys above, through the same
         // save-key and clear-key actions. The switch and the token are not looks, so this card has no preview.
         #[cfg(feature = "discord")]
@@ -2457,6 +2527,51 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_long_job_request_is_cut_to_one_line_that_fits() {
+        let one_px = |t: &str| t.chars().count() as f32;
+        assert_eq!(fit_line("short", 10.0, one_px), "short");
+        let cut = fit_line("check my email and then my calendar", 12.0, one_px);
+        assert_eq!(cut, "check my em…");
+        assert!(one_px(&cut) <= 12.0);
+        assert_eq!(fit_line("anything", 0.0, one_px), "…", "no room still returns a valid line");
+    }
+
+    /// Draws one sample job row `w` wide and returns the row and the rects of its two buttons.
+    fn drawn_job_row(w: f32, paused: bool) -> (R, Vec<R>) {
+        use crate::{app::Ctx, gfx::{Canvas, Gfx}};
+        unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED); }
+        let g = Gfx::new(&conf::pack_dir().join(r"assets\fonts"), &std::env::temp_dir()).unwrap();
+        let mut px = vec![0u8; 800 * 800 * 4];
+        let mut c = Canvas::new(&g, &mut px, 800, 800, 1.0, 0).unwrap();
+        let cx = Ctx::new(false);
+        let job = crate::agent::jobs::Job { id: 1, schedule: "every day at 09:00".into(), request: "check my email".into(), conversation: "desktop".into(), next_run: 0, paused };
+        let l = crate::agent::jobs::Listed { job, created: 1 };
+        let row = {
+            let mut p = Pen::new(&mut c, &cx, 0.0, 0.0, w, 0.0, 800.0);
+            job_row(&mut p, &l, 0).expect("the row is on screen")
+        };
+        let mut chips: Vec<R> = c.hits.iter().map(|(r, _)| *r).collect();
+        chips.sort_by(|a, b| a.x.total_cmp(&b.x));
+        (row, chips)
+    }
+
+    #[test]
+    fn a_job_row_leaves_room_above_and_below_its_buttons() {
+        // CLAUDE.md: 6 px above and below a chip in its row, 8 px between neighbours, at a roomy width and a narrow one
+        for (w, paused) in [(600.0, false), (600.0, true), (360.0, false)] {
+            let (row, chips) = drawn_job_row(w, paused);
+            assert_eq!(chips.len(), 2, "Pause or Resume, and Cancel");
+            for c in &chips {
+                assert!(c.y - row.y >= 6.0, "{w}: {} px above a button", c.y - row.y);
+                assert!(row.y + row.h - (c.y + c.h) >= 6.0, "{w}: {} px below a button", row.y + row.h - (c.y + c.h));
+                assert!(c.x >= row.x && c.x + c.w <= row.x + row.w + 0.5, "{w}: a button leaves the row");
+            }
+            let (first, last) = (&chips[0], &chips[1]);
+            assert!(last.x - (first.x + first.w) >= 8.0, "{w}: buttons are {} px apart", last.x - (first.x + first.w));
+        }
+    }
 
     fn model_list() -> Vec<(String, String)> {
         [("claude-cli:haiku", "Claude subscription: Haiku"), ("gemini-cli:default", "Gemini subscription"), ("codex-cli:default", "ChatGPT subscription"),

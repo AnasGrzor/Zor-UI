@@ -17,6 +17,26 @@ pub const DISCORD: &str = "discord";
 /// The most characters one Discord message holds.
 pub const DISCORD_LIMIT: usize = 2000;
 
+/// Sends `text` to a chat's conversation id outside a request, as a scheduled job's reply does (`agent::jobs`). Only Discord chats
+/// exist so far; any other id is an error.
+pub fn deliver(conversation: &str, text: &str) -> Result<(), String> {
+    #[cfg(feature = "discord")]
+    {
+        if let Some(rest) = conversation.strip_prefix("discord:") { return discord::send_to(rest, text); }
+    }
+    #[cfg(not(feature = "discord"))]
+    let _ = text;
+    Err(format!("there is no chat to send to for {conversation}"))
+}
+
+/// Whether the Discord bot is connected now. Without the `discord` feature there is no bot, so nothing is connected.
+pub fn discord_connected() -> bool {
+    #[cfg(feature = "discord")]
+    return discord::connected();
+    #[cfg(not(feature = "discord"))]
+    return false;
+}
+
 /// The conversation id of a chat, in the form the plan sets: `discord:<user id>:<channel id>`.
 pub fn conversation_id(provider: &str, user: u64, chat: u64) -> String { format!("{provider}:{user}:{chat}") }
 

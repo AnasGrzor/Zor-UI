@@ -7,7 +7,8 @@
 //! The Spotify app plays in the background: it stays minimized or in the tray (`spotify_app_route`). Its buttons answer UI Automation
 //! while it is minimized or hidden, so only the search link shows it, and it is made transparent for that and put back at once.
 
-use crate::{assist, media::{self, Media}, util, webchat};
+use crate::{assist, bridge::sys::shell_open_result, media::{self, Media}, util, webchat};
+use std::time::Instant;
 use windows::{
     core::{Interface, VARIANT},
     Win32::{
@@ -48,10 +49,24 @@ pub fn routes(service: &str, spotify_app: bool, youtube_tab: bool) -> Vec<Route>
 }
 
 /// Runs `run` on each route until one succeeds: (the route, what it said, why the routes before it failed). Err lists what each said.
-pub fn first_that_plays(routes: &[Route], mut run: impl FnMut(Route) -> Result<String, String>) -> Result<(Route, String, Vec<String>), String> {
+fn first_that_plays(routes: &[Route], mut run: impl FnMut(Route) -> Result<String, String>, mut log: impl FnMut(&str)) -> Result<(Route, String, Vec<String>), String> {
     let mut why = vec![];
-    for &r in routes {
-        match run(r) { Ok(m) => return Ok((r, m, why)), Err(e) => why.push(format!("{r:?}: {e}")) }
+    for (i, &route) in routes.iter().enumerate() {
+        let start = Instant::now();
+        log(&format!("play: {route:?} started (attempt {}/{})", i + 1, routes.len()));
+        let result = run(route);
+        let elapsed = start.elapsed().as_millis();
+        match result {
+            Ok(message) => {
+                log(&format!("play: {route:?} finished after {elapsed} ms: {message}"));
+                return Ok((route, message, why));
+            }
+            Err(error) => {
+                let next = routes.get(i + 1).map_or_else(|| "no routes left".into(), |r| format!("trying {r:?}"));
+                log(&format!("play: {route:?} failed after {elapsed} ms: {error}; {next}"));
+                why.push(format!("{route:?}: {error}"));
+            }
+        }
     }
     Err(format!("I couldn't start it. {}", why.join("; ")))
 }
@@ -110,35 +125,58 @@ fn now_playing(m: &Media) -> String { if m.artist.is_empty() { m.title.clone() }
 fn verify(before: &[Media], secs: u64) -> Option<Media> {
     let end = std::time::Instant::now() + std::time::Duration::from_secs(secs);
     loop {
-        if let Some(m) = started(before, &media::sessions()) { return Some(m); }
-        if std::time::Instant::now() >= end { return None; }
+        let sessions = media::sessions();
+        if let Some(m) = started(before, &sessions) {
+            crate::log::line(&format!("play: Windows media session {:?} reported playback of {:?}", m.id, m.title));
+            return Some(m);
+        }
+        if std::time::Instant::now() >= end {
+            let playing = sessions.iter().filter(|m| m.playing).count();
+            crate::log::line(&format!("play: Windows media session check timed out after {secs} s; {} sessions before, {} now ({playing} playing), no new or resumed track", before.len(), sessions.len()));
+            return None;
+        }
         std::thread::sleep(std::time::Duration::from_millis(400));
     }
 }
 
 fn uia() -> Option<IUIAutomation> {
-    unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok() }
+    unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
+    match unsafe { CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER) } {
+        Ok(uia) => Some(uia),
+        Err(error) => {
+            crate::log::line(&format!("play: could not initialize Windows UI Automation: {error}"));
+            None
+        }
+    }
 }
 
 /// The result "Play ..." buttons in `window`, as (top, left, name, element).
-fn play_buttons(uia: &IUIAutomation, window: HWND) -> Vec<(i32, i32, String, IUIAutomationElement)> {
-    let mut out = vec![];
-    let _ = (|| -> windows::core::Result<()> {
+#[derive(Default)]
+struct PlayButtons {
+    candidates: Vec<(i32, i32, String, IUIAutomationElement)>,
+    total: i32,
+    error: Option<windows::core::Error>,
+}
+
+fn play_buttons(uia: &IUIAutomation, window: HWND) -> PlayButtons {
+    let mut scan = PlayButtons::default();
+    scan.error = (|| -> windows::core::Result<()> {
         unsafe {
             let root = uia.ElementFromHandle(window)?;
             let cond = uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_ButtonControlTypeId.0))?;
             let all = root.FindAll(TreeScope_Descendants, &cond)?;
-            for i in 0..all.Length()? {
+            scan.total = all.Length()?;
+            for i in 0..scan.total {
                 let e = all.GetElement(i)?;
                 let name = e.CurrentName()?.to_string();
                 if !is_result_play(&name) || e.CurrentIsOffscreen().is_ok_and(|b| b.as_bool()) { continue; }
                 let r = e.CurrentBoundingRectangle()?;
-                out.push((r.top, r.left, name, e));
+                scan.candidates.push((r.top, r.left, name, e));
             }
         }
         Ok(())
-    })();
-    out
+    })().err();
+    scan
 }
 
 /// Waits up to `secs` for a result "Play" button in `window` (search results load after the page does) and presses the first one.
@@ -147,14 +185,29 @@ fn press_first_play(window: HWND, secs: u64) -> Result<String, String> {
     let uia = uia().ok_or("I can't use UI Automation")?;
     let end = std::time::Instant::now() + std::time::Duration::from_secs(secs);
     loop {
-        let found = play_buttons(&uia, window);
+        let scan = play_buttons(&uia, window);
+        let found = &scan.candidates;
         if let Some(i) = pick_play(&found.iter().map(|b| (b.0, b.1, b.2.clone())).collect::<Vec<_>>(), bar_top(&uia, window)) {
             let (_, _, name, el) = &found[i];
-            let pressed = unsafe { el.GetCurrentPattern(UIA_InvokePatternId) }.ok().and_then(|p| p.cast::<IUIAutomationInvokePattern>().ok()).is_some_and(|p| unsafe { p.Invoke() }.is_ok());
-            crate::log::line(&format!("play: pressed {name:?} (invoked: {pressed})"));
-            return if pressed { Ok(name.clone()) } else { Err(format!("I found \"{name}\" but couldn't press it")) };
+            let result = unsafe { el.GetCurrentPattern(UIA_InvokePatternId) }
+                .and_then(|p| p.cast::<IUIAutomationInvokePattern>())
+                .and_then(|p| unsafe { p.Invoke() });
+            match result {
+                Ok(()) => {
+                    crate::log::line(&format!("play: invoked Spotify button {name:?} through UI Automation"));
+                    return Ok(name.clone());
+                }
+                Err(error) => {
+                    crate::log::line(&format!("play: UI Automation could not invoke Spotify button {name:?}: {error}"));
+                    return Err(format!("I found \"{name}\" but couldn't press it"));
+                }
+            }
         }
-        if std::time::Instant::now() >= end { return Err("I couldn't find a play button on the results".into()); }
+        if std::time::Instant::now() >= end {
+            let screen = if window.is_invalid() { "no window handle" } else { "window available" };
+            crate::log::line(&format!("play: Spotify result button search timed out after {secs} s ({screen}); UI Automation exposed {} buttons with {} visible Play candidates, none above the player bar; scan error: {:?}", scan.total, found.len(), scan.error));
+            return Err("I couldn't find a play button on the results".into());
+        }
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
 }
@@ -211,20 +264,27 @@ fn press_until_playing(window: HWND, pressed: impl Fn()) -> Result<String, Strin
     let uia = uia().ok_or("I can't use UI Automation")?;
     let pre = spotify_state(&uia, window);
     for attempt in 0..3 {
+        crate::log::line(&format!("play: Spotify Play attempt {}/3; player bar before first press: {pre:?}", attempt + 1));
         if let Err(e) = press_first_play(window, if attempt == 0 { 10 } else { 4 }) {
             // no Play to press because the top result is already the thing playing
+            if pre.as_ref().is_some_and(|p| p.0) {
+                crate::log::line(&format!("play: Spotify Play attempt stopped: {e}; using the track already playing in the player bar"));
+            }
             return match &pre { Some((true, t)) => Ok(t.clone()), _ => Err(e) };
         }
         pressed();
         let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut observed = None;
         while std::time::Instant::now() < end {
-            if let Some(now) = spotify_state(&uia, window).filter(|n| took(&pre, n)) {
+            observed = spotify_state(&uia, window);
+            if let Some(now) = observed.as_ref().filter(|n| took(&pre, n)) {
                 // the bar shows Pause a moment before it names the new track: read the name again once it settles
                 std::thread::sleep(std::time::Duration::from_millis(1800));
-                return Ok(spotify_state(&uia, window).filter(|n| n.0).map_or(now.1, |n| n.1));
+                return Ok(spotify_state(&uia, window).filter(|n| n.0).map_or_else(|| now.1.clone(), |n| n.1));
             }
             std::thread::sleep(std::time::Duration::from_millis(400));
         }
+        crate::log::line(&format!("play: Spotify Play attempt {} did not show a new or resumed track after 5 s; player bar: {observed:?}", attempt + 1));
     }
     Err("I pressed Play but the player didn't start".into())
 }
@@ -242,7 +302,7 @@ pub fn resume_spotify_tab() -> Result<String, String> {
     loop {
         if let Some(said) = playing(&uia) { return Ok(said); }
         let bar_top = bar_top(&uia, window);
-        if let Some((_, _, _, el)) = play_buttons(&uia, window).into_iter().find(|b| b.2.trim().eq_ignore_ascii_case("play") && b.0 >= bar_top) {
+        if let Some((_, _, _, el)) = play_buttons(&uia, window).candidates.into_iter().find(|b| b.2.trim().eq_ignore_ascii_case("play") && b.0 >= bar_top) {
             let pressed = unsafe { el.GetCurrentPattern(UIA_InvokePatternId) }.ok().and_then(|p| p.cast::<IUIAutomationInvokePattern>().ok()).is_some_and(|p| unsafe { p.Invoke() }.is_ok());
             crate::log::line(&format!("resume: pressed the Spotify tab's Play (invoked: {pressed})"));
             let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -380,7 +440,7 @@ fn focus_back(front: HWND, when: &str) {
 }
 
 /// The names of the result Play buttons Spotify shows, to tell when a new search has replaced them.
-fn result_names(uia: &IUIAutomation, window: HWND) -> Vec<String> { play_buttons(uia, window).into_iter().map(|b| b.2).filter(|n| n.trim() != "Play").collect() }
+fn result_names(uia: &IUIAutomation, window: HWND) -> Vec<String> { play_buttons(uia, window).candidates.into_iter().map(|b| b.2).filter(|n| n.trim() != "Play").collect() }
 
 fn spotify_app_route(query: &str) -> Result<String, String> {
     let ms = |n| std::time::Duration::from_millis(n);
@@ -391,11 +451,19 @@ fn spotify_app_route(query: &str) -> Result<String, String> {
     let names_before = old.zip(uia()).map(|(w, u)| result_names(&u, w)).unwrap_or_default();
     // in front already: you are looking at it, so nothing is hidden or handed back
     let mut veil = old.filter(|_| was != Was::Front).map(Veil::on);
-    if !crate::bridge::sys::shell_open(&format!("spotify:search:{}", util::url_encode(query))) { return Err("Windows couldn't open Spotify".into()); }
+    if let Err(code) = shell_open_result(&format!("spotify:search:{}", util::url_encode(query))) {
+        crate::log::line(&format!("play: Windows rejected the Spotify search link (ShellExecute code {code})"));
+        return Err("Windows couldn't open Spotify".into());
+    }
+    crate::log::line("play: Windows accepted the Spotify search link; waiting up to 12 s for a titled Spotify main window");
     let start = std::time::Instant::now();
     let window = loop {
         if let Some(w) = spotify_window() { break w; }
-        if start.elapsed() > ms(12_000) { return Err("Spotify didn't open a window".into()); }
+        if start.elapsed() > ms(12_000) {
+            let focused = spotify_has_focus();
+            crate::log::line(&format!("play: Spotify main window search timed out after {} ms; Spotify had foreground focus: {focused}", start.elapsed().as_millis()));
+            return Err("Spotify didn't open a window".into());
+        }
         std::thread::sleep(ms(100));
     };
     if veil.is_none() && was == Was::NotRunning { veil = Some(Veil::on(window)); }
@@ -433,8 +501,10 @@ fn spotify_app_route(query: &str) -> Result<String, String> {
         }
         match why {
             Some(w) => crate::log::line(&format!("play: Spotify shows the search after {} ms ({w})", start.elapsed().as_millis())),
-            None => crate::log::line(&format!("play: no sign of the new search for {query:?} after 6 s (search box {:?}); pressing Play anyway", search_value(&uia, window))),
+            None => crate::log::line(&format!("play: after 6 s Spotify showed no change in results and the search box did not match {query:?}; pressing Play anyway")),
         }
+    } else {
+        crate::log::line("play: could not inspect Spotify search results; trying the Play button check");
     }
     // the press hands the focus to Spotify a moment later, so it is checked right after each press and once more at the end
     let back = || if was != Was::Front { std::thread::sleep(ms(300)); focus_back(front, "when Play was pressed"); };
@@ -451,18 +521,26 @@ fn window_title(h: HWND) -> String {
 
 fn browser_route(url: &str, host: &str, pick: impl Fn(&[(String, bool)]) -> Option<usize>, press: bool, before: &[Media]) -> Result<String, String> {
     // no open tab for the site: the link opens in a new one (the browser's own tab), and the page is then checked
-    match webchat::open_in_tab(url, host, pick, |u| { crate::bridge::sys::shell_open(u); }) {
-        webchat::Opened::LiveTab | webchat::Opened::NewTab => {}
+    let mut launch = Ok(());
+    match webchat::open_in_tab(url, host, pick, |u| { launch = shell_open_result(u); }) {
+        webchat::Opened::LiveTab => crate::log::line(&format!("play: sent navigation to an existing {host} tab")),
+        webchat::Opened::NewTab => match launch {
+            Ok(()) => crate::log::line(&format!("play: Windows accepted the {host} link for a new tab")),
+            Err(code) => crate::log::line(&format!("play: Windows rejected the {host} link for a new tab (ShellExecute code {code}); continuing the playback check")),
+        },
         webchat::Opened::Failed(why) => return Err(why),
     }
     if press {
         webchat::pause(2500); // the page has to load before its player takes a press
         let window = unsafe { GetForegroundWindow() };
-        crate::log::line(&format!("spotify window title: {:?}", window_title(window)));
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(window, Some(&mut pid)); }
+        let spotify_title = is_spotify_tab(&window_title(window), &[]);
+        crate::log::line(&format!("play: inspecting foreground window for Spotify Web (process: {:?}, title identifies Spotify: {spotify_title})", exe_name(pid)));
         press_until_playing(window, || {})?;
         // success is a new track in the media session, not the button's label (the label can be stale)
         return verify(before, 10).map(|m| format!("Playing {} on Spotify.", now_playing(&m)))
-            .ok_or_else(|| "Spotify didn't start a new track (not signed in, or nothing to play)".into());
+            .ok_or_else(|| "Spotify's player showed playback, but Windows didn't report a new or resumed track".into());
     }
     verify(before, 10).map(|m| format!("Playing {}.", now_playing(&m))).ok_or_else(|| "nothing started playing".into())
 }
@@ -473,8 +551,25 @@ fn youtube_lookup(query: &str) -> Option<String> {
     let url = format!("https://www.youtube.com/results?search_query={}", util::url_encode(query));
     let out = std::process::Command::new("curl.exe")
         .args(["-s", "-f", "-L", "--max-time", "10", "-A", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36", "-H", "Accept-Language: en-US", "--", &url])
-        .creation_flags(0x0800_0000).output().ok()?;
-    youtube_id(&String::from_utf8_lossy(&out.stdout))
+        .creation_flags(0x0800_0000).output();
+    match out {
+        Ok(out) if out.status.success() => {
+            let id = youtube_id(&String::from_utf8_lossy(&out.stdout));
+            match &id {
+                Some(id) => crate::log::line(&format!("play: YouTube search selected video {id}")),
+                None => crate::log::line("play: YouTube response had no recognizable video result; opening search results instead"),
+            }
+            id
+        }
+        Ok(out) => {
+            crate::log::line(&format!("play: curl failed fetching YouTube search results ({}, 10 s limit); opening search results instead", out.status));
+            None
+        }
+        Err(error) => {
+            crate::log::line(&format!("play: could not run curl for YouTube lookup: {error}; opening search results instead"));
+            None
+        }
+    }
 }
 
 /// Plays `query` in whatever is live. Call from a worker thread. `service`: "spotify", "youtube", "youtube music", or empty.
@@ -485,6 +580,7 @@ pub fn play_song(query: &str, service: &str) -> Result<String, String> {
     let spotify_app = assist::protocol_handled("spotify") || spotify_running();
     let youtube_tab = pick_youtube_tab(&tabs).is_some();
     let plan = routes(service, spotify_app, youtube_tab);
+    crate::log::line(&format!("play: query {query:?}, requested service {service:?} (empty allows fallback); Spotify app detected: {spotify_app}, Spotify tab detected: {}, YouTube tab detected: {youtube_tab}; routes: {plan:?}", pick_spotify_tab(&tabs, &session_titles).is_some()));
     let mut watch: Option<Option<String>> = None; // looked up at most once
     let mut watch_url = |q: &str| -> String {
         let id = watch.get_or_insert_with(|| youtube_lookup(q)).clone();
@@ -496,14 +592,20 @@ pub fn play_song(query: &str, service: &str) -> Result<String, String> {
         Route::YoutubeTab => browser_route(&watch_url(query), "www.youtube.com", pick_youtube_tab, false, &before),
         Route::YoutubeNew => {
             let url = watch_url(query);
-            if !crate::bridge::sys::shell_open(&url) { return Err("Windows couldn't open the browser".into()); }
+            if let Err(code) = shell_open_result(&url) {
+                crate::log::line(&format!("play: Windows rejected the YouTube link (ShellExecute code {code})"));
+                return Err("Windows couldn't open the browser".into());
+            }
+            crate::log::line("play: Windows accepted the YouTube link; checking the media session");
             Ok(match verify(&before, 10) {
                 Some(m) => format!("Playing {} on YouTube.", now_playing(&m)),
-                None => format!("Opened YouTube for {}. Press play if it doesn't start.", assist::short(query, 40)),
+                None => {
+                    crate::log::line("play: YouTube opened but playback was unverified; asking the user to press Play if needed");
+                    format!("Opened YouTube for {}. Press play if it doesn't start.", assist::short(query, 40))
+                }
             })
         }
-    })?;
-    crate::log::line(&format!("play routes tried first: {why:?}"));
+    }, crate::log::line)?;
     // named Spotify but it ended on YouTube: say why instead of guessing
     let asked_spotify = service.to_lowercase().contains("spotify");
     Ok(if asked_spotify && matches!(route, Route::YoutubeTab | Route::YoutubeNew) {
@@ -534,11 +636,33 @@ mod tests {
     fn a_failed_route_hands_over_to_the_next_and_the_end_lists_why() {
         use Route::*;
         let mut tried = vec![];
-        let r = first_that_plays(&[SpotifyApp, SpotifyTab, YoutubeNew], |r| { tried.push(r); if r == SpotifyTab { Ok("Playing x.".into()) } else { Err("no".into()) } });
-        assert_eq!(r, Ok((SpotifyTab, "Playing x.".into(), vec!["SpotifyApp: no".to_string()])), "and why the first one failed");
+        let mut events = vec![];
+        let r = first_that_plays(&[SpotifyApp, SpotifyTab, YoutubeNew], |r| {
+            tried.push(r);
+            if r == SpotifyTab { Ok("Playing x.".into()) } else { Err("Spotify didn't open a window".into()) }
+        }, |event| events.push(event.to_owned()));
+        assert_eq!(r, Ok((SpotifyTab, "Playing x.".into(), vec!["SpotifyApp: Spotify didn't open a window".to_string()])));
         assert_eq!(tried, [SpotifyApp, SpotifyTab], "nothing runs after a success");
-        let all = first_that_plays(&[SpotifyApp, YoutubeNew], |r| Err(format!("{r:?} broke"))).unwrap_err();
+        assert_eq!(events[0], "play: SpotifyApp started (attempt 1/3)");
+        assert!(events[1].starts_with("play: SpotifyApp failed after "));
+        assert!(events[1].ends_with(" ms: Spotify didn't open a window; trying SpotifyTab"));
+        assert_eq!(events[2], "play: SpotifyTab started (attempt 2/3)");
+        assert!(events[3].ends_with(" ms: Playing x."));
+        assert_eq!(events.len(), 4);
+
+        events.clear();
+        let all = first_that_plays(&[SpotifyApp, YoutubeNew], |r| Err(format!("{r:?} broke")), |event| {
+            crate::log::line(event);
+            events.push(event.to_owned());
+        }).unwrap_err();
         assert!(all.contains("SpotifyApp: SpotifyApp broke") && all.contains("YoutubeNew: YoutubeNew broke"), "{all}");
+        assert!(events[1].ends_with("SpotifyApp broke; trying YoutubeNew"));
+        assert!(events[3].ends_with("YoutubeNew broke; no routes left"));
+        let log = std::env::temp_dir().join(format!("zorui-test-{}.log", std::process::id()));
+        let recorded = std::fs::read_to_string(log).unwrap();
+        for event in events {
+            assert!(recorded.lines().any(|line| line.starts_with("[unix ") && line.ends_with(&event)), "{event}");
+        }
     }
 
     #[test]

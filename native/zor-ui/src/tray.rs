@@ -15,7 +15,7 @@ use systray_util::{StableId, Systray, SystrayEvent, SystrayIcon, SystrayIconActi
 use windows::core::{GUID, HSTRING};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct Icon {
     pub id: String,
     pub tooltip: String,

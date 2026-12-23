@@ -184,6 +184,13 @@ pub fn hostname() -> String {
 }
 
 /// Monitor rectangles (physical px) and the primary monitor's work area.
+/// The part of monitor `m` that bars and docks leave free.
+pub fn work_area(m: RECT) -> RECT {
+    let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let ok = unsafe { GetMonitorInfoW(windows::Win32::Graphics::Gdi::MonitorFromRect(&m, windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST), &mut mi) }.as_bool();
+    if ok { mi.rcWork } else { m }
+}
+
 pub fn monitors() -> (Vec<RECT>, RECT) {
     unsafe extern "system" fn each(m: HMONITOR, _: HDC, _: *mut RECT, lp: LPARAM) -> BOOL {
         let v = &mut *(lp.0 as *mut Vec<(RECT, RECT, bool)>);

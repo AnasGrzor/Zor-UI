@@ -2,12 +2,14 @@
 use super::*;
 use std::{cell::Cell, time::Instant};
 
+#[derive(Clone)]
 pub(super) struct MonitorTheme {
     bounds: [i32; 4],
     pub colors: HashMap<String, Color>,
     regions: Vec<(f64, f64)>,
     wallpaper: Option<String>,
 }
+#[derive(Clone)]
 pub(super) struct Transition {
     from: HashMap<String, Color>,
     to: HashMap<String, Color>,

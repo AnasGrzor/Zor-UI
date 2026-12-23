@@ -365,14 +365,14 @@ safe-rated unless you turn on **Allow NSFW** in Settings > Services.
 **Football.** Fixtures for the next week, live scores (refreshed every minute), win/draw/loss
 probabilities and league tables. Click a match for expected goals and corners. Choose leagues in Settings.
 
-**Timer.** The right sidebar's Timer tab has a pomodoro (25/5/15 minutes by default, set in Settings > Bar &
-desktop) and a stopwatch with laps. Both keep running when the sidebar closes. While one runs, the bar shows
+**Timer.** The right sidebar's Timer tab has a pomodoro (25/5/15 minutes by default, set in Settings >
+Widgets) and a stopwatch with laps. Both keep running when the sidebar closes. While one runs, the bar shows
 its time. When a pomodoro phase ends, Windows shows a notification and the bar chip turns into a reminder.
 
-**Desktop widgets.** Settings > Bar & desktop picks the cards shown on the desktop: clock, weather, week,
+**Desktop widgets.** Settings > Widgets picks the cards shown on the desktop: clock, weather, week,
 greeting, media, calendar, to-do (the same list as the sidebar), notes, timer, world clock, resources, lyrics,
 image cards and custom text. The clock has four styles: cookie, analog, digital and pixel. Each card is its own
-window: drag it anywhere, on either monitor, and it stays there. **Reset layout** puts every card back in a
+window: drag it anywhere, on either monitor, and it stays there. **Reset positions** puts every card back in a
 column on the left.
 
 **Right sidebar tools.** **App volume** sets each app's volume and mute. **Screen record** records the primary
@@ -416,7 +416,7 @@ and preset colors). While the picker is open the whole Settings window previews 
 **Per-monitor wallpapers.** Settings > Wallpapers can give each monitor its own picture. A picture that doesn't
 match a monitor's shape is cut to it around its brightest, most detailed part.
 
-**Glass cards.** Settings > Bar & desktop > Glass cards draws each desktop card as the wallpaper behind it, blurred
+**Glass cards.** Settings > Widgets > Appearance > Glass cards draws each desktop card as the wallpaper behind it, blurred
 and bent at the rim, with a color fringe, tint and highlight. Blur, bend, edge width, highlight, fringe, frosting,
 color strength and tint each have a slider and a preview. A preset that uses glass turns it on. **Snap cards to
 each other** lines a dragged card up with the edges and centers of other cards and draws guide lines (hold `Alt` to

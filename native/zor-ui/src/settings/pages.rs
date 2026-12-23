@@ -2,7 +2,7 @@
 
 use super::{
     form::{chip_w, Act, Fmt, Pen, Sl, ACT0, ROW_GAP},
-    layout::{bar_layout, info, SIDES},
+    layout::{info, SIDES},
     registry, Load, Settings,
 };
 use crate::{
@@ -16,6 +16,17 @@ use std::{collections::HashMap, path::{Path, PathBuf}, sync::OnceLock, time::Sys
 pub(super) struct WallpaperPreview {
     modified: SystemTime,
     image: tiny_skia::Pixmap,
+}
+
+/// Wallpaper crops the Coastal page keeps: day, night, clock, menu bar and Dock.
+const COASTAL_PREVIEWS: usize = 5;
+/// Wallpaper shown under the menu bar in its preview.
+const MENU_PREVIEW_ROOM: f32 = 45.0;
+
+pub(super) struct CoastalPreview {
+    key: String,
+    picture: Option<tiny_skia::Pixmap>,
+    bundled: bool,
 }
 
 /// World clock cities: (time zone, name).
@@ -99,8 +110,12 @@ const SCHEMES: [(&str, &str, &str); 10] = [
 const LEAGUES: [(&str, &str); 14] = [("esp.1", "LaLiga"), ("eng.1", "Premier League"), ("ita.1", "Serie A"), ("fra.1", "Ligue 1"), ("por.1", "Primeira Liga"),
     ("tur.1", "Süper Lig"), ("ned.1", "Eredivisie"), ("ger.1", "Bundesliga"), ("mex.1", "Liga MX"), ("arg.1", "Liga Profesional"),
     ("bra.1", "Brasileirão"), ("ksa.1", "Saudi Pro League"), ("uefa.champions", "Champions League"), ("uefa.europa", "Europa League")];
-pub const DESKTOP_WIDGETS: [(&str, &str); 18] = [("clock", "Clock"), ("weather", "Weather"), ("week", "Week"), ("greet", "Greeting"), ("media", "Media"),
+/// The macOS widget preview wraps after this many px (three rows of small widgets), and its space around them.
+const WIDGET_PREVIEW_H: f32 = 524.0;
+const WIDGET_PREVIEW_PAD: f32 = crate::tokens::SP_L;
+pub const DESKTOP_WIDGETS: [(&str, &str); 19] = [("clock", "Clock"), ("weather", "Weather"), ("week", "Week"), ("greet", "Greeting"), ("media", "Media"),
     ("lyrics", "Lyrics"), ("cover", "Now playing"), ("image1", "Image 1"), ("image2", "Image 2"), ("image3", "Image 3"), ("sticker", "Sticker"),
+    (crate::desk::IMAGE_CONVERTER, "Image converter"),
     ("calendar", "Calendar"), ("todo", "To do"), ("notes", "Notes"), ("timer", "Timer"), ("worldclock", "World clock"),
     ("resources", "Resources"), ("text", "Custom text")];
 const IMAGE_SHAPES: [(&str, &str); 7] = [("cookie", "Cookie"), ("flower", "Flower"), ("clover", "Clover"), ("squircle", "Squircle"), ("circle", "Circle"), ("rounded", "Rounded"), ("square", "Square")];
@@ -246,6 +261,8 @@ impl Settings {
             Page::Wallpapers => self.wallpapers(p),
             Page::Presets => self.presets(p),
             Page::Bar => self.bar(p),
+            Page::Coastal => self.coastal(p),
+            Page::Widgets => self.widgets(p),
             Page::Island => self.island(p),
             Page::Sidebar => self.sidebar(p),
             Page::Buddies => self.buddies(p),
@@ -465,11 +482,25 @@ impl Settings {
     }
 
     fn island(&mut self, p: &mut Pen) {
-        p.h2("pill", "What the island shows", "");
+        let mac = crate::macos::on(&p.cx.cfg);
+        p.h2("palette", "Appearance", "");
+        p.card(|p| {
+            self.sw(p, "island.visible", "Show Dynamic Island", "", "pill");
+            if !self.gb(p.cx, "island.visible") { return; }
+            p.note(if mac { "The macOS menu bar has no Island. Agents that need you show as a bell there. Set Horizontal bar to Standard in Coastal desktop to bring the Island back." }
+                else { "Choose the Island position in Bar & desktop > Bar layout." }, 12.0);
+            self.seg(p, "island.shape", &[("pill", "Pill"), ("soft", "Rounded"), ("square", "Square")], "Shape", "rounded_corner");
+            self.color(p, "island.tint", "Idle and media tint", "Reset to follow the desktop colors", "palette");
+            self.slider(p, "island.opacity", "Background opacity", Sl { min: 0.0, max: 1.0, step: 0.05, fmt: Fmt::Pct }, "opacity");
+            self.sw(p, "island.outline", "Show outline", "When the bar style draws an outline", "border_outer");
+            self.island_capsule_preview(p, "media", &[(false, "Collapsed media"), (true, "Expanded media")]);
+            self.slider(p, "island.textWidth", "Text width", px(80.0, 400.0, 10.0), "width");
+            self.slider(p, "island.wideWidth", "Expanded text width", px(160.0, 600.0, 10.0), "width_wide");
+        });
+        p.h2("pill", "Activities", "");
         p.card(|p| {
             self.seg_sub(p, "island.version", &[("new", "New island"), ("current", "Current island")], "Island version", "Takes effect after you restart zor-ui", "swap_horiz");
             self.island_version_preview(p);
-            p.note("The island picks the most important of these. Move it or hide it in Bar & desktop > Bar layout. Anything turned off here shows on the bar as usual.", 12.0);
             self.sw(p, "island.notifications", "New notifications", "The app and title, for a few seconds", "notifications");
             self.num(p, "island.notifySeconds", "Notification seconds", 1, 30, "timer");
             self.sw(p, "island.volume", "Volume changes", "The new level, with a bar", "volume_up");
@@ -484,20 +515,24 @@ impl Settings {
             self.sw(p, "island.timer", "Timer and stopwatch", "Pomodoro countdown or stopwatch", "timer");
             self.sw(p, "island.media", "Now playing", "The song, with its cover and progress", "music_note");
         });
-        p.h2("smart_toy", "Your own agents", "");
+        p.h2("smart_toy", "Agents", "");
         p.card(|p| self.custom_agents(p));
-        p.h2("music_note", "Now playing", "");
+        p.h2("music_note", "Media", "");
         p.card(|p| {
+            self.seg(p, "island.mediaTitle", &[("auto", "Auto"), ("always", "Always"), ("expanded", "Expanded")], "Song title", "title");
+            self.island_capsule_preview(p, "media", &[(false, "Collapsed media"), (true, "Expanded media")]);
             self.sw(p, "island.art", "Album art", "Otherwise a music note", "image");
             self.sw(p, "island.progress", "Progress ring", "Around the cover", "progress_activity");
             self.sw(p, "island.eq", "Equalizer", "Moving bars next to the song while it plays", "equalizer");
-            self.color(p, "island.eqColor", "Equalizer color", "Empty follows the visualizer color, then the theme", "palette");
-            self.viz_preview(p, &[Viz::Island]);
+            if self.gb(p.cx, "island.eq") {
+                self.color(p, "island.eqColor", "Equalizer color", "Reset to follow the visualizer color", "palette");
+                self.viz_preview(p, &[Viz::Island]);
+            }
             self.sw(p, "island.controls", "Controls on hover", "Previous, play / pause and next, with the artist", "play_pause");
             self.num(p, "island.trackSeconds", "Expand on a new song (seconds)", 0, 15, "expand");
             self.sw(p, "lyrics", "Synced lyrics", "From lrclib.net. Shows under the song here, in the expanded island, on the lyrics card and in the left sidebar", "lyrics");
         });
-        p.h2("screen_record", "Screen recording", "");
+        p.h2("screen_record", "Recording", "");
         p.card(|p| {
             self.pick(p, "record.audio", crate::bridge::rec_audio::MODES.iter().map(|(k, v, _)| (json!(k), v.to_string())).collect(), "Record", "System sound is what your speakers play", "graphic_eq", 260.0);
             let mut mics = vec![(json!(""), "Windows default".to_string())];
@@ -505,23 +540,33 @@ impl Settings {
             self.pick(p, "record.mic", mics, "Microphone", "Used when Record includes the microphone", "mic", 260.0);
             p.note("The sound is joined to the video when you stop, so stopping a long recording takes a few seconds.", 12.0);
         });
-        p.h2("bedtime", "When nothing's going on", "");
+        p.h2("bedtime", "Idle", "");
         p.card(|p| {
             self.seg(p, "island.idle", &[("auto", "Auto"), ("time", "Time"), ("date", "Date"), ("weather", "Weather"), ("greeting", "Greeting"), ("none", "Nothing")], "Show", "pill");
-            p.note("Auto shows whatever the bar doesn't: the time, else the weather, else a greeting. Nothing hides the island until something happens.", 12.0);
+            p.note("Auto picks the time, weather, or a greeting based on what the bar already shows.", 12.0);
+            self.island_capsule_preview(p, "idle", &[(false, "Idle preview")]);
             self.sw(p, "island.status", "Status icons", "Muted speaker or mic, no network", "wifi_off");
         });
-        p.h2("touch_app", "Look and actions", "");
+        p.h2("touch_app", "Actions", "");
         p.card(|p| {
             self.sw(p, "island.badges", "Badges for the rest", "Small icons for what else is going on; click one to show it", "more_horiz");
-            self.slider(p, "island.textWidth", "Text width", px(80.0, 400.0, 10.0), "width");
-            self.slider(p, "island.wideWidth", "Expanded text width", px(160.0, 600.0, 10.0), "width_wide");
+            self.sw(p, "island.animate", "Animate transitions", "Expand and fade as activities change", "animation");
             self.pick(p, "island.click", opts(&ISLAND_ACTIONS), "Click", "", "left_click", 190.0);
             self.pick(p, "island.rightClick", opts(&ISLAND_ACTIONS), "Right-click", "", "right_click", 190.0);
             self.pick(p, "island.scroll", opts(&[("volume", "Volume"), ("track", "Previous / next song"), ("none", "Nothing")]), "Scroll", "", "swipe_vertical", 190.0);
         });
-        p.h2("expand_content", "Expanded island", "");
+        p.h2("expand_content", "Panel", "");
         p.card(|p| {
+            self.slider(p, "island.panelRadius", "Panel corner radius", px(2.0, 32.0, 1.0), "rounded_corner");
+            p.lead_label("Panel preview");
+            if let Some(r) = p.row(82.0) {
+                let cx = self.island_preview_context(p.cx);
+                let card = R::new(r.x + 12.0, r.y + 12.0, (r.w - 24.0).min(288.0), 56.0);
+                ui::panel_surface(p.c, cx, card, crate::island::panel_radius(&cx.cfg));
+                p.c.icon("music_note", R::new(card.x + 12.0, card.y, 28.0, card.h), ico(19.0, true), p.col("primary"));
+                let sample = cx.media.as_ref().map_or("", |media| media.title.as_str());
+                p.c.text(sample, R::new(card.x + 48.0, card.y, card.w - 60.0, card.h), txt(14.0, 550), p.col("onSurface"), Align::Left);
+            }
             self.sw(p, "island.panel.media", "Now playing", "Cover, progress and controls", "music_note");
             self.sw(p, "island.panel.lyrics", "Lyrics", "Under the song, when lyrics are on (Now playing, above)", "lyrics");
             self.sw(p, "island.panel.recording", "Screen recording", "Time and a stop button", "screen_record");
@@ -533,6 +578,43 @@ impl Settings {
             self.sw(p, "island.panel.clipboard", "Clipboard history", "Recent copies from Win+V; click one to copy it again", "content_paste");
             self.num(p, "island.panel.clipCount", "Clipboard items shown", 1, 10, "format_list_numbered");
         });
+    }
+
+    fn island_capsule_preview(&mut self, p: &mut Pen, activity: &'static str, states: &[(bool, &str)]) {
+        const HEIGHT: f32 = 64.0;
+        let Some(r) = p.row(HEIGHT * states.len() as f32 + 16.0) else { return };
+        let cx = self.island_preview_context(p.cx);
+        ui::card(p.c, cx, r, 12.0);
+        let ink = p.col("onSurfaceVariant");
+        for (i, &(hover, label)) in states.iter().enumerate() {
+            let y = r.y + 8.0 + HEIGHT * i as f32;
+            p.c.text(label, R::new(r.x + 12.0, y, r.w - 24.0, 20.0), txt(12.0, 400), ink, Align::Left);
+            let area = R::new(r.x, y + 20.0, r.w, HEIGHT - 20.0);
+            if activity == "idle" && cx.cfg.str("island.idle") == "none" {
+                p.c.text("Hidden until an activity appears", area, txt(12.0, 400), ink, Align::Center);
+            } else {
+                crate::bar::island_preview(p.c, cx, area, activity, hover);
+            }
+        }
+    }
+
+    fn island_preview_context(&mut self, cx: &crate::app::Ctx) -> &crate::app::Ctx {
+        const KEYS: &[&str] = &["shape", "tint", "opacity", "outline", "textWidth",
+            "wideWidth", "idle", "status", "mediaTitle", "controls", "art", "progress", "eq", "eqColor", "panelRadius"];
+        let mut cfg = cx.cfg.0.clone();
+        for key in KEYS {
+            cfg["island"][key] = self.preview_value(cx, &format!("island.{key}"));
+        }
+        let preview = self.island_preview_ctx.get_or_insert_with(|| {
+            let mut demo = crate::app::Ctx::new(true);
+            demo.motion = false;
+            demo.media = Some(crate::bar::island_sample_media());
+            demo.weather = Some(crate::desk::coastal::sample_weather());
+            Box::new(demo)
+        });
+        preview.cfg = conf::Config(cfg);
+        preview.theme = cx.theme.clone();
+        preview
     }
 
     fn sidebar(&mut self, p: &mut Pen) {
@@ -991,6 +1073,10 @@ impl Settings {
         });
         p.h2("dashboard_customize", "Bar layout", "");
         p.card(|p| {
+            if crate::macos::on(&p.cx.cfg) {
+                p.note("The macOS menu bar is on, so everything here except Show the bar and the full screen switches waits for the Standard bar. Change it in Coastal desktop > Menu bar.", 12.0);
+            }
+            self.seg(p, "bar.visibility", &[("", "Follow preset"), ("on", "On"), ("off", "Off")], "Show the bar", "visibility");
             self.seg(p, "bar.position", &[("top", "Top"), ("bottom", "Bottom"), ("left", "Left"), ("right", "Right")], "Bar position", "vertical_align_top");
             self.sw(p, "bar.hideFullscreen", "Hide in full screen", "The bar hides on a monitor while an app (a game, a video) covers it", "fullscreen");
         self.sw(p, "autoGameMode", "Pause while a game is full screen", "Hides the bars and windows and stops polling, then brings them back", "sports_esports");
@@ -1009,10 +1095,96 @@ impl Settings {
         });
         p.h2("desktop_windows", "Desktop", "");
         p.card(|p| {
-            self.sw(p, "desktopWidgets", "Desktop widgets", "Pick the cards below, then drag them anywhere on the desktop", "widgets");
+            let browse = "Customize";
+            let width = chip_w(p.c, browse, false);
+            if let Some(r) = p.row_sub(40.0, "landscape", "Wallpaper, clock, menu bar and Dock", width) {
+                p.left(r, "landscape", "Coastal desktop", "Wallpaper, clock, menu bar and Dock", width);
+                p.chip_right(r, None, browse, Act::PageLink(registry::index_of(registry::Page::Coastal)));
+            }
+            self.sw(p, "frame.enabled", "Screen frame", "A thin rounded frame around the screen", "crop_free");
+            self.slider(p, "frame.thickness", "Frame thickness", px(1.0, 40.0, 1.0), "line_weight");
+            self.slider(p, "frame.radius", "Frame corner radius", px(0.0, 80.0, 2.0), "rounded_corner");
+            self.sw(p, "taskbar.hide", "Hide the Windows taskbar", "The dock and bar replace it. Start still opens with the Win key. It comes back when zorui quits", "hide_source");
+            self.sw(p, "visualizer.desktop", "Desktop visualizer", "Audio bars along the bottom of the screen (cava)", "equalizer");
+            self.num(p, "visualizer.bars", "Visualizer bars", 16, 160, "bar_chart");
+            self.color(p, "visualizer.color", "Visualizer color", "Every visualizer, unless one has its own. Empty follows the theme", "palette");
+            self.color(p, "visualizer.desktopColor", "Desktop visualizer color", "Empty follows the visualizer color", "palette");
+            self.viz_preview(p, &[Viz::Island, Viz::Bar, Viz::Desktop]);
+            self.text(p, "userName", "Your name", "Shown in the greeting and sidebar", "person");
+        });
+    }
+
+    fn coastal_component(&mut self, p: &mut Pen, key: &str, title: &str, standard: &str, coastal: &str, icon: &str) -> bool {
+        let path = format!("desktop.coastalOptions.{key}");
+        self.pick(p, &path, opts(&[("", "Follow preset"), ("standard", standard), ("coastal", coastal)]), title, "", icon, 148.0);
+        self.coastal_on(p.cx, key)
+    }
+
+    /// Whether the component `key` uses its macOS look: its own choice, else the preset's.
+    fn coastal_on(&self, cx: &crate::app::Ctx, key: &str) -> bool {
+        match self.gs(cx, &format!("desktop.coastalOptions.{key}")).as_str() {
+            "coastal" => true,
+            "standard" => false,
+            _ => self.gb(cx, "desktop.coastal"),
+        }
+    }
+
+    /// Every setting of the desktop widgets. The Standard and macOS styles share the list, the content and the placement;
+    /// the rows only one of them reads show for that style alone.
+    fn widgets(&mut self, p: &mut Pen) {
+        use crate::desk::mac;
+
+        let macos = self.coastal_on(p.cx, "widgetStyle");
+        p.h2("widgets", "Widgets", "");
+        p.card(|p| {
+            self.sw(p, "desktopWidgets", "Desktop widgets", "Pick the widgets below, then drag them anywhere on the desktop", "widgets");
+            if self.get(p.cx, "desktopWidgets").as_bool() == Some(false) { return; }
+            self.coastal_component(p, "widgetStyle", "Widget style", "Standard", "macOS", "widgets");
             let cur = self.garr(p.cx, "desktop.widgets");
             p.chips(DESKTOP_WIDGETS.iter().map(|(id, n)| (n.to_string(), None, cur.iter().any(|c| c == id), Act::Do("dwidget", id.to_string()))).collect());
-            self.seg(p, "desktop.clock", &[("cookie", "Cookie"), ("analog", "Analog"), ("digital", "Digital"), ("pixel", "Pixel")], "Clock style", "schedule");
+            self.sw(p, "desktop.snap", "Snap widgets into alignment", "Dragged widgets line up with each other. Hold Alt to drag freely", "grid_on");
+            if self.get(p.cx, "desktop.snap").as_bool() != Some(false) {
+                self.sw(p, "desktop.snapLines", "Alignment guides", "Show a line where a dragged widget lines up with another", "straighten");
+            }
+            let (reset, sub) = ("Reset positions", if macos { "Return the widgets to their starting positions" } else { "Put every widget back in one column on the left" });
+            let width = chip_w(p.c, reset, false);
+            if let Some(r) = p.row_sub(40.0, "restart_alt", sub, width) {
+                p.left(r, "restart_alt", "Widget positions", sub, width);
+                p.chip_right(r, None, reset, Act::Do(if macos { "coastal-reset-widgets" } else { "reset-desk" }, String::new()));
+            }
+        });
+        p.h2("style", "Appearance", "");
+        p.card(|p| {
+            if macos {
+                let widgets = self.garr(p.cx, "desktop.widgets");
+                let shown: Vec<(&str, &str)> = DESKTOP_WIDGETS.into_iter().filter(|(id, _)| widgets.iter().any(|w| w == id)).collect();
+                if shown.is_empty() { p.note("Pick a widget first.", 12.0); return; }
+                let fraction = |min, max| Sl { min, max, step: 0.05, fmt: Fmt::Pct };
+                p.lead_label("Desktop preview");
+                self.mac_widgets_preview(p, &shown.iter().map(|(id, _)| *id).collect::<Vec<_>>());
+                self.slider(p, "desktop.coastalOptions.widgetSize", "Widget size", fraction(0.8, 1.5), "aspect_ratio");
+                self.slider(p, "desktop.coastalOptions.widgetOpacity", "Widget opacity", fraction(0.35, 1.0), "opacity");
+                self.slider(p, "desktop.coastalOptions.widgetRadius", "Widget corner radius", px(4.0, 32.0, 1.0), "rounded_corner");
+                self.color(p, "desktop.coastalOptions.widgetTint", "Widget tint", "Empty follows the day and night appearance", "palette");
+                for (id, name) in shown.iter().filter(|(id, _)| mac::sizes(id).len() > 1) {
+                    let sizes: Vec<_> = mac::Size::NAMES.into_iter().filter(|s| mac::sizes(id).contains(&s.0)).map(|s| (s.1, s.2)).collect();
+                    self.seg(p, &mac::size_path(id), &sizes, name, "photo_size_select_small");
+                }
+                return;
+            }
+            let styles = [("cookie", "Cookie"), ("analog", "Analog"), ("digital", "Digital"), ("pixel", "Pixel"), ("daily", "Daily")];
+            self.pick(p, "desktop.clock", opts(&styles), "Clock style", "", "schedule", 160.0);
+            if self.gs(p.cx, "desktop.clock") == "daily" {
+                use crate::desk::daily::{self, Display, Variant};
+                self.pick(p, "desktop.dailyClock", opts(&daily::OPTIONS), "Daily layout", "", "view_agenda", 160.0);
+                let variant = Variant::parse(&self.gs(p.cx, "desktop.dailyClock"));
+                p.note("Desktop preview", 12.0);
+                if let Some(r) = p.row(variant.height()) {
+                    let r = R::new(r.x, r.y, r.w.min(302.0), r.h);
+                    daily::paint(p.c, &p.cx.theme, r, variant, &Display::sample(&self.gs(p.cx, "tempUnit")));
+                }
+            }
+            self.sw(p, "desktop.clockVertical", "Stacked digital clock", "Hours over minutes, for the Digital style", "view_agenda");
             self.sw(p, "desktop.glass.enable", "Glass cards", "Cards show the wallpaper behind them, blurred and bent at the rim. A preset with glass turns this on", "blur_on");
             if self.get(p.cx, "desktop.glass.enable") == json!(true) {
                 self.sw(p, "desktop.glass.adaptive", "Adaptive card tint", "Use the wallpaper palette and brightness instead of the manual tint below", "contrast");
@@ -1027,45 +1199,36 @@ impl Settings {
                 self.slider(p, "desktop.glass.tintStrength", "Glass tint strength", Sl { min: 0.0, max: 1.0, step: 0.05, fmt: Fmt::Pct }, "opacity");
                 self.glass_preview(p);
             }
-            self.sw(p, "desktop.snap", "Snap cards to each other", "Dragged cards line up with other cards' edges and centres. Hold Alt to drag freely", "grid_on");
-            self.sw(p, "desktop.snapLines", "Snapping guide lines", "Show a line where a dragged card lines up with another. Snapping still works with this off", "straighten");
-            self.sw(p, "desktop.clockVertical", "Stacked digital clock", "Hours over minutes, for the Digital style", "view_agenda");
+        });
+        p.h2("text_fields", "Content", "");
+        p.card(|p| {
             p.note("World clock cities: pick as many as you like.", 12.0);
             let cur = self.garr(p.cx, "desktop.worldClocks");
             p.chips(CITIES.iter().map(|(tz, n)| (n.to_string(), None, cur.iter().any(|c| c == tz), Act::Do("tz", tz.to_string()))).collect());
             self.text(p, "desktop.text", "Custom text", "Shown by the Custom text card", "text_fields");
-            if let Some(r) = p.row(40.0) {
-                let w = chip_w(p.c, "Reset layout", false);
-                p.left(r, "restart_alt", "Card positions", "Put every card back in one column on the left", w);
-                p.chip_right(r, None, "Reset layout", Act::Do("reset-desk", String::new()));
-            }
-            self.sw(p, "frame.enabled", "Screen frame", "A thin rounded frame around the screen", "crop_free");
-            self.seg(p, "dock.style", &[("hug", "Hug"), ("float", "Float"), ("plain", "Plain")], "Dock style", "style");
-            self.slider(p, "dock.iconSize", "Dock icon size", px(20.0, 56.0, 2.0), "aspect_ratio");
-            self.slider(p, "dock.radius", "Dock corner radius", px(0.0, 40.0, 2.0), "rounded_corner");
-            self.slider(p, "frame.thickness", "Frame thickness", px(1.0, 40.0, 1.0), "line_weight");
-            self.slider(p, "frame.radius", "Frame corner radius", px(0.0, 80.0, 2.0), "rounded_corner");
-            self.seg(p, "dock.side", &[("bottom", "Bottom"), ("right", "Right")], "Dock edge", "dock_to_right");
-            self.sw(p, "dock.enabled", "Dock", "Pinned apps and open windows along the bottom. Drag to rearrange, right-click for windows and pinning", "dock_to_bottom");
-            self.sw(p, "taskbar.hide", "Hide the Windows taskbar", "The dock and bar replace it. Start still opens with the Win key. It comes back when zorui quits", "hide_source");
-            self.sw(p, "visualizer.desktop", "Desktop visualizer", "Audio bars along the bottom of the screen (cava)", "equalizer");
-            self.num(p, "visualizer.bars", "Visualizer bars", 16, 160, "bar_chart");
-            self.color(p, "visualizer.color", "Visualizer color", "Every visualizer, unless one has its own. Empty follows the theme", "palette");
-            self.color(p, "visualizer.desktopColor", "Desktop visualizer color", "Empty follows the visualizer color", "palette");
-            self.viz_preview(p, &[Viz::Island, Viz::Bar, Viz::Desktop]);
-            self.text(p, "userName", "Your name", "Shown in the greeting and sidebar", "person");
         });
-        p.h2("aspect_ratio", "Card sizes", "");
-        p.card(|p| {
-            for id in crate::desk::SIZED {
-                let name = DESKTOP_WIDGETS.iter().find(|w| w.0 == id).map_or(id, |w| w.1);
-                if let Some(r) = p.row(40.0) {
-                    p.left(r, "aspect_ratio", name, "", 130.0);
-                    self.select_box(p, &format!("desktop.sizes.{id}"), opts(&CARD_SIZES), R::new(r.x + r.w - 130.0, r.y, 130.0, 40.0));
+        if !macos {
+            p.h2("aspect_ratio", "Card sizes", "");
+            p.card(|p| {
+                for id in crate::desk::SIZED {
+                    let name = DESKTOP_WIDGETS.iter().find(|w| w.0 == id).map_or(id, |w| w.1);
+                    if let Some(r) = p.row(40.0) {
+                        p.left(r, "aspect_ratio", name, "", 130.0);
+                        self.select_box(p, &format!("desktop.sizes.{id}"), opts(&CARD_SIZES), R::new(r.x + r.w - 130.0, r.y, 130.0, 40.0));
+                    }
                 }
-            }
-            p.note("Size in grid cells, rows by columns. The other cards fit their content. Media only takes the size while something plays.", 12.0);
-        });
+                let path = "desktop.sizes.resources";
+                self.pick(p, path, opts(&[("", "Compact"), ("1x3", "Row"), ("3x1", "Stack")]), "Resources layout", "", "monitoring", 130.0);
+                let mode = self.gs(p.cx, path);
+                let (w, h) = crate::desk::resources_size(&mode);
+                p.note("Desktop preview", 12.0);
+                if let Some(r) = p.row(h) {
+                    let frame = R::new(r.x + 4.0, r.y + 4.0, r.w.min(w) - 8.0, h - 8.0);
+                    crate::desk::paint_resources(p.c, p.cx, frame, &mode, crate::desk::resource_sample(), None);
+                }
+                p.note("Size in grid cells, rows by columns. The other cards fit their content. Media only takes the size while something plays.", 12.0);
+            });
+        }
         p.h2("image", "Image cards", "");
         p.card(|p| {
             for (i, id) in ["image1", "image2", "image3", "sticker"].into_iter().enumerate() {
@@ -1084,7 +1247,7 @@ impl Settings {
                     ui::chip(p.c, p.cx, x, r.y + 4.0, a, Some("folder_open"), "Choose", false);
                     self.select_box(p, &format!("desktop.images.{id}.shape"), opts(&IMAGE_SHAPES), R::new(x - 12.0 - 130.0, r.y, 130.0, 40.0));
                 }
-                self.slider(p, &format!("desktop.images.{id}.size"), &if id == "sticker" { "Sticker size".into() } else { format!("Image {} size", i + 1) }, px(120.0, 800.0, 10.0), "aspect_ratio");
+                if !macos { self.slider(p, &format!("desktop.images.{id}.size"), &if id == "sticker" { "Sticker size".into() } else { format!("Image {} size", i + 1) }, px(120.0, 800.0, 10.0), "aspect_ratio"); }
             }
             p.note("Choosing a picture turns its card on. On/Off shows or hides the card.", 12.0);
         });
@@ -1120,8 +1283,230 @@ impl Settings {
         });
     }
 
-    /// Buddy `k` ("a" or "b") as the bar draws him, standing, walking and sitting, with the options as they are set right now
-    /// (before config.json catches up). Drawn by `buddy::draw_preview`, the bar's own code, so it can't drift from the real thing.
+    fn coastal(&mut self, p: &mut Pen) {
+        use crate::desk::coastal::{self, ClockStyle};
+
+        p.h2("landscape", "Scene", "");
+        p.card(|p| {
+            self.sw(p, "desktop.coastal", "Coastal preset", "Sets the default for components using Follow preset", "landscape");
+            self.coastal_component(p, "wallpaperStyle", "Desktop wallpaper", "Windows", "Day & night", "wallpaper");
+            self.seg(p, "desktop.coastalOptions.mode",
+                &[("solar", "Sunrise & sunset"), ("fixed", "Schedule"), ("day", "Day"), ("night", "Night")],
+                "Day and night", "dark_mode");
+            match self.gs(p.cx, "desktop.coastalOptions.mode").as_str() {
+                "fixed" => {
+                    self.text_ph(p, "desktop.coastalOptions.dayAt", "Day starts", "Local time in 24-hour HH:MM format", "light_mode", "06:00");
+                    self.text_ph(p, "desktop.coastalOptions.nightAt", "Night starts", "Local time in 24-hour HH:MM format", "dark_mode", "18:00");
+                }
+                "solar" => p.note("Uses 6 am and 6 pm when local sunrise and sunset are unavailable.", 12.0),
+                _ => {}
+            }
+        });
+        p.card(|p| {
+            for (night, phase, name) in [(false, "day", "Day wallpaper"), (true, "night", "Night wallpaper")] {
+                let file = self.gs(p.cx, if night { "desktop.coastalOptions.wallNight" } else { "desktop.coastalOptions.wallDay" });
+                p.tag(name, "Choose a local picture or restore the bundled coastline");
+                p.lead_label(name);
+                let mut actions = vec![("Choose image".into(), Some("image"), false, Act::Do("pick-image", format!("coastal-{phase}")))];
+                if !file.is_empty() { actions.push(("Use bundled image".into(), Some("restart_alt"), false, Act::Do("coastal-reset-wall", phase.into()))); }
+                p.chips(actions);
+                let width = p.w.min(336.0);
+                if let Some(r) = p.row(width * 9.0 / 16.0 + 8.0) {
+                    let r = R::new(r.x, r.y, width, width * 9.0 / 16.0);
+                    self.coastal_wallpaper_preview(p, &file, night, r);
+                }
+            }
+        });
+
+        let fraction = |min, max| Sl { min, max, step: 0.05, fmt: Fmt::Pct };
+        p.h2("schedule", "Clock", "");
+        p.card(|p| {
+            if !self.coastal_component(p, "clockLayout", "Wallpaper clock", "Off", "On", "schedule") { return; }
+            self.sw(p, "desktop.coastalOptions.clockVisible", "Show the clock", "Display a live clock over the wallpaper", "schedule");
+            if !self.gb(p.cx, "desktop.coastalOptions.clockVisible") { return; }
+            self.seg(p, "desktop.coastalClock", &ClockStyle::OPTIONS, "Clock style", "schedule");
+            self.seg(p, "desktop.coastalOptions.clockFormat", &[("system", "System"), ("12h", "12-hour"), ("24h", "24-hour")], "Time format", "av_timer");
+            let fonts = FONTS.get_or_init(|| p.c.g.families());
+            let mut choices = vec![(json!(""), "Use desktop font".to_string())];
+            choices.extend(fonts.iter().map(|name| (json!(name), name.clone())));
+            self.pick(p, "desktop.coastalOptions.clockFont", choices, "Clock font", "", "font_download", 234.0);
+            p.lead_label("Desktop preview");
+            let width = p.w.min(440.0);
+            if let Some(r) = p.row(width * 9.0 / 16.0 + 8.0) {
+                let cfg = self.coastal_preview_config(p.cx, &["clockVisible", "clockSize", "clockX", "clockY", "clockFormat",
+                    "clockColor", "clockDepth", "clockTransparency", "clockRidgeOverlap", "clockFont", "mode", "wallDay", "wallNight"]);
+                let night = coastal::night(p.cx);
+                let file = coastal::wallpaper_name(&cfg, night);
+                let scene = R::new(r.x, r.y, width, width * 9.0 / 16.0);
+                let bundled = self.coastal_wallpaper_preview(p, file, night, scene);
+                let wallpaper = self.coastal_previews.last().and_then(|preview| preview.picture.as_ref());
+                let mut sample = coastal::clock_sample();
+                if !night { sample.wHour = 9; }
+                p.c.clip_round(scene, 12.0, |c| coastal::draw_clock(c, &cfg, &sample, scene, night, bundled, wallpaper));
+            }
+            self.slider(p, "desktop.coastalOptions.clockTransparency", "Clock transparency",
+                Sl { min: 0.0, max: 1.0, step: 0.01, fmt: Fmt::Pct }, "opacity");
+            self.sw(p, "desktop.coastalOptions.clockDepth", "Place behind the ridge", "Available on the bundled wallpapers", "layers");
+            if self.gb(p.cx, "desktop.coastalOptions.clockDepth") {
+                self.slider(p, "desktop.coastalOptions.clockRidgeOverlap", "Ridge overlap",
+                    Sl { min: 0.0, max: 0.65, step: 0.01, fmt: Fmt::Pct }, "height");
+            }
+            self.slider(p, "desktop.coastalOptions.clockSize", "Clock size", fraction(0.5, 1.6), "format_size");
+            self.slider(p, "desktop.coastalOptions.clockX", "Horizontal position", fraction(0.25, 0.75), "width");
+            self.slider(p, "desktop.coastalOptions.clockY", "Vertical offset", fraction(-0.25, 0.30), "height");
+            self.color(p, "desktop.coastalOptions.clockColor", "Clock color", "Empty follows the day and night appearance", "palette");
+        });
+
+        p.h2("toolbar", "Menu bar", "");
+        p.card(|p| {
+            if !self.coastal_component(p, "barStyle", "Horizontal bar", "Standard", "macOS", "toolbar") { return; }
+            self.slider(p, "desktop.coastalOptions.barHeight", "Menu bar height", px(24.0, 56.0, 1.0), "height");
+            self.slider(p, "desktop.coastalOptions.barOpacity", "Menu bar opacity", fraction(0.0, 0.9), "opacity");
+            self.color(p, "desktop.coastalOptions.barTint", "Menu bar tint", "Visible when opacity is above zero", "palette");
+            self.sw(p, "desktop.coastalOptions.tray", "App icons", "Icons of background apps, in one tone", "more_horiz");
+            p.note("The menu bar shows the front app's own menus. The Island, workspaces and other bar modules belong to the Standard bar.", 12.0);
+            p.lead_label("Menu bar preview");
+            let cfg = self.coastal_preview_config(p.cx, &["barHeight", "barOpacity", "barTint", "tray", "wallDay", "wallNight"]);
+            let height = crate::macos::menubar::height(&cfg);
+            if let Some(r) = p.row(height + MENU_PREVIEW_ROOM) {
+                let night = coastal::night(p.cx);
+                let area = R::new(r.x, r.y, r.w, r.h);
+                self.coastal_wallpaper_preview(p, coastal::wallpaper_name(&cfg, night), night, area);
+                p.c.clip_round(area, 12.0, |c| crate::macos::menubar::paint_preview(c, &cfg, R::new(area.x, area.y, area.w, height)));
+            }
+        });
+
+        p.h2("folder", "Finder and Apps", "");
+        p.card(|p| {
+            self.sw(p, "native.quick-look", "Quick Look", "Space previews the file picked in File Explorer, on the desktop or in the Finder", "visibility");
+            let wall = self.gs(p.cx, "desktop.coastalOptions.wallpaperStyle");
+            if wall == "coastal" || (wall != "standard" && self.gb(p.cx, "desktop.coastal")) {
+                self.sw(p, "desktop.coastalOptions.desktopIcons", "Desktop icons", "Shows the files on your desktop over the wallpaper", "desktop_windows");
+                if self.gb(p.cx, "desktop.coastalOptions.desktopIcons") { self.sw(p, "desktop.coastalOptions.stacks", "Stacks", "Files of one kind share a pile. Click it to open it", "stacks"); }
+            }
+            let bar = self.gs(p.cx, "desktop.coastalOptions.barStyle");
+            if bar == "standard" || (bar != "coastal" && !self.gb(p.cx, "desktop.coastal")) { p.note("Apps and Finder come with the macOS menu bar. Set Horizontal bar to macOS to use them.", 12.0); return; }
+            self.sw(p, "desktop.coastalOptions.apps", "Apps on the Windows key", "Opens the Apps panel in place of the Start menu", "apps");
+            self.sw(p, "desktop.coastalOptions.finder", "Finder", "Folders open in a macOS Finder window", "folder");
+            if self.gb(p.cx, "desktop.coastalOptions.finder") {
+                self.sw(p, "desktop.coastalOptions.finderTakeover", "Replace File Explorer windows", "A folder another app opens shows in the Finder too", "swap_horiz");
+            }
+        });
+
+        p.h2("dock_to_bottom", "Dock", "");
+        p.card(|p| {
+            self.seg(p, "dock.visibility", &[("", "Follow preset"), ("on", "On"), ("off", "Off")], "Show the Dock", "visibility");
+            let preset = self.gb(p.cx, "desktop.coastal");
+            match self.gs(p.cx, "dock.visibility").as_str() {
+                "off" => return,
+                "" if preset && !self.gb(p.cx, "desktop.coastalOptions.dock") => return,
+                "" if !preset && !self.gb(p.cx, "dock.enabled") => return,
+                _ => {}
+            }
+            self.seg(p, "dock.position", &[("", "Follow preset"), ("bottom", "Bottom"), ("right", "Right")], "Dock position", "dock_to_right");
+            self.seg(p, "dock.show", &[("", "Follow preset"), ("always", "Always"), ("desktop", "On desktop"), ("edge", "On hover")], "Dock reveal", "visibility");
+            if !self.coastal_component(p, "dockStyle", "Dock appearance", "Standard", "macOS", "style") {
+                self.seg(p, "dock.style", &[("hug", "Hug"), ("float", "Float"), ("plain", "Plain")], "Dock style", "style");
+                self.slider(p, "dock.iconSize", "Dock icon size", px(20.0, 56.0, 2.0), "aspect_ratio");
+                self.slider(p, "dock.radius", "Dock corner radius", px(0.0, 40.0, 2.0), "rounded_corner");
+                return;
+            }
+            p.note("This Dock takes the place of the Windows taskbar. Always keeps a strip of the screen free for it.", 12.0);
+            p.lead_label("Dock hover preview");
+            let cfg = self.coastal_preview_config(p.cx, &["dockEdge", "dockSize", "dockRadius", "dockGap", "dockOpacity", "dockTint",
+                "dockMagnification", "dockBlur", "wallDay", "wallNight"]);
+            let vertical = match self.gs(p.cx, "dock.position").as_str() {
+                "right" => true,
+                "bottom" => false,
+                _ if preset => coastal::string(&cfg, "dockEdge") == "right",
+                _ => self.gs(p.cx, "dock.side") == "right",
+            };
+            if let Some(r) = p.row(crate::dock::coastal_preview_height(&cfg, vertical)) {
+                let night = coastal::night(p.cx);
+                let area = R::new(r.x, r.y, r.w.min(560.0), r.h);
+                self.coastal_wallpaper_preview(p, coastal::wallpaper_name(&cfg, night), night, area);
+                let wallpaper = self.coastal_previews.last().and_then(|preview| preview.picture.as_ref());
+                p.c.clip_round(area, 12.0, |c| crate::dock::paint_coastal_preview(c, &cfg, area, night, vertical, wallpaper));
+            }
+            self.slider(p, "desktop.coastalOptions.dockBlur", "Wallpaper blur", px(0.0, 28.0, 1.0), "blur_on");
+            self.slider(p, "desktop.coastalOptions.dockSize", "Dock icon size", px(20.0, 96.0, 1.0), "format_size");
+            self.slider(p, "desktop.coastalOptions.dockMagnification", "Hover magnification", Sl { min: 0.0, max: 1.0, step: 0.01, fmt: Fmt::Pct }, "zoom_in");
+            self.slider(p, "desktop.coastalOptions.dockRadius", "Dock corner radius", px(0.0, 36.0, 1.0), "rounded_corner");
+            self.slider(p, "desktop.coastalOptions.dockGap", "Distance from screen edge", px(0.0, 24.0, 1.0), "space_bar");
+            self.slider(p, "desktop.coastalOptions.dockOpacity", "Dock opacity", fraction(0.0, 1.0), "opacity");
+            self.color(p, "desktop.coastalOptions.dockTint", "Dock tint", "Empty follows the day and night appearance", "palette");
+        });
+    }
+
+    fn coastal_preview_config(&self, cx: &crate::app::Ctx, keys: &[&str]) -> conf::Config {
+        let mut value = cx.cfg.0.clone();
+        value["desktop"]["coastalClock"] = self.get(cx, "desktop.coastalClock");
+        value["desktop"]["widgets"] = self.get(cx, "desktop.widgets");
+        for key in keys {
+            let path = format!("desktop.coastalOptions.{key}");
+            value["desktop"]["coastalOptions"][key] = self.preview_value(cx, &path);
+        }
+        conf::Config(value)
+    }
+
+    /// The widgets that are on, laid out as on the desktop and drawn by the same code, with made-up data.
+    fn mac_widgets_preview(&mut self, p: &mut Pen, ids: &[&str]) {
+        use crate::desk::{coastal, mac, Card};
+        let mut cfg = self.coastal_preview_config(p.cx, &["widgetSize", "widgetOpacity", "widgetRadius", "widgetTint", "wallDay", "wallNight"]);
+        for id in ids { cfg.0["desktop"]["coastalOptions"]["sizes"][*id] = self.get(p.cx, &mac::size_path(id)); }
+        let sizes: Vec<(f32, f32)> = ids.iter().map(|id| mac::tile_size(&cfg, id)).collect();
+        let zoom = coastal::number(&cfg, "widgetSize", 1.0, 0.8, 1.5);
+        let places = mac::arrange(&sizes, &[], R::new(0.0, 0.0, 1e5, WIDGET_PREVIEW_H * zoom), zoom);
+        let (w, h) = places.iter().zip(&sizes).fold((0.0f32, 0.0f32), |(w, h), (at, size)| (w.max(at.0 + size.0), h.max(at.1 + size.1)));
+        let fit = ((p.w - 2.0 * WIDGET_PREVIEW_PAD) / w.max(1.0)).min(1.0);
+        let Some(r) = p.row(h * fit + 2.0 * WIDGET_PREVIEW_PAD) else { return };
+        let night = coastal::night(p.cx);
+        self.coastal_wallpaper_preview(p, coastal::wallpaper_name(&cfg, night), night, r);
+        let weather = coastal::sample_weather();
+        let face = mac::Face::sample(&cfg, &weather, night);
+        let (scale, margin) = (p.c.scale * fit, coastal::WINDOW_MARGIN);
+        let drawn_from = format!("{night} {} {} {} {}", cfg.0["desktop"], cfg.str("tempUnit"), cfg.str("userName"), cfg.get("font"));
+        for ((id, at), size) in ids.iter().zip(places).zip(sizes) {
+            let (pw, ph) = ((((size.0 + 2.0 * margin) * scale).round() as u32).max(1), (((size.1 + 2.0 * margin) * scale).round() as u32).max(1));
+            let key = format!("{pw}x{ph} {drawn_from}");
+            if self.mac_cards.get(*id).is_none_or(|kept| kept.1 != key) {
+                let Some(mut layer) = crate::gfx::Pixmap::new(pw, ph) else { continue };
+                let mut card = self.mac_cards.remove(*id).map_or_else(|| Card::mac(id), |kept| kept.0);
+                if let Some(mut c) = crate::gfx::Canvas::new(p.c.g, layer.data_mut(), pw, ph, scale, 0) { card.paint_mac(&mut c, p.cx, &face); }
+                self.mac_cards.insert(id.to_string(), (card, key, layer));
+            }
+            p.c.image(&self.mac_cards[*id].2, R::new(r.x + WIDGET_PREVIEW_PAD + (at.0 - margin) * fit, r.y + WIDGET_PREVIEW_PAD + (at.1 - margin) * fit, pw as f32 / p.c.scale, ph as f32 / p.c.scale), 1.0);
+        }
+    }
+
+    fn preview_value(&self, cx: &crate::app::Ctx, path: &str) -> Value {
+        if self.pick_path.as_deref() == Some(path) {
+            return self.picker.as_ref().map_or_else(|| self.get(cx, path), |picker| json!(picker.hex()));
+        }
+        self.drag_val.as_ref().filter(|(active, _)| active == path)
+            .map_or_else(|| self.get(cx, path), |(_, value)| json!(value))
+    }
+
+    fn coastal_wallpaper_preview(&mut self, p: &mut Pen, file: &str, night: bool, area: R) -> bool {
+        let w = (area.w * p.c.scale).round().max(1.0) as u32;
+        let h = (area.h * p.c.scale).round().max(1.0) as u32;
+        let key = format!("{w}x{h}/{night}/{file}");
+        // several sizes are on the page at once; the one drawn last is at the end
+        let kept = self.coastal_previews.iter().position(|item| item.key == key).map(|i| self.coastal_previews.remove(i));
+        let item = kept.unwrap_or_else(|| {
+            let (picture, bundled) = crate::desk::coastal::wallpaper(p.c.g, file, night, w, h);
+            CoastalPreview { key, picture, bundled }
+        });
+        if self.coastal_previews.len() >= COASTAL_PREVIEWS { self.coastal_previews.remove(0); }
+        self.coastal_previews.push(item);
+        p.c.rect(area, 12.0, 0xFF152D4F);
+        let preview = self.coastal_previews.last().expect("just added");
+        if let Some(picture) = &preview.picture {
+            p.c.clip_round(area, 12.0, |c| c.image(picture, area, 1.0));
+        }
+        preview.bundled
+    }
+
     fn buddy_preview(&mut self, p: &mut Pen, k: &str) {
         if p.dry { p.row(stances_h(64.0) + 12.0); return; }
         let (custom, list) = (self.gb(p.cx, "buddies.customEnabled"), self.get(p.cx, "buddies.custom"));
@@ -1969,8 +2354,7 @@ impl Settings {
 
     /// The four bar layout columns with draggable parts.
     fn bar_columns(&mut self, p: &mut Pen) {
-        let net = p.cx.cfg.bool("showNetSpeed");
-        let lay = bar_layout(&self.get(p.cx, "bar.modules"), net);
+        let lay = self.configured_bar_layout(&p.cx.cfg);
         let cw = (p.w - 24.0) / 4.0;
         let most = SIDES.iter().map(|s| lay.iter().filter(|m| m.1 == *s).count()).max().unwrap_or(0);
         let ch = (8.0 + 17.0 + most as f32 * 40.0 + 8.0).max(140.0);
@@ -2248,7 +2632,7 @@ mod tests {
 
     #[test]
     fn every_page_has_its_id() {
-        assert_eq!(registry::PAGES.iter().map(|p| p.key).collect::<Vec<_>>(), ["quick", "wallpapers", "presets", "bar", "island", "sidebar", "keys", "buddies", "contacts", "commands", "creator", "voice", "services", "usage", "about"]);
+        assert_eq!(registry::PAGES.iter().map(|p| p.key).collect::<Vec<_>>(), ["quick", "wallpapers", "presets", "bar", "coastal", "widgets", "island", "sidebar", "keys", "buddies", "contacts", "commands", "creator", "voice", "services", "usage", "about"]);
         assert!(crate::settings::layout::BAR_MODULES.iter().all(|m| !m.2.is_empty()));
         assert_eq!(LANGS.len(), 49);
     }
@@ -2320,19 +2704,19 @@ mod page_header_tests {
         let mut px = vec![0u8; 800 * 800 * 4];
         let mut c = Canvas::new(&g, &mut px, 800, 800, 1.0, 0).unwrap();
         let cx = Ctx::new(false);
-        let mut st = Settings::new((800.0, 800.0)).on_page("bar");
+        let mut st = Settings::new((800.0, 800.0)).on_page("widgets");
         let names = st.section_names(&mut c, &cx, 600.0);
-        assert!(shows_jump(names.len()), "the Bar page has many sections: {names:?}");
-        assert!(names.iter().any(|n| n == "Bar"), "{names:?}");
+        assert!(shows_jump(names.len()), "the Widgets page has many sections: {names:?}");
+        assert!(names.iter().any(|n| n == "Widgets"), "{names:?}");
         assert!(!shows_jump(1) && shows_jump(2));
         st.sections = names;
-        st.section_tabs.insert(st.page, "Bar".into());
+        st.section_tabs.insert(st.page, "Widgets".into());
         let mut p = Pen::new(&mut c, &cx, 0.0, 0.0, 600.0, 0.0, 800.0);
         p.dry = true;
         st.page(&mut p);
-        assert_eq!(p.heads.iter().map(|h| h.0.as_str()).collect::<Vec<_>>(), vec!["Bar"]);
+        assert_eq!(p.heads.iter().map(|h| h.0.as_str()).collect::<Vec<_>>(), vec!["Widgets"]);
         assert!(!p.tags.is_empty());
-        assert!(p.tags.iter().all(|t| t.0 == "Bar"));
+        assert!(p.tags.iter().all(|t| t.0 == "Widgets"));
         let selected_height = p.y;
         st.section_tabs.insert(st.page, "Pomodoro".into());
         let mut p = Pen::new(&mut c, &cx, 0.0, 0.0, 600.0, 0.0, 800.0);
@@ -2341,6 +2725,29 @@ mod page_header_tests {
         assert_eq!(p.heads.iter().map(|h| h.0.as_str()).collect::<Vec<_>>(), vec!["Pomodoro"]);
         assert!(p.tags.iter().all(|t| t.0 == "Pomodoro"));
         assert!(p.y < selected_height, "hidden sections must not occupy space");
+    }
+
+    #[test]
+    fn widget_settings_live_only_on_the_widgets_page() {
+        use crate::{app::Ctx, gfx::{Canvas, Gfx}};
+        unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED); }
+        let g = Gfx::new(&conf::pack_dir().join("assets").join("fonts"), &std::env::temp_dir()).unwrap();
+        let mut px = vec![0u8; 800 * 800 * 4];
+        let mut c = Canvas::new(&g, &mut px, 800, 800, 1.0, 0).unwrap();
+        let mut cx = Ctx::new(false);
+        let mut sections = |style: &str, page: &str| {
+            cx.cfg = conf::Config::parse(&format!(r#"{{"desktop":{{"coastalOptions":{{"widgetStyle":"{style}"}}}}}}"#));
+            let mut st = Settings::new((800.0, 800.0)).on_page(page);
+            st.sync(&cx);
+            st.section_names(&mut c, &cx, 600.0)
+        };
+        let shared = ["Widgets", "Appearance", "Content", "Image cards", "Greeting card", "Pomodoro"];
+        assert_eq!(sections("coastal", "widgets"), shared, "macOS tiles have their own sizes");
+        assert_eq!(sections("standard", "widgets"), ["Widgets", "Appearance", "Content", "Card sizes", "Image cards", "Greeting card", "Pomodoro"]);
+        for page in ["bar", "coastal"] {
+            let names = sections("coastal", page);
+            assert!(!names.is_empty() && !names.iter().any(|n| shared.contains(&n.as_str())), "{page}: {names:?}");
+        }
     }
 
     #[test]

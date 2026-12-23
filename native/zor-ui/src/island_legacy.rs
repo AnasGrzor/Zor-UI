@@ -542,7 +542,7 @@ impl View for Island {
         self.fetch_notifs(cx);
         let plan = self.plan(c.g, cx);
         let (h, x) = (Self::content_h(&plan) + 2.0 * PAD, 12.0 + PAD);
-        ui::panel(c, cx, R::new(12.0, 12.0, W, h), 28.0);
+        crate::island::paint_panel(c, cx, R::new(12.0, 12.0, W, h));
         let lyr = Self::lyrics_h(cx);
         let mut y = 12.0 + PAD;
         let asking = |p: &(Sec, f32)| matches!(p.0, Sec::Ask(_) | Sec::Permit(..));

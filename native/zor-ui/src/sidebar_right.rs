@@ -2,7 +2,7 @@
 //! volume, and the notifications / calendar / to-do / timer tabs. Shell calls run on threads and land in
 //! `Shared` (data.rs); the view only draws it. Drawing of the tabs is in pages.rs.
 
-mod data;
+pub(crate) mod data;
 mod pages;
 
 use crate::{

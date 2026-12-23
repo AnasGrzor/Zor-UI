@@ -22,27 +22,40 @@ fn defaults() -> Value {
         "wallpaperTheme": { "perMonitor": false, "adaptiveGlass": true, "reducedMotion": false },
         "timer": { "focus": 25, "short": 5, "long": 15, "cycles": 4 },
         "frame": { "enabled": false, "thickness": 5, "radius": 20 },
-        "dock": { "enabled": false, "side": "bottom", "style": "hug", "iconSize": 30, "radius": 30, "pinned": [] },
+        "dock": { "visibility": "", "position": "", "show": "", "enabled": false, "side": "bottom", "style": "hug", "iconSize": 30, "radius": 30, "pinned": null },
         "taskbar": { "hide": false },
-        "bar": { "style": "float", "groups": "filled", "spacing": "cozy", "modules": null, "utils": ["snip", "pick", "wall", "mode"], "titleWidth": 34, "trayVisible": 3, "trayMatchWindows": true },
+        "bar": { "visibility": "", "style": "float", "groups": "filled", "spacing": "cozy", "modules": null, "utils": ["snip", "pick", "wall", "mode"], "titleWidth": 34, "trayVisible": 3, "trayMatchWindows": true },
         "font": { "family": "", "size": 1, "weight": 0 },
         "island": {
             "notifications": true, "notifySeconds": 5, "volume": true, "mic": true, "osdSeconds": 2,
             "agents": true, "agentWorking": true, "recording": true, "timer": true, "privacy": true,
             "media": true, "art": true, "progress": true, "eq": true, "eqColor": "", "controls": true, "trackSeconds": 3,
             "idle": "auto", "status": true, "badges": true, "textWidth": 170, "wideWidth": 280,
+            "visible": true, "shape": "pill", "tint": "", "opacity": 1.0,
+            "outline": true, "animate": true, "mediaTitle": "auto", "panelRadius": 28,
             "version": "new", "click": "panel", "rightClick": "sidebar-left", "scroll": "volume",
             "clipboardPeek": true,
             "panel": { "media": true, "lyrics": true, "recording": true, "timer": true, "clock": true, "agents": true, "notifications": true, "notifCount": 3, "clipboard": true, "clipCount": 3 }
         },
-        "desktop": { "widgets": ["clock", "weather", "week", "greet", "media"], "clock": "cookie", "clockVertical": false, "snap": true, "snapLines": true,
+        "desktop": { "widgets": ["clock", "weather", "week", "greet", "media"], "clock": "cookie", "dailyClock": "badge", "coastalClock": "raised", "clockVertical": false, "snap": true, "snapLines": true,
+            "coastalOptions": {
+                "wallpaperStyle": "", "clockLayout": "", "widgetStyle": "", "barStyle": "", "dockStyle": "",
+                "mode": "solar", "dayAt": "06:00", "nightAt": "18:00", "wallDay": "", "wallNight": "",
+                "clockVisible": false, "clockSize": 1.0, "clockX": 0.5, "clockY": 0.0, "clockFormat": "system", "clockColor": "", "clockDepth": true,
+                "clockTransparency": null, "clockRidgeOverlap": 0.09, "clockFont": "",
+                "weather": true, "calendar": true, "widgetSize": 1.0, "widgetOpacity": 1.0, "widgetRadius": 22, "widgetTint": "",
+                "sizes": { "weather": "small", "text": "small", "greet": "medium", "media": "medium", "resources": "medium", "worldclock": "medium", "todo": "medium", "notes": "medium", "image1": "small", "image2": "small", "image3": "small", "sticker": "small" },
+                "menuBar": true, "barHeight": 31, "barOpacity": 0.0, "barTint": "",
+                "tray": true, "system": true, "clock": true, "finder": true, "finderTakeover": true, "apps": true, "desktopIcons": true, "stacks": true, "iconSize": 64, "iconSort": "name",
+                "dock": true, "dockEdge": "bottom", "dockMode": "always", "dockSize": 48, "dockRadius": 24, "dockGap": 6, "dockOpacity": 1.0, "dockTint": "", "dockMagnification": 0.5, "dockBlur": 16
+            },
             "worldClocks": ["Europe/London", "America/New_York", "Asia/Tokyo"], "text": "" },
         "buddies": { "pair": true, "primary": "a", "contacts": [], "model": "", "listenMode": "auto", "mic": "", "developerWorkspace": "", "breaks": true, "breakMins": 50, "watch": true,
             "listen": true, "wake": false, "wakeWord": "", "echoCancel": true, "denoise": true, "listenAi": true, "screen": false, "screenModel": "", "drive": false, "browser": false, "driveRounds": 25, "driveSecs": 180, "allow": { "search": true, "open": true, "message": true, "media": true, "system": true },
             "a": { "character": "gojo", "name": "", "hair": "", "shirt": "", "pants": "", "eyes": "", "bun": "", "chatty": "normal", "walk": true },
             "b": { "on": false, "character": "geto", "name": "", "hair": "", "shirt": "", "pants": "", "eyes": "", "bun": "", "chatty": "normal", "walk": true } },
         "voice": { "provider": "windows" },
-        "native": { "bar": true, "buddy-chat": true, "desktop": true, "dock": true, "island-panel": true, "overview": true, "settings": true, "sidebar-left": true, "sidebar-right": true, "theme": true, "tray-flyout": true, "visualizer": true }
+        "native": { "about-mac": true, "apps": true, "finder": true, "finder-info": true, "quick-look": true, "bar": true, "buddy-chat": true, "control-center": true, "mac-confirm": true, "notification-center": true, "spotlight": true, "desktop": true, "dock": true, "island-panel": true, "overview": true, "settings": true, "sidebar-left": true, "sidebar-right": true, "theme": true, "tray-flyout": true, "visualizer": true }
     }"#).expect("defaults are valid JSON")
 }
 
@@ -60,7 +73,19 @@ pub struct Config(pub Value);
 impl Config {
     pub fn parse(text: &str) -> Config {
         let mut v = defaults();
-        if let Ok(file @ Value::Object(_)) = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) { merge(&mut v, file); }
+        if let Ok(file @ Value::Object(_)) = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) {
+            let has_widget_list = file["desktop"]["widgets"].is_array();
+            merge(&mut v, file);
+            if !has_widget_list && v["desktop"]["coastal"] == true {
+                let options = &v["desktop"]["coastalOptions"];
+                let weather = options["weather"].as_bool().unwrap_or(true);
+                let calendar = options["calendar"].as_bool().unwrap_or(true);
+                if let Some(widgets) = v["desktop"]["widgets"].as_array_mut() {
+                    widgets.retain(|id| id != "weather" || weather);
+                    if calendar { widgets.push(json!("calendar")); }
+                }
+            }
+        }
         Config(v)
     }
     /// True when `text` is not a JSON object (empty text means no file yet, which is fine). `parse` would silently use defaults.
@@ -98,6 +123,7 @@ const FALLBACK: &[(&str, Color)] = &[
 
 mod theme_effects;
 pub use theme_effects::{surface_scope, hide_preview};
+#[derive(Clone)]
 pub struct Theme {
     colors: HashMap<String, Color>, pub dark: bool,
     regions: Vec<(f64, f64)>,

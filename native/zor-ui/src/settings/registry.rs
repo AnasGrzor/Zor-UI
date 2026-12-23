@@ -10,11 +10,11 @@
 
 /// A settings page. `body` matches on this with no catch-all arm, so a new page cannot be left undrawn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Page { Quick, Wallpapers, Presets, Bar, Island, Sidebar, Keys, Buddies, Contacts, Commands, Creator, Voice, Services, Usage, About }
+pub enum Page { Quick, Wallpapers, Presets, Bar, Coastal, Widgets, Island, Sidebar, Keys, Buddies, Contacts, Commands, Creator, Voice, Services, Usage, About }
 
 impl Page {
-    pub const ALL: [Page; 15] = [
-        Page::Quick, Page::Wallpapers, Page::Presets, Page::Bar, Page::Island, Page::Sidebar, Page::Keys,
+    pub const ALL: [Page; 17] = [
+        Page::Quick, Page::Wallpapers, Page::Presets, Page::Bar, Page::Coastal, Page::Widgets, Page::Island, Page::Sidebar, Page::Keys,
         Page::Buddies, Page::Contacts, Page::Commands, Page::Creator, Page::Voice, Page::Services, Page::Usage, Page::About,
     ];
 }
@@ -47,11 +47,13 @@ pub struct PageDef {
 }
 
 /// Every page, in the order they appear inside their category.
-pub const PAGES: [PageDef; 15] = [
+pub const PAGES: [PageDef; 17] = [
     PageDef { page: Page::Quick, key: "quick", icon: "tune", title: "Quick", blurb: "Wallpaper, colors and the switches you reach for most", cat: Category::Personalization },
     PageDef { page: Page::Wallpapers, key: "wallpapers", icon: "animated_images", title: "Wallpapers", blurb: "Pick a picture or a live wallpaper", cat: Category::Personalization },
     PageDef { page: Page::Presets, key: "presets", icon: "palette", title: "Presets", blurb: "Save and swap whole looks", cat: Category::Personalization },
-    PageDef { page: Page::Bar, key: "bar", icon: "toolbar", title: "Bar & desktop", blurb: "The bar, the desktop cards and how they are laid out", cat: Category::Interface },
+    PageDef { page: Page::Bar, key: "bar", icon: "toolbar", title: "Bar & desktop", blurb: "The bar, its layout, the screen frame and the visualizer", cat: Category::Interface },
+    PageDef { page: Page::Coastal, key: "coastal", icon: "landscape", title: "Coastal desktop", blurb: "Day and night wallpaper, clock styles, menu bar and Dock", cat: Category::Interface },
+    PageDef { page: Page::Widgets, key: "widgets", icon: "widgets", title: "Widgets", blurb: "Pick the desktop widgets, how they look and what they show", cat: Category::Interface },
     PageDef { page: Page::Island, key: "island", icon: "pill", title: "Dynamic Island", blurb: "What the island shows and how it reacts", cat: Category::Interface },
     PageDef { page: Page::Sidebar, key: "sidebar", icon: "view_sidebar", title: "Left sidebar", blurb: "Translator, anime and football in the left sidebar", cat: Category::Interface },
     PageDef { page: Page::Keys, key: "keys", icon: "keyboard", title: "Keybinds", blurb: "Every keyboard shortcut", cat: Category::Interface },
@@ -134,5 +136,14 @@ mod tests {
             assert_eq!(index_of_key(d.key), Some(i));
         }
         assert_eq!(index_of_key("nope"), None);
+    }
+
+    #[test]
+    fn coastal_has_its_own_interface_page_and_deep_link() {
+        let coastal = index_of(Page::Coastal);
+        let nav = nav_order();
+        assert_eq!(index_of_key("coastal"), Some(coastal));
+        assert_eq!(def_of(Page::Coastal).cat, Category::Interface);
+        assert!(nav.windows(2).any(|pair| pair == [index_of(Page::Bar), coastal]));
     }
 }

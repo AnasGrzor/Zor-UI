@@ -28,6 +28,7 @@ mod notify;
 mod picker;
 pub(crate) mod rec_audio;
 mod screen_translate;
+mod shell_menu;
 pub(crate) mod sys;
 pub(crate) mod theme;
 mod toggles;
@@ -147,6 +148,7 @@ pub fn cli(kind: &str, args: &[String]) -> i32 {
     use std::io::{Read, Write};
     let cfg = Config::load();
     let Some((name, rest)) = args.split_first() else { eprintln!("usage: zorui {kind} <command> [args]"); return 2 };
+    if name == "shell-menu" { return shell_menu::cli(rest); }
     let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
     let print = |v: &Value| { let mut o = std::io::stdout(); let _ = writeln!(o, "{v}"); let _ = o.flush(); };
     if kind == "--script" {

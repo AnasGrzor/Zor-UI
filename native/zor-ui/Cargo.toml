@@ -28,6 +28,10 @@ windows-core = "0.58"
 tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
 # writes the creator's picture (tiny-skia's own encoder wants png 0.17); already in the tree through systray-util -> image
 png = "0.18"
+image = { version = "0.25", default-features = false, features = ["avif", "bmp", "gif", "jpeg", "png", "tiff", "webp"] }
+imgalifier-avif = "0.1"
+flate2 = "1"
+pdf-writer = "0.15"
 windows = { version = "0.58", features = [
   "implement",
   "Foundation",

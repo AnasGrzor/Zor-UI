@@ -3,7 +3,7 @@
 
 use crate::{
     bar::Edge,
-    island::Island, overview::Overview, settings::Settings, sidebar_left::SidebarLeft, sidebar_right::SidebarRight,
+    island::Island, macos, overview::Overview, settings::Settings, sidebar_left::SidebarLeft, sidebar_right::SidebarRight,
     win::{View, Win},
 };
 use windows::Win32::Foundation::RECT;
@@ -22,6 +22,8 @@ pub struct Pop {
     pub pinned: bool,
     /// Window size at the last placement; a change re-centres it (the island panel grows and shrinks).
     pub px: (i32, i32),
+    /// Where the window was before the green button filled the screen with it.
+    pub unzoomed: Option<RECT>,
 }
 
 /// The view for a popup name. `area` is the CSS-px size from `area()`; views that size themselves ignore it.
@@ -39,6 +41,15 @@ pub fn make(name: &str, area: (f32, f32), timer_active: bool) -> Option<Box<dyn 
         "settings" => Box::new(Settings::new(area)),
         "keybinds" => Box::new(Settings::new(area).on_page("keys")),
         crate::buddy_chat::NAME => Box::new(crate::buddy_chat::BuddyChat::new(area)),
+        macos::CONTROL => Box::new(macos::control::ControlCenter::new()),
+        macos::CENTER => Box::new(macos::center::Center::new(area)),
+        macos::SPOTLIGHT => Box::new(macos::spotlight::Spotlight::new()),
+        macos::APPS => Box::new(macos::apps::Apps::new()),
+        macos::QUICK => Box::new(macos::finder::panels::Quick::new(area)),
+        macos::INFO => Box::new(macos::finder::panels::Info::new()),
+        _ if macos::finder::named(name) => Box::new(macos::finder::Finder::new(name, area)),
+        macos::ABOUT => Box::new(macos::dialogs::About::new()),
+        macos::CONFIRM => Box::new(macos::dialogs::Confirm::new()),
         _ => return None,
     })
 }
@@ -57,15 +68,24 @@ pub fn area(name: &str, w: f32, h: f32, edge: Edge) -> (f32, f32) {
         "island-panel" => ((664.0_f32).min(w - bar_w - 24.0), (h - bar_h - 24.0).max(1.0)), // monitor bounds include the shadow and a margin below the bar
         // a chat reads best at about the width of a page; a small screen gets what it has, never less than the window's minimum
         crate::buddy_chat::NAME => ((w * 0.6).clamp(720.0, 1100.0).min((w - bar_w - 24.0).max(720.0)).round(), (h * 0.78).clamp(480.0, 900.0).round()),
+        macos::QUICK => ((w * 0.5).clamp(520.0, 900.0), (h * 0.66).clamp(400.0, 720.0)),
+        // the most a Finder window opens at; it keeps its own size
+        _ if macos::finder::named(name) => (w - 48.0, h - bar_h - 48.0),
+        macos::CENTER => (macos::center::W, (h - bar_h).max(400.0)),
         _ => (400.0, 300.0),
     }
 }
 
 /// Top-left (physical px) of a window `px` big on monitor `mon` at DPI scale `s`, with the bar on `edge`.
 /// `at` is where the island panel hangs from.
-pub fn spot(name: &str, mon: RECT, s: f32, px: (i32, i32), at: Option<(i32, i32)>, edge: Edge) -> (i32, i32) {
+#[cfg(test)]
+fn spot(name: &str, mon: RECT, s: f32, px: (i32, i32), at: Option<(i32, i32)>, edge: Edge) -> (i32, i32) {
+    spot_with_bar(name, mon, s, px, at, edge, edge.thick())
+}
+
+pub fn spot_with_bar(name: &str, mon: RECT, s: f32, px: (i32, i32), at: Option<(i32, i32)>, edge: Edge, thickness: f32) -> (i32, i32) {
     let free = {
-        let t = (edge.thick() * s).round() as i32;
+        let t = (thickness * s).round() as i32;
         match edge {
             Edge::Top => RECT { top: mon.top + t, ..mon },
             Edge::Bottom => RECT { bottom: mon.bottom - t, ..mon },
@@ -77,7 +97,9 @@ pub fn spot(name: &str, mon: RECT, s: f32, px: (i32, i32), at: Option<(i32, i32)
     let within = |v: i32, lo: i32, hi: i32| v.clamp(lo, hi.max(lo));
     match name {
         "sidebar-left" => (free.left, free.top),
-        "sidebar-right" => (free.right - px.0, free.top),
+        "sidebar-right" | macos::CONTROL | macos::CENTER => (free.right - px.0, free.top),
+        // Spotlight opens above the middle of the screen, and its list grows down from there
+        macos::SPOTLIGHT => (centre.0, mon.top + (mon.bottom - mon.top) / 5),
         "island-panel" | "tray-flyout" => {
             let (ax, ay) = at.unwrap_or(((free.left + free.right) / 2, free.top));
             match edge {

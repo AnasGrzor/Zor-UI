@@ -139,15 +139,16 @@ pub struct Gfx {
     coll: IDWriteFontCollection1,
     /// The text font: config font.family when it's installed, else the pack font.
     text_family: RefCell<HSTRING>,
+    text_family_override: RefCell<Option<HSTRING>>,
     default_family: HSTRING,
     /// config font.size: text (not icons) is drawn this many times its CSS size.
     text_scale: std::cell::Cell<f32>,
     /// config font.weight: added to every text weight (CSS 400 / 500 / 600...), so headings stay bolder.
     weight_shift: std::cell::Cell<i32>,
     icon_family: HSTRING,
-    formats: RefCell<HashMap<(bool, bool, u32, u16), IDWriteTextFormat>>,
+    formats: RefCell<HashMap<(bool, bool, u32, u16, Option<HSTRING>), IDWriteTextFormat>>,
     /// Shaped text kept between frames (a label is drawn identically every frame); cleared on a font change or when big.
-    layouts: RefCell<HashMap<(String, [u32; 3], [bool; 3], u16, u8), IDWriteTextLayout>>,
+    layouts: RefCell<HashMap<(String, [u32; 3], [bool; 3], u16, u8, Option<HSTRING>), IDWriteTextLayout>>,
     sink: IDWriteTextRenderer,
 }
 
@@ -175,6 +176,7 @@ impl Gfx {
                 dw, wic, coll, sink,
                 // base.css: --font falls back to Segoe UI Variable Text
                 text_family: RefCell::new(HSTRING::from(if has_text { "Google Sans Flex" } else { "Segoe UI Variable Text" })),
+                text_family_override: RefCell::new(None),
                 default_family: HSTRING::from(if has_text { "Google Sans Flex" } else { "Segoe UI Variable Text" }),
                 text_scale: std::cell::Cell::new(1.0),
                 weight_shift: std::cell::Cell::new(0),
@@ -206,11 +208,7 @@ impl Gfx {
 
     /// Settings > Appearance > Font. Returns true if anything changed (windows must repaint).
     pub fn set_font(&self, family: &str, scale: f32, shift: i32) -> bool {
-        let installed = |name: &str| unsafe {
-            let (mut i, mut ok) = (0u32, BOOL(0));
-            self.coll.FindFamilyName(&HSTRING::from(name), &mut i, &mut ok).is_ok() && ok.as_bool()
-        };
-        let fam = if !family.trim().is_empty() && installed(family.trim()) { HSTRING::from(family.trim()) } else { self.default_family.clone() };
+        let fam = self.installed_family(family).unwrap_or_else(|| self.default_family.clone());
         let scale = if scale.is_finite() { scale.clamp(0.8, 1.3) } else { 1.0 };
         let shift = shift.clamp(-300, 300);
         if *self.text_family.borrow() == fam && self.text_scale.get() == scale && self.weight_shift.get() == shift { return false; }
@@ -222,11 +220,35 @@ impl Gfx {
         true
     }
 
+    /// Settings > Appearance > Font: the size factor and the weight added to every text.
+    pub fn text_prefs(&self) -> (f32, i32) { (self.text_scale.get(), self.weight_shift.get()) }
+
+    pub fn installed_family(&self, name: &str) -> Option<HSTRING> {
+        let name = name.trim();
+        if name.is_empty() { return None; }
+        let family = HSTRING::from(name);
+        let (mut index, mut exists) = (0, BOOL(0));
+        unsafe { self.coll.FindFamilyName(&family, &mut index, &mut exists).ok()?; }
+        exists.as_bool().then_some(family)
+    }
+
+    /// Apply a font family to one component without changing the desktop font or clearing text caches.
+    pub fn with_text_family(&self, name: &str, draw: impl FnOnce()) {
+        let Some(family) = self.installed_family(name) else { return draw() };
+        let previous = self.text_family_override.replace(Some(family));
+        draw();
+        self.text_family_override.replace(previous);
+    }
+
+    fn family_override(&self, f: Font) -> Option<HSTRING> {
+        if f.icon { None } else { self.text_family_override.borrow().clone() }
+    }
+
     fn format(&self, f: Font) -> windows::core::Result<IDWriteTextFormat> {
-        let key = (f.icon, f.fill, (f.size * 100.0) as u32, f.weight);
+        let key = (f.icon, f.fill, (f.size * 100.0) as u32, f.weight, self.family_override(f));
         if let Some(x) = self.formats.borrow().get(&key) { return Ok(x.clone()); }
         unsafe {
-            let fam = if f.icon { self.icon_family.clone() } else { self.text_family.borrow().clone() };
+            let fam = if f.icon { self.icon_family.clone() } else { key.4.clone().unwrap_or_else(|| self.text_family.borrow().clone()) };
             let size = if f.icon { f.size } else { f.size * self.text_scale.get() };
             let weight = if f.icon { f.weight } else { (f.weight as i32 + self.weight_shift.get()).clamp(100, 950) as u16 };
             let fmt = self.dw.CreateTextFormat(&fam, &self.coll, DWRITE_FONT_WEIGHT(weight as i32), DWRITE_FONT_STYLE_NORMAL,
@@ -245,7 +267,7 @@ impl Gfx {
     }
 
     fn layout(&self, s: &str, f: Font, w: f32, h: f32, align: Align, wrap: bool) -> Option<IDWriteTextLayout> {
-        let key = (s.to_string(), [f.size.to_bits(), w.to_bits(), h.to_bits()], [f.icon, f.fill, wrap], f.weight, align as u8);
+        let key = (s.to_string(), [f.size.to_bits(), w.to_bits(), h.to_bits()], [f.icon, f.fill, wrap], f.weight, align as u8, self.family_override(f));
         if let Some(l) = self.layouts.borrow().get(&key) { return Some(l.clone()); }
         let l = self.layout_new(s, f, w, h, align, wrap)?;
         let mut all = self.layouts.borrow_mut();
@@ -357,12 +379,15 @@ impl Gfx {
             let (sw, sh) = cover_crop(iw, ih, w, h);
             let clip = self.wic.CreateBitmapClipper().ok()?;
             clip.Initialize(&frame, &WICRect { X: ((iw - sw) / 2) as i32, Y: ((ih - sh) / 2) as i32, Width: sw as i32, Height: sh as i32 }).ok()?;
-            let scale = self.wic.CreateBitmapScaler().ok()?;
-            scale.Initialize(&clip, w, h, WICBitmapInterpolationModeHighQualityCubic).ok()?;
+            // premultiplied before scaling, or the colour of transparent pixels bleeds into an icon's edge
             let conv = self.wic.CreateFormatConverter().ok()?;
-            conv.Initialize(&scale, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeMedianCut).ok()?;
+            conv.Initialize(&clip, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeMedianCut).ok()?;
+            let scale = self.wic.CreateBitmapScaler().ok()?;
+            scale.Initialize(&conv, w, h, WICBitmapInterpolationModeHighQualityCubic).ok()?;
             let mut px = vec![0u8; (w * h * 4) as usize];
-            conv.CopyPixels(std::ptr::null(), w * 4, &mut px).ok()?;
+            scale.CopyPixels(std::ptr::null(), w * 4, &mut px).ok()?;
+            // the cubic filter can overshoot a colour past its alpha
+            for p in px.chunks_exact_mut(4) { for c in 0..3 { p[c] = p[c].min(p[3]); } }
             Pixmap::from_vec(px, tiny_skia::IntSize::from_wh(w, h)?)
         }
     }
@@ -559,6 +584,19 @@ impl<'a> Canvas<'a> {
 
     pub fn rect(&mut self, r: R, radius: f32, c: Color) { if let Some(p) = round_rect(r, radius) { self.fill_path(&p, c); } }
 
+    pub fn gradient_rect(&mut self, r: R, radius: f32, from: Color, to: Color, sideways: bool) {
+        use tiny_skia::{Color as SkColor, GradientStop, LinearGradient, Point, SpreadMode};
+        let Some(path) = round_rect(r, radius) else { return };
+        let color = |c: Color| SkColor::from_rgba8(c as u8, (c >> 8) as u8, (c >> 16) as u8, (c >> 24) as u8);
+        let start = Point::from_xy(r.x, r.y);
+        let end = if sideways { Point::from_xy(r.x + r.w, r.y) } else { Point::from_xy(r.x, r.y + r.h) };
+        let Some(shader) = LinearGradient::new(start, end, vec![GradientStop::new(0.0, color(from)), GradientStop::new(1.0, color(to))],
+            SpreadMode::Pad, Transform::identity()) else { return };
+        let paint = Paint { shader, anti_alias: true, ..Default::default() };
+        let ts = self.ts();
+        if let Surface::Pix(px) = &mut self.surf { px.fill_path(&path, &paint, FillRule::Winding, ts, self.clip.as_deref()); }
+    }
+
     /// The edge of a rounded rectangle, `width` wide, centred on its border.
     pub fn outline(&mut self, r: R, radius: f32, width: f32, c: Color) { if let Some(p) = round_rect(r, radius) { self.stroke_path(&p, width, c); } }
 
@@ -604,6 +642,16 @@ impl<'a> Canvas<'a> {
     /// One line of text, vertically centred in `r`, cut with an ellipsis if it doesn't fit.
     pub fn text(&mut self, s: &str, r: R, f: Font, c: Color, align: Align) {
         if let Some(l) = self.g.layout(s, f, r.w, r.h, align, false) { self.record_text(s, r, f, &l); self.draw_layout(&l, r.x, r.y, c); }
+    }
+
+    /// Rasterize centred text into local coverage for materials that fill the glyphs.
+    pub fn text_mask(&self, text: &str, width: u32, height: u32, font: Font) -> Option<Mask> {
+        let mut mask = Mask::new(width, height)?;
+        let (w, h) = (width as f32 / self.scale, height as f32 / self.scale);
+        let mut canvas = Canvas { g: self.g, surf: Surface::Mask(&mut mask), clip: None, scale: self.scale, dy: 0.0,
+            hits: vec![], texts: vec![], selectable: false, selection: None, sep: None, hover: 0, w, h };
+        canvas.text(text, R::new(0.0, 0.0, w, h), font, 0xFFFFFFFF, Align::Center);
+        Some(mask)
     }
 
     /// Wrapped paragraph from the top of `r`.
@@ -873,6 +921,20 @@ fn box_blur(a: &mut [u8], w: usize, h: usize, r: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scoped_font_reflows_cached_text_and_restores_the_desktop_font() {
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
+        let g = Gfx::new(&crate::conf::pack_dir().join(r"assets\fonts"), &std::env::temp_dir()).unwrap();
+        g.set_font("Arial", 1.0, 0);
+        let font = txt(80.0, 400);
+        let date = "Fri Dec 11";
+        let normal = g.measure(date, font);
+        g.with_text_family("Courier New", || assert_ne!(g.measure(date, font), normal));
+        assert_eq!(g.measure(date, font), normal);
+        g.with_text_family("A Font That Is Not Installed", || assert_eq!(g.measure(date, font), normal));
+    }
     #[test]
     fn drop_backdrops_empties_the_cache() {
         KEPT.with(|k| k.borrow_mut().push((vec![1], Pixmap::new(2, 2).unwrap())));

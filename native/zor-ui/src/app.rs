@@ -4,7 +4,7 @@ use crate::{
     assist,
     bar::{self, Bar, Popup},
     conf::{self, Config, State, Theme, Watched},
-    claude_usage, desk, pill, privacy, dock, driveframe, frame, glaze, guides, buddy, gfx::Gfx, gfx::R, hub, media, menu::{self, Menu}, popup::{self, Pop}, proc, sys, tray, util, viz, weather,
+    claude_usage, desk, pill, privacy, dock, driveframe, frame, glaze, guides, buddy, gfx::Gfx, gfx::Pixmap, gfx::R, hub, macos, media, menu::{self, Menu}, popup::{self, Pop}, proc, sys, tray, util, viz, weather,
     win::{self, Input, Win, Z},
 };
 use std::{
@@ -75,6 +75,13 @@ pub enum Action {
     /// the island pill it grows out of (physical px).
     Open { name: String, mon: Option<(i32, i32)>, at: Option<(i32, i32)>, pill: Option<(i32, i32)> },
     Close(String),
+    /// Shows a folder in the Finder: in its last window, or in a new one.
+    Finder { place: Option<std::path::PathBuf>, select: Option<std::path::PathBuf>, new: bool },
+    /// Gives popup `.0` an empty input, so it picks up a command that waits for it.
+    Poke(String),
+    Minimize(String),
+    /// Fills part `.1` (x, y, w, h, all 0 to 1) of the screen's free space with popup `.0`. Again: puts it back.
+    Fill(String, [f32; 4]),
     /// Pinned popups stay open when focus moves elsewhere.
     TogglePin(String),
     /// Keeps popup `.0` above every window (true) or not (the buddy chat's pin).
@@ -82,6 +89,8 @@ pub enum Action {
     /// A right-click menu at a point (physical px).
     Menu(Vec<menu::Item>, (i32, i32)),
     CloseMenu,
+    /// A macOS menu hanging from a point (physical px) of the menu bar.
+    MacMenu(Vec<macos::menus::Entry>, (i32, i32), macos::menus::Owner),
     /// Runs a command as if `zorui.exe --open` had sent it ("buddy listen").
     Command(String),
     Dictate(Option<crate::dictation::Focus>, std::sync::Arc<std::sync::atomic::AtomicBool>),
@@ -108,10 +117,17 @@ impl Ctx {
     }
 
     /// True if this app draws `part` ("desktop", "bar", ...).
-    pub fn native(&self, part: &str) -> bool { self.all || self.cfg.bool(&format!("native.{part}")) }
+    pub fn native(&self, part: &str) -> bool {
+        (self.all || self.cfg.bool(&format!("native.{part}"))) &&
+            (part != "bar" || bar::visible(&self.cfg))
+    }
+    /// `native` for an open popup's name ("finder-2" follows "finder").
+    fn native_pop(&self, name: &str) -> bool { if macos::finder::named(name) { self.native("finder") && macos::finder::on(&self.cfg) } else { self.native(name) } }
     /// The edge the native bar sits on.
-    pub fn bar_edge(&self) -> bar::Edge { if self.native("bar") { bar::Edge::parse(self.cfg.str("bar.position")) } else { bar::Edge::Top } }
-    fn island_shown(&self) -> bool { bar::layout(&self.cfg).iter().any(|m| m.0 == "island" && m.1 != "hidden") }
+    pub fn bar_edge(&self) -> bar::Edge { if self.native("bar") && !macos::on(&self.cfg) { bar::Edge::parse(self.cfg.str("bar.position")) } else { bar::Edge::Top } }
+    fn island_shown(&self) -> bool {
+        self.native("bar") && bar::island_side(&self.cfg).is_some()
+    }
 }
 
 const TRAY_FLYOUT: &str = "tray-flyout";
@@ -142,12 +158,15 @@ pub struct App {
     bars: Vec<Win>,
     /// The edge `bars` were built for.
     bars_edge: bar::Edge,
+    bars_thickness: f32,
     /// Open sidebars / overview / island panel / settings.
     pops: Vec<Pop>,
     /// Closed island panels still shrinking back into the island (see `Win::shrink`).
     closing: Vec<Win>,
     /// The right-click menu (and when it opened).
     menu: Option<(Win, f64)>,
+    /// The screen as it was before the open macOS menu, for its glass and for the menus the pointer moves on to.
+    mac_back: Option<(RECT, Pixmap)>,
     /// A UTF-16 high surrogate from WM_CHAR waiting for its pair.
     hi: u16,
     /// The focused GlazeWM window id; a change closes unpinned popups (focus moved without a WM_ACTIVATE).
@@ -283,7 +302,7 @@ impl App {
         let mut app = App {
             g,
             cx: Ctx { agents: hub::get_json("zor-ui.agents").as_array().cloned().unwrap_or_default(), ..Ctx::new(all) },
-            wins: vec![], bars: vec![], bars_edge: bar::Edge::Top, pops: vec![], closing: vec![], menu: None, hi: 0, last_focus: None, popup: None, pending: None, shown: None, jobs,
+            wins: vec![], bars: vec![], bars_edge: bar::Edge::Top, bars_thickness: 0.0, pops: vec![], closing: vec![], menu: None, mac_back: None, hi: 0, last_focus: None, popup: None, pending: None, shown: None, jobs,
             cfg_file: Watched::new(pack.join("config.json")),
             ws_main: None,
             theme_file: Watched::new(pack.join("theme.json")),
@@ -303,8 +322,8 @@ impl App {
         guides::sync(&mut app);
         viz::sync(&mut app);
         app.sync_bars();
-        let hide_taskbar = app.cx.cfg.bool("taskbar.hide");
-        crate::log::line(&format!("taskbar: taskbar.hide is {}", if hide_taskbar { "on, hiding Explorer's taskbar" } else { "off" }));
+        let hide_taskbar = app.cx.cfg.bool("taskbar.hide") || dock::replaces_taskbar(&app.cx);
+        crate::log::line(&format!("taskbar: taskbar.hide or the macOS dock is {}", if hide_taskbar { "on, hiding Explorer's taskbar" } else { "off" }));
         tray::sync_taskbar(hide_taskbar, true);
         APP.with_borrow_mut(|a| *a = Some(app));
         unsafe { SetTimer(msg, TICK, 1000, None); SetTimer(msg, GUARD, 300, None); }
@@ -340,7 +359,7 @@ impl App {
         tray::start(|icons| post(Box::new(move |cx| cx.tray = icons)));
         let cfg = &self.cx.cfg;
         // Each of these is a bridge stream.
-        if self.cx.island_shown() {
+        if self.cx.island_shown() || macos::on(cfg) {
             self._streams.extend(proc::stream(cfg, "agents-watch", &[], |line| {
                 let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { return };
                 if let Some(a) = v.get("agents") {
@@ -368,6 +387,8 @@ impl App {
         }
     }
 
+    pub fn sources_started(&self) -> bool { self.started }
+
     /// One bar per monitor while config "native" has "bar".
     fn sync_bars(&mut self) { self.place_bars(true) }
 
@@ -379,25 +400,31 @@ impl App {
         // The tray's stand-in Shell_TrayWnd swallows app bar messages once it runs, so a bar built
         // now (moved edge, new monitor) could not reserve its strip: start over in a fresh process.
         let edge = self.cx.bar_edge();
-        let spot = |m: RECT| { let r = bar::strip(m, edge, (edge.thick() * dpi_scale(m)).round() as i32); (r.left, r.top) };
+        let thickness = edge.thickness(&self.cx);
+        let spot = |m: RECT| { let r = bar::strip(m, edge, (thickness * dpi_scale(m)).round() as i32); (r.left, r.top) };
         let have: Vec<(i32, i32)> = self.bars.iter().map(|b| b.pos()).collect();
         let want: Vec<(i32, i32)> = mons.iter().map(|m| spot(*m)).collect();
         // every config.json change comes here (a hairstyle, a slider): only a bar that must move restarts the app
-        if bars_current(&have, &want, self.bars_edge == edge) { return; }
+        if bars_current(&have, &want, self.bars_edge == edge && self.bars_thickness == thickness) { return; }
         // Only bars that existed and moved need a new process. With none at all, building them again is enough;
         // restarting here looped forever (have [] vs want two bars, every pass).
         if restart_ok && self.started && !have.is_empty() { crate::log::line(&format!("bars moved: have {have:?}, want {want:?}, edge {edge:?} was {:?}", self.bars_edge)); return restart(); }
         self.bars_edge = edge;
+        self.bars_thickness = thickness;
+        let mac = macos::on(&self.cx.cfg);
+        if mac { crate::log::line(&format!("macos bar: {thickness}px on {} display(s)", mons.len())); }
         self.bars.clear();
         for (m, (x, y)) in mons.into_iter().zip(want) {
-            let mut w = match Win::new(Box::new(Bar::new((m.left, m.top, m.right - m.left, m.bottom - m.top), edge, (x, y))), "Zor UI / bar", x, y, Z::Normal, false) {
+            let mon = (m.left, m.top, m.right - m.left, m.bottom - m.top);
+            let view: Box<dyn win::View> = if mac { Box::new(macos::menubar::MenuBar::new(mon)) } else { Box::new(Bar::new(mon, edge, (x, y))) };
+            let mut w = match Win::new(view, "Zor UI / bar", x, y, Z::Normal, false) {
                 Ok(w) => w,
                 Err(e) => { crate::log::line(&format!("bar window failed at {x},{y}: {e}")); continue; }
             };
             w.update(&self.g, &self.cx, true);
             w.move_to(x, y);
             w.show();
-            let h = (edge.thick() * w.scale()).round() as i32;
+            let h = (thickness * w.scale()).round() as i32;
             w.dock(m, edge, h); // after show: the shell ignores app bars that aren't visible yet
             w.move_to(x, y); // in case the shell moved it while docking
             w.pin();
@@ -417,7 +444,12 @@ impl App {
             if Config::is_broken(&t) {
                 crate::log::line("config.json isn't valid JSON; keeping the last good settings");
             } else {
-                self.cx.cfg = Config::parse(&t);
+                let cfg = Config::parse(&t);
+                if cfg.get("island") != self.cx.cfg.get("island") {
+                    crate::log::line(&format!("island: settings reloaded (shape {}, placement {}, idle {})",
+                        cfg.str("island.shape"), bar::island_side(&cfg).as_deref().unwrap_or("hidden"), cfg.str("island.idle")));
+                }
+                self.cx.cfg = cfg;
                 // a switch in Settings turns a chat bot on or off here, without a restart
                 crate::messaging::sync();
                 self.g.set_font(self.cx.cfg.str("font.family"), self.cx.cfg.get("font.size").as_f64().unwrap_or(1.0) as f32,
@@ -425,7 +457,7 @@ impl App {
                 let m = self.cx.cfg.get("workspacesMain").as_u64().unwrap_or(5) as u32;
                 if self.ws_main.is_some_and(|p| p != m) && self.cx.cfg.get("workspacesRebind").as_bool().unwrap_or(true) { glaze::apply_split(m); }
                 self.ws_main = Some(m);
-                if !cfg!(test) { crate::keymap::apply(&self.cx.cfg); }
+                if !cfg!(test) { crate::keymap::apply(&self.cx.cfg); macos::finder::takeover::sync(&self.cx.cfg); macos::finder::explorer::sync(&self.cx.cfg); macos::desktop::sync(&self.cx.cfg); }
                 changed = true;
             }
         }
@@ -458,7 +490,8 @@ impl App {
                 p.px = px;
                 // a resizable window is placed by the user's drag, not re-centred
                 if p.win.view.limits().is_some() { continue; }
-                let (x, y) = popup::spot(&p.name, p.mon, p.win.scale(), px, p.at, self.cx.bar_edge());
+                let edge = self.cx.bar_edge();
+                let (x, y) = popup::spot_with_bar(&p.name, p.mon, p.win.scale(), px, p.at, edge, edge.thickness(&self.cx));
                 p.win.move_to(x, y);
             }
         }
@@ -494,7 +527,7 @@ impl App {
     /// Reads who holds the mic and camera; a new app also gets a few seconds in the island.
     fn privacy_check(&mut self) {
         let cx = &mut self.cx;
-        let on = cx.island_shown() && cx.cfg.get("island.privacy").as_bool() != Some(false);
+        let on = cx.island_shown() && cx.cfg.bool("island.privacy") || cx.native("bar") && macos::on(&cx.cfg);
         let new = if on { privacy::read() } else { Default::default() };
         if new == cx.privacy { return; }
         crate::log::line(&format!("privacy: mic {:?} (from {}), camera {:?}; was mic {:?}, camera {:?}{}", new.mic, if new.mic_from.is_empty() { "-" } else { new.mic_from }, new.cam, cx.privacy.mic, cx.privacy.cam, if on { "" } else { " (island or its privacy dot is off)" }));
@@ -537,7 +570,7 @@ impl App {
     }
 
     fn suspend(&mut self) {
-        let names: Vec<String> = self.pops.iter().map(|p| p.name.clone()).collect();
+        let names: Vec<String> = self.pops.iter().filter(|p| !macos::finder::named(&p.name)).map(|p| p.name.clone()).collect();
         for n in names { self.close(&n); }
         (self.menu, self.popup, self.pending, self.shown) = (None, None, None, None);
         let hid = self.bars.iter().chain(self.wins.iter()).filter(|w| w.visible()).map(|w| { w.hide(); w.hwnd }).collect();
@@ -568,6 +601,7 @@ impl App {
         self.bars_for_fullscreen();
         self.ticks += 1;
         let n = self.ticks;
+        if n.is_multiple_of(5) { desk::coastal::recover(self); }
         if n.is_multiple_of(60) {
             crate::perf::name_thread("ui");
             crate::perf::log_heap();
@@ -597,12 +631,12 @@ impl App {
             guides::sync(self);
             viz::sync(self);
             self.sync_bars();
-            let gone: Vec<String> = self.pops.iter().filter(|p| !self.cx.native(&p.name)).map(|p| p.name.clone()).collect();
+            let gone: Vec<String> = self.pops.iter().filter(|p| !self.cx.native_pop(&p.name)).map(|p| p.name.clone()).collect();
             for g in gone { self.close(&g); }
         }
         let popups = !self.pops.is_empty();
         let bars = !self.bars.is_empty() || popups;
-        let shows = |id: &str| self.wins.iter().any(|w| w.drag_key.as_deref() == Some(id));
+        let shows = |id: &str| self.wins.iter().any(|w| w.drag_key.as_deref().is_some_and(|k| desk::mac::card_of(k).unwrap_or(k) == id));
         if n.is_multiple_of(3) && (bars || shows("resources")) {
             self.cx.cpu = self.cpu.usage();
             crate::util::set_cpu(self.cx.cpu);
@@ -611,7 +645,7 @@ impl App {
             self.cx.ver += 1;
         }
         if bars {
-            let net_fast = bar::layout(&self.cx.cfg).iter().any(|m| m.0 == "netspeed" && m.1 != "hidden");
+            let net_fast = !macos::on(&self.cx.cfg) && bar::layout(&self.cx.cfg).iter().any(|m| m.0 == "netspeed" && m.1 != "hidden");
             if n.is_multiple_of(if net_fast { 2 } else { 5 }) { self.cx.net = self.netmon.sample(); self.cx.ver += 1; }
             if n.is_multiple_of(15) { self.cx.battery = sys::battery(); }
             self.privacy_check();
@@ -694,15 +728,17 @@ impl App {
     pub fn open(&mut self, name: &str, mon: Option<(i32, i32)>, at: Option<(i32, i32)>, pill: Option<(i32, i32)>) {
         // "keybinds" is the Settings window on its Keybinds page
         // the buddy chat is a window like Settings: not on top, and it stays open when focus moves away
-        let is_settings = name == "settings" || name == "keybinds" || name == crate::buddy_chat::NAME;
+        let is_settings = name == "settings" || name == "keybinds" || name == crate::buddy_chat::NAME || macos::finder::named(name);
+        let folder = macos::finder::named(name);
         if self.pops.iter().any(|p| p.name == name) {
+            if folder { return self.finder(None, None, false); } // a folder window comes to the front, it never toggles
             // a desk card asking Settings for a section while it's open: go there instead of closing it
             if !(is_settings && hub::get(crate::settings::GOTO).is_some()) { self.close(name); }
             return;
         }
         // the click or key that just closed it (focus loss) must not reopen it
         let closed: f64 = hub::get(&format!("zor-ui.closedAt.{name}")).and_then(|v| v.parse().ok()).unwrap_or(0.0);
-        if hub::now_ms() - closed < 600.0 { return; }
+        if !folder && hub::now_ms() - closed < 600.0 { return; }
         self.start_bar_sources();
         let (mons, _) = util::monitors();
         let pt = mon.or_else(|| self.cx.wm.monitors.iter().find(|m| m.focus).map(|m| (m.x, m.y))).unwrap_or((0, 0));
@@ -714,10 +750,18 @@ impl App {
         self.closing.retain(|w| w.part_name() != crate::perf::group(&format!("Zor UI / {name}")));
         let Ok(mut w) = Win::new(view, &format!("Zor UI / {name}"), rect.left, rect.top, if is_settings { Z::Normal } else { Z::Top }, false) else { return };
         w.set_focusable(true);
+        if macos::finder::named(name) { macos::finder::attach(name, w.hwnd); }
         w.update(&self.g, &self.cx, true);
         let px = w.size_px();
-        let (x, y) = popup::spot(name, rect, s, px, at, self.cx.bar_edge());
+        let edge = self.cx.bar_edge();
+        let (mut x, mut y) = popup::spot_with_bar(name, rect, s, px, at, edge, edge.thickness(&self.cx));
+        // each new Finder window sits a little lower and to the right, as on macOS
+        if macos::finder::named(name) { let step = (24.0 * s) as i32 * (self.pops.iter().filter(|p| macos::finder::named(&p.name)).count() % 6) as i32; (x, y) = (x + step, y + step); }
         w.move_to(x, y);
+        if w.view.wants_behind() {
+            w.view.behind(macos::behind(x, y, px));
+            w.update(&self.g, &self.cx, true);
+        }
         if name == "island-panel" {
             let pill = pill.unwrap_or(((crate::anim::PILL_FALLBACK.0 * s).round() as i32, (crate::anim::PILL_FALLBACK.1 * s).round() as i32));
             w.grow = Some((std::time::Instant::now(), popup::grow_from(self.cx.bar_edge(), at, (x, y), px, pill)));
@@ -736,14 +780,51 @@ impl App {
         w.focus();
         w.view.input(Input::Focus(true), &mut self.cx);
         w.update(&self.g, &self.cx, true);
-        self.pops.push(Pop { name: name.into(), win: w, mon: rect, at, armed_at: hub::now_ms(), pinned: is_settings || name == TRAY_FLYOUT, px });
+        self.pops.push(Pop { name: name.into(), win: w, mon: rect, at, armed_at: hub::now_ms(), pinned: is_settings || name == TRAY_FLYOUT, px, unzoomed: None });
         if name == TRAY_FLYOUT { unsafe { SetTimer(self.msg, OUTSIDE, 40, None); } }
         self.frames();
+    }
+
+    fn finder(&mut self, place: Option<std::path::PathBuf>, select: Option<std::path::PathBuf>, new: bool) {
+        if !macos::finder::on(&self.cx.cfg) {
+            crate::log::line("finder: it is turned off, opening File Explorer");
+            return macos::finder::takeover::explorer(select, place.unwrap_or_else(macos::finder::files::home));
+        }
+        let (name, open) = macos::finder::route(place, select, new);
+        if open.is_none() { return self.open(&name, None, None, None); }
+        let Some(p) = self.pops.iter_mut().find(|p| p.name == name) else { return };
+        unsafe { if IsIconic(p.win.hwnd).as_bool() { let _ = ShowWindow(p.win.hwnd, SW_RESTORE); } }
+        p.win.focus();
+        p.win.view.input(Input::Focus(true), &mut self.cx);
+        p.win.update(&self.g, &self.cx, true);
+    }
+
+    fn fill(&mut self, name: &str, [fx, fy, fw, fh]: [f32; 4]) {
+        use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+        let Some(p) = self.pops.iter_mut().find(|p| p.name == name) else { return };
+        let (s, i) = (p.win.scale(), p.win.view.inset());
+        let mut m = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        unsafe { let _ = GetMonitorInfoW(MonitorFromWindow(p.win.hwnd, MONITOR_DEFAULTTONEAREST), &mut m); }
+        let mut free = m.rcWork;
+        free.bottom = free.bottom.min(m.rcMonitor.bottom - (dock::room(&self.cx) * s) as i32);
+        free.top = free.top.max(m.rcMonitor.top + (macos::menubar::height(&self.cx.cfg) * s) as i32);
+        let gap = (i * s).round() as i32; // the shadow goes past the screen's free part
+        let (w, h) = ((free.right - free.left) as f32, (free.bottom - free.top) as f32);
+        let (left, top) = (free.left + (w * fx) as i32, free.top + (h * fy) as i32);
+        let full = RECT { left: left - gap, top: top - gap, right: left + (w * fw) as i32 + gap, bottom: top + (h * fh) as i32 + gap };
+        let now = p.win.rect();
+        let filled = (now.left - full.left).abs() < 3 && (now.top - full.top).abs() < 3 && (now.right - full.right).abs() < 3 && (now.bottom - full.bottom).abs() < 3;
+        let to = if filled { p.unzoomed.take().unwrap_or(RECT { left: full.left + 80, top: full.top + 60, right: full.right - 80, bottom: full.bottom - 60 }) } else { p.unzoomed.get_or_insert(now); full };
+        crate::log::line(&format!("panel fill: {name}, {}", if filled { "back to its size".into() } else { format!("to {fw} x {fh} of the free space") }));
+        p.win.view.resize((to.right - to.left) as f32 / s, (to.bottom - to.top) as f32 / s);
+        p.win.move_to(to.left, to.top);
+        p.win.update(&self.g, &self.cx, true);
     }
 
     pub fn close(&mut self, name: &str) {
         if let Some(i) = self.pops.iter().position(|p| p.name == name) {
             let p = self.pops.remove(i);
+            macos::finder::detach(name);
             self.hide_popup(); // its tooltip goes with it
             crate::gfx::drop_backdrops();
             hub::set(&format!("zor-ui.closedAt.{name}"), Some(hub::now_ms().to_string()));
@@ -782,10 +863,15 @@ impl App {
                 match a {
                     Action::Open { name, mon, at, pill } => self.open(&name, mon, at, pill),
                     Action::Close(n) => self.close(&n),
+                    Action::Finder { place, select, new } => self.finder(place, select, new),
+                    Action::Poke(n) => if let Some(p) = self.pops.iter_mut().find(|p| p.name == n) { p.win.view.input(Input::Hover(0), &mut self.cx); p.win.update(&self.g, &self.cx, true); },
+                    Action::Minimize(n) => if let Some(p) = self.pops.iter().find(|p| p.name == n) { crate::log::line(&format!("panel minimize: {n}")); unsafe { let _ = ShowWindow(p.win.hwnd, SW_MINIMIZE); } },
+                    Action::Fill(n, part) => self.fill(&n, part),
                     Action::TogglePin(n) => if let Some(p) = self.pops.iter_mut().find(|p| p.name == n) { p.pinned = !p.pinned; },
                     Action::OnTop(n, on) => if let Some(p) = self.pops.iter().find(|p| p.name == n) { p.win.set_topmost(on); },
                     Action::Menu(items, at) => self.show_menu(items, at),
-                    Action::CloseMenu => { self.menu = None; self.frames(); }
+                    Action::CloseMenu => self.close_menu(),
+                    Action::MacMenu(rows, at, owner) => self.show_mac_menu(rows, at, owner),
                     Action::Command(t) => self.command(&t),
                     Action::Dictate(target, released) => crate::dictation::start(self, target, released),
                     Action::CopyDictation => crate::dictation::copy(self.msg),
@@ -799,6 +885,10 @@ impl App {
 
     fn show_menu(&mut self, items: Vec<menu::Item>, (px, py): (i32, i32)) {
         let (mons, _) = util::monitors();
+        if macos::on(&self.cx.cfg) {
+            self.close_menu(); // a fresh picture of the screen for the glass
+            return self.show_mac_menu(items.into_iter().map(Into::into).collect(), (px, py), (0, px, py));
+        }
         let n = items.len();
         let Some(m) = mons.iter().copied().find(|m| px >= m.left && px < m.right && py >= m.top && py < m.bottom).or(mons.first().copied()) else { return crate::log::line(&format!("menu: not shown, no monitor at {px},{py}")) };
         let mut w = match Win::new(Box::new(Menu::new(items)), "Zor UI / menu", px, py, Z::Top, false) {
@@ -817,6 +907,48 @@ impl App {
         self.frames();
     }
 
+    fn close_menu(&mut self) {
+        self.menu = None;
+        self.mac_back = None;
+        self.cx.ver += 1; // the menu bar unlights its title
+        self.frames();
+    }
+
+    /// Opens a menu of the macOS bar, or replaces the open one. Its top left corner hangs from (`px`, `py`).
+    fn show_mac_menu(&mut self, rows: Vec<macos::menus::Entry>, (px, py): (i32, i32), owner: macos::menus::Owner) {
+        let (mons, _) = util::monitors();
+        // a right-click menu (0) belongs to a point, a bar's menu to that bar's monitor
+        let mine = |m: &&RECT| if owner.0 == 0 { contains(m, POINT { x: px, y: py }) } else { (m.left, m.top) == (owner.1, owner.2) };
+        let Some(m) = mons.iter().find(mine).or(mons.first()).copied() else { return crate::log::line("macos menu: not shown, no display") };
+        let n = rows.len();
+        if self.menu.is_none() || self.mac_back.as_ref().is_none_or(|b| b.0 != m) {
+            self.mac_back = macos::behind(m.left, m.top, (m.right - m.left, m.bottom - m.top)).map(|shot| (m, shot));
+        }
+        let mut view = macos::menus::MacMenu::new(rows, owner);
+        let spot = (owner.0 == 0).then(|| {
+            // a click on the Dock's or the bar's strip opens the menu beside the strip, as macOS does
+            let work = util::work_area(m);
+            let room = if contains(&work, POINT { x: px, y: py }) { m } else { work };
+            view.context_at(&self.g, (px, py), [room.left, room.top, room.right, room.bottom], dpi_scale(m))
+        });
+        let mut w = match Win::new(Box::new(view), "Zor UI / menu", px, py, Z::Top, false) {
+            Ok(w) => w,
+            Err(e) => return crate::log::line(&format!("macos menu: window failed: {e}")),
+        };
+        w.update(&self.g, &self.cx, true);
+        let size = w.size_px();
+        let edge = (macos::SHADOW * w.scale()) as i32;
+        let (x, y) = spot.unwrap_or(((px - edge).min(m.right - size.0 + edge - 4).max(m.left - edge), py.min(m.bottom - size.1 + edge - 4).max(m.top)));
+        w.move_to(x, y);
+        if let Some((_, shot)) = &self.mac_back { w.view.behind(macos::crop(shot, x - m.left, y - m.top, size)); }
+        w.update(&self.g, &self.cx, true);
+        w.show();
+        crate::log::line(&format!("macos menu: item {} opened with {n} rows at {x},{y} ({}x{} px)", owner.0, size.0, size.1));
+        self.menu = Some((w, hub::now_ms()));
+        self.cx.ver += 1;
+        self.frames();
+    }
+
     /// The menu never has focus, so a click anywhere outside it, or Esc, is polled for here.
     fn menu_check(&mut self) {
         let Some((w, t)) = &self.menu else { return };
@@ -825,12 +957,15 @@ impl App {
         let mut p = POINT::default();
         unsafe { let _ = GetCursorPos(&mut p); }
         let r = w.rect();
-        let outside = !(p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom);
+        let outside = if macos::menus::open().is_some() {
+            // its window is wider than its panels, and the menu bar handles its own clicks
+            let s = w.scale();
+            !macos::menus::on_panel((p.x - r.left) as f32 / s, (p.y - r.top) as f32 / s) && !self.bars.iter().any(|b| b.visible() && contains(&b.rect(), p))
+        } else { !contains(&r, p) };
         let (esc, click) = (down(VK_ESCAPE), down(VK_LBUTTON) | down(VK_RBUTTON) | down(VK_MBUTTON)); // read every poll to reset bit 0
         if esc || (hub::now_ms() - t > 200.0 && outside && click) {
             crate::log::line(&format!("menu: closed by {} after {:.0} ms", if esc { "Esc" } else { "a click outside it" }, hub::now_ms() - t));
-            self.menu = None;
-            self.frames();
+            self.close_menu();
         }
     }
 
@@ -858,6 +993,7 @@ impl App {
             match text.strip_prefix("buddy ask ") { Some(said) => assist::ask(&self.cx.cfg, said), None => { pill::open(self); assist::listen_as(&self.cx.cfg, text == "buddy look") } }
             return;
         }
+        if text == "finder new" { self.finder(None, None, true); return; }
         if text == "restart" { glaze::command("wm-reload-config"); restart(); return; }
         if let Some(n) = text.strip_prefix("dock new ").and_then(|n| n.parse().ok()) { return crate::dock::launch_slot(&self.cx, n); }
         if let Some(n) = text.strip_prefix("dock ").and_then(|n| n.parse().ok()) { return crate::dock::activate_slot(&self.cx, n); }
@@ -895,6 +1031,8 @@ impl App {
         let countdown = self.cx.countdown;
         match msg {
             WM_KEYDOWN if wp.0 == 0x1B && !self.pops[pi].win.view.captures_esc() => { self.close(&name); return; }
+            // Space still held from opening it: bit 30 marks a repeat, and only a new press closes it
+            WM_KEYDOWN if wp.0 == 0x20 && lp.0 & (1 << 30) != 0 && name == macos::QUICK => return,
             WM_ACTIVATE if wp.0 & 0xFFFF == 0 => {
                 let p = &self.pops[pi];
                 if !p.pinned && hub::now_ms() - p.armed_at > 500.0 { self.close(&name); return; }
@@ -940,9 +1078,9 @@ impl App {
                 (WM_TIMER, TICK) => self.tick(),
                 (WM_TIMER, GUARD) => {
                     if let Some(front) = tray::guard_standin() { crate::log::line(&format!("tray stand-in window was shown; hid it (window in front: {front:?})")); }
-                    let hide = self.cx.cfg.bool("taskbar.hide");
+                    let hide = self.cx.cfg.bool("taskbar.hide") || dock::replaces_taskbar(&self.cx);
                     tray::sync_taskbar(hide, false);
-                    crate::taskband::keep(self.cx.native("dock") && self.cx.cfg.bool("dock.enabled"));
+                    crate::taskband::keep(dock::enabled(&self.cx));
                     if !hide { if let Some(front) = tray::raise_taskbar() { crate::log::line(&format!("taskbar lost topmost; raised it (window in front: {front:?})")); } }
                 }
                 (WM_TIMER, FRAME) => {
@@ -985,7 +1123,7 @@ impl App {
                     if focus != self.last_focus {
                         if self.menu.is_some() { crate::log::line(&format!("menu: closed, GlazeWM focus moved from {:?} to {:?}", self.last_focus, focus)); }
                         self.last_focus = focus;
-                        self.menu = None;
+                        if self.menu.is_some() { self.close_menu(); }
                         let stale: Vec<String> = self.pops.iter().filter(|p| !p.pinned && hub::now_ms() - p.armed_at > 500.0).map(|p| p.name.clone()).collect();
                         for n in stale { self.close(&n); }
                     }
@@ -998,9 +1136,10 @@ impl App {
         if msg == WM_DISPLAYCHANGE {
             crate::log::line(&format!("display changed: {} bars", self.bars.len()));
             // Bars stay up unless their monitor spots moved: a rebuild is what flickered on each fullscreen switch.
-            self.pops.clear();
+            self.pops.retain(|p| macos::finder::named(&p.name)); // a folder window is the user's, a panel is not
             self.place_bars(false);
             desk::sync(self);
+            dock::sync(self);
             return;
         }
         if let Some((w, _)) = self.menu.as_mut().filter(|m| m.0.hwnd == hwnd) {
@@ -1037,7 +1176,7 @@ impl App {
                 let click = matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN);
                 if click { self.hide_popup(); }
                 if self.wins[i].mouse(msg, wp, lp, &mut self.cx) {
-                    if let Some(k) = self.wins[i].drag_key.clone() { let p = self.wins[i].pos(); desk::save_pos(&mut self.cx, &k, p); }
+                    if let Some(k) = self.wins[i].drag_key.clone() { let p = self.wins[i].pos(); desk::save_pos(&mut self.cx, &k, p); macos::stacks::sync(self); return; }
                 }
                 if !click { self.popup_check(self.bars.len() + i); }
                 if self.wins[i].drag_key.is_some() { guides::refresh(self); }
@@ -1103,7 +1242,7 @@ pub fn quit(glaze: bool) {
 
 /// Starts a new zorui and exits this one (once, however many messages ask).
 #[track_caller]
-fn restart() {
+pub(crate) fn restart() {
     use std::{os::windows::process::CommandExt, sync::atomic::AtomicBool};
     static GOING: AtomicBool = AtomicBool::new(false);
     if GOING.swap(true, Ordering::SeqCst) { return; }
@@ -1139,6 +1278,14 @@ pub fn dpi_scale(r: RECT) -> f32 {
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if (windows::Win32::UI::WindowsAndMessaging::WM_USER..0x8000).contains(&msg) && crate::taskband::is_band(hwnd) { return crate::taskband::on_msg(msg, wp, lp); }
+    if msg == WM_NCHITTEST && buddy::owns_window(hwnd) {
+        // Both windows belong to this thread. Let the bar receive input through the Buddy's sprite.
+        let point = POINT { x: lp.0 as i16 as i32, y: (lp.0 >> 16) as i16 as i32 };
+        let over_island = APP.with(|a| a.try_borrow().ok().is_some_and(|a| {
+            a.as_ref().is_some_and(|app| app.bars.iter().any(|bar| bar.contains_screen_hit(point, bar::ISLAND)))
+        }));
+        if over_island { return LRESULT(HTTRANSPARENT as isize); }
+    }
     if let Some(r) = win::early(hwnd, msg, wp, lp) { return r; }
     if crate::dock::is_shell_msg(msg) { crate::dock::shell_event(wp.0, lp.0); return LRESULT(0); }
     if msg == WM_COPYDATA {
@@ -1154,7 +1301,25 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     if ours(msg) || matches!(msg, WM_DPICHANGED | WM_DISPLAYCHANGE | WM_SYSKEYDOWN | WM_ACTIVATE) {
         // try_borrow: a call made while handling a message (SetWindowPos, DestroyWindow) can re-enter here
         APP.with(|a| if let Ok(mut a) = a.try_borrow_mut() { if let Some(app) = a.as_mut() { app.on(hwnd, msg, wp, lp); } });
+        // a drag out of the Finder runs its own message loop, so it starts with the app free; the button's release went to it
+        if msg == WM_MOUSEMOVE && macos::finder::carry(hwnd) { APP.with(|a| if let Ok(mut a) = a.try_borrow_mut() { if let Some(app) = a.as_mut() { app.on(hwnd, WM_LBUTTONUP, WPARAM(0), LPARAM(-1)); } }); }
         if ours(msg) { return LRESULT(0); }
+    }
+    // the Dock and Alt+Tab close a Finder window this way
+    if msg == WM_CLOSE && macos::finder::is_window(hwnd.0 as isize) {
+        let h = hwnd.0 as isize;
+        post(Box::new(move |cx| if let Some(n) = macos::finder::name_of(h) { cx.actions.push(Action::Close(n)); }));
+        return LRESULT(0);
+    }
+    // Alt+F4 on any other panel: Windows would destroy it while the app still counts it as open
+    if msg == WM_CLOSE {
+        let closed = APP.with(|a| a.try_borrow_mut().ok().and_then(|mut a| {
+            let app = a.as_mut()?;
+            let name = app.pops.iter().find(|p| p.win.hwnd == hwnd)?.name.clone();
+            app.close(&name);
+            Some(())
+        }));
+        if closed.is_some() { return LRESULT(0); }
     }
     DefWindowProcW(hwnd, msg, wp, lp)
 }

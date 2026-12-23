@@ -43,6 +43,7 @@ mod claude_usage;
 mod commands;
 mod lastgame;
 mod log;
+mod macos;
 mod messaging;
 mod lyrics;
 mod media;

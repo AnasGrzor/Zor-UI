@@ -25,9 +25,14 @@ pub fn panel(c: &mut Canvas, cx: &Ctx, r: R, radius: f32) {
     let key = [c.w as u32, c.h as u32, (c.scale * 100.0) as u32, (radius * 100.0) as u32, r.x as u32, r.y as u32, r.w as u32, r.h as u32, outline, fill];
     c.backdrop(&key, |c| {
         c.shadow(tk::SHADOW_DY, tk::SHADOW_BLUR, tk::SHADOW_A, |c, col| if let Some(col) = col { c.rect(r, radius, col) });
-        c.rect(r, radius, outline);
-        c.rect(R::new(r.x + 1.0, r.y + 1.0, r.w - 2.0, r.h - 2.0), radius - 1.0, fill);
+        panel_surface(c, cx, r, radius);
     });
+}
+
+/// The panel material alone, for embedding on a canvas that already has content.
+pub fn panel_surface(c: &mut Canvas, cx: &Ctx, r: R, radius: f32) {
+    c.rect(r, radius, alpha(cx.theme.c("outlineVariant"), tk::PANEL_EDGE_A));
+    c.rect(R::new(r.x + 1.0, r.y + 1.0, r.w - 2.0, r.h - 2.0), (radius - 1.0).max(0.0), layer0(cx));
 }
 
 /// `primary` pushed toward a brighter, more saturated accent (`tk::ACCENT_*`). Greys stay grey and the hue is kept.
@@ -443,7 +448,11 @@ impl TextBox {
     /// `r` is the text area; a single line is centred vertically and scrolls sideways to keep the caret in view.
     pub fn draw(&mut self, c: &mut Canvas, cx: &Ctx, r: R, f: Font, placeholder: &str, focus: bool) {
         let t = &cx.theme;
-        let (fg, muted) = (t.c("onSurface"), alpha(t.c("onSurfaceVariant"), 0.8));
+        self.draw_in(c, [t.c("onSurface"), alpha(t.c("onSurfaceVariant"), 0.8), t.c("primary")], r, f, placeholder, focus);
+    }
+
+    /// `draw` in given colors: the text, the placeholder, and the caret and selection.
+    pub fn draw_in(&mut self, c: &mut Canvas, [fg, muted, accent]: [Color; 3], r: R, f: Font, placeholder: &str, focus: bool) {
         let wrap = self.multiline;
         if let Some((x, y)) = self.pending.take() {
             self.caret = self.at(c, f, r, wrap, x, y);
@@ -465,7 +474,7 @@ impl TextBox {
                     // one box per line the selection crosses: the first and last lines stop at the ends
                     let (x1, y1, h1) = c.g.caret(&self.text, f, r.w, wrap, s);
                     let (x2, y2, _) = c.g.caret(&self.text, f, r.w, wrap, e);
-                    let col = alpha(t.c("primary"), 0.3);
+                    let col = alpha(accent, 0.3);
                     if wrap {
                         let mut y = y1;
                         while y < y2 + h1 * 0.5 {
@@ -483,7 +492,7 @@ impl TextBox {
             }
             if focus && blink() {
                 let y = if wrap { r.y + cyp } else { r.y + (r.h - ch) / 2.0 };
-                c.rect(R::new(r.x + cxp - off, y, 1.5, ch), 0.75, t.c("primary"));
+                c.rect(R::new(r.x + cxp - off, y, 1.5, ch), 0.75, accent);
             }
         });
         c.selectable = selectable;

@@ -17,6 +17,8 @@ const LH: f32 = 1.252;
 const BAR_H: f32 = 56.0;
 const BAR_W: f32 = 68.0; // a bar on the left or right edge
 const GH: f32 = 34.0; // .group height
+// Windows passes mouse input through alpha-zero pixels in a layered window.
+const ISLAND_MOUSE_FILL: Color = 0x0100_0000;
 
 /// Which monitor edge the bar sits on (config "bar.position").
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -27,9 +29,20 @@ impl Edge {
     pub fn vertical(self) -> bool { matches!(self, Edge::Left | Edge::Right) }
     /// How much of the monitor the bar takes, in CSS px.
     pub fn thick(self) -> f32 { if self.vertical() { BAR_W } else { BAR_H } }
+    pub fn thickness(self, cx: &Ctx) -> f32 {
+        if crate::macos::on(&cx.cfg) { crate::macos::menubar::height(&cx.cfg) } else { self.thick() }
+    }
     pub fn abe(self) -> u32 {
         use windows::Win32::UI::Shell::{ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP};
         match self { Edge::Top => ABE_TOP, Edge::Bottom => ABE_BOTTOM, Edge::Left => ABE_LEFT, Edge::Right => ABE_RIGHT }
+    }
+}
+
+pub(crate) fn visible(cfg: &crate::conf::Config) -> bool {
+    match cfg.str("bar.visibility") {
+        "on" => true,
+        "off" => false,
+        _ => !crate::macos::on(cfg) || crate::desk::coastal::on(cfg, "menuBar"),
     }
 }
 
@@ -69,7 +82,7 @@ pub fn anchor(edge: Edge, bar: (i32, i32), r: R, s: f32) -> (i32, i32) {
 }
 
 // Clickable spots (hit ids). Lists (workspaces, tray, ...) add the item index.
-pub const LAUNCHER: u32 = 1; const WINDOW: u32 = 2; pub const RES: u32 = 3; const MEDIA: u32 = 4; const ISLAND: u32 = 5;
+pub const LAUNCHER: u32 = 1; const WINDOW: u32 = 2; pub const RES: u32 = 3; const MEDIA: u32 = 4; pub(crate) const ISLAND: u32 = 5;
 pub const CLAUDE: u32 = 19; pub const CLOCK: u32 = 7; const TIMER: u32 = 8; const REC: u32 = 9; pub const WEATHER: u32 = 11; pub const NET: u32 = 13; pub const SYS: u32 = 15;
 const WS: u32 = 0x100; const UTIL: u32 = 0x200; const WMC: u32 = 0x300; const TRAY: u32 = 0x400; const BADGE: u32 = 0x500; const CTL: u32 = 0x600;
 /// The chevron that opens the tray flyout; the last id of the tray range, past any icon index.
@@ -173,21 +186,12 @@ pub const POPUPS: [u32; 6] = [CLOCK, RES, WEATHER, NET, SYS, CLAUDE];
 
 /// barLayout() in lib/barlayout.js: [(id, side)] in order, unknown ids dropped, missing ones added.
 pub fn layout(cfg: &crate::conf::Config) -> Vec<(String, String)> {
-    const MODULES: [(&str, &str); 14] = [("launcher", "left"), ("window", "left"), ("resources", "center"), ("media", "center"), ("island", "center"),
-        ("workspaces", "center"), ("clock", "center"), ("utils", "center"), ("weather", "center"), ("claude", "hidden"), ("wm", "right"), ("netspeed", "hidden"), ("tray", "right"), ("system", "right")];
-    let sides = ["left", "center", "right", "hidden"];
-    let mut list: Vec<(String, String)> = vec![];
-    for m in cfg.get("bar.modules").as_array().into_iter().flatten() {
-        let (Some(id), Some(side)) = (m[0].as_str(), m[1].as_str()) else { continue };
-        if MODULES.iter().any(|k| k.0 == id) && sides.contains(&side) && !list.iter().any(|x| x.0 == id) { list.push((id.into(), side.into())); }
-    }
-    for (id, side) in MODULES {
-        if !list.iter().any(|x| x.0 == id) {
-            let side = if id == "netspeed" && cfg.bool("showNetSpeed") { "right" } else { side };
-            list.push((id.into(), side.into()));
-        }
-    }
-    list
+    crate::settings::layout::bar_layout(cfg.get("bar.modules"), cfg.bool("showNetSpeed"))
+}
+
+pub(crate) fn island_side(cfg: &crate::conf::Config) -> Option<String> {
+    if !cfg.bool("island.visible") || crate::macos::on(cfg) { return None; }
+    layout(cfg).into_iter().find(|(id, side)| id == "island" && side != "hidden").map(|(_, side)| side)
 }
 
 /// prettyApp() in core.js.
@@ -195,7 +199,7 @@ pub fn pretty_app(name: &str) -> String {
     let n = name.strip_suffix(".exe").or_else(|| name.strip_suffix(".EXE")).unwrap_or(name);
     match n {
         "msedge" => "Microsoft Edge".into(), "explorer" => "File Explorer".into(), "WindowsTerminal" => "Terminal".into(),
-        "Code" => "Visual Studio Code".into(), "chrome" => "Google Chrome".into(), "firefox" => "Firefox".into(), "ApplicationFrameHost" => "App".into(),
+        "Code" => "Visual Studio Code".into(), "chrome" => "Google Chrome".into(), "firefox" => "Firefox".into(), "vlc" => "VLC".into(), "ApplicationFrameHost" => "App".into(),
         _ => { let mut c = n.chars(); c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default() }
     }
 }
@@ -601,7 +605,7 @@ fn pill_w(g: &Gfx, p: &Pill) -> f32 {
 
 impl Bar {
     /// timerChip() in bar.js: (done, icon, text); None when no timer runs.
-    fn timer_chip(cx: &Ctx) -> Option<(bool, &'static str, String)> {
+    pub(crate) fn timer_chip(cx: &Ctx) -> Option<(bool, &'static str, String)> {
         if cx.cfg.get("island.panel.timer").as_bool() != Some(false) {
             if let Some(countdown) = cx.countdown.chip(Instant::now()) { return Some(countdown); }
         }
@@ -638,11 +642,11 @@ impl Bar {
     }
 
     /// The island's content and its state colours (renderIsland in bar.js).
-    fn island(&mut self, c: &mut Canvas, cx: &Ctx, on_bar: &dyn Fn(&str) -> bool) -> Option<Pill> {
+    fn island(&mut self, c: &mut Canvas, cx: &Ctx, on_bar: &dyn Fn(&str) -> bool, sample: Option<&'static str>) -> Option<Pill> {
         let t = &cx.theme;
         let num = |k: &str, d: f64| cx.cfg.get(&format!("island.{k}")).as_f64().unwrap_or(d) as f32;
         let flag = |k: &str| cx.cfg.get(&format!("island.{k}")).as_bool() != Some(false);
-        let list = Self::island_list(cx);
+        let list = sample.map_or_else(|| Self::island_list(cx), |state| vec![(state, false)]);
         let win = list.iter().find(|p| p.1).copied();
         let main = win.or_else(|| list.iter().find(|p| p.0 == self.di_focus).copied()).or_else(|| list.first().copied());
         let state = main.map_or("idle", |m| m.0);
@@ -651,9 +655,17 @@ impl Bar {
             if !self.di_track.is_empty() && !key.is_empty() { self.di_track_until = hub::now_ms() + num("trackSeconds", 3.0) as f64 * 1000.0; }
             self.di_track = key;
         }
-        let (text_w, wide_w) = (num("textWidth", 170.0), num("wideWidth", 280.0));
+        let (text_w, wide_w) = (num("textWidth", 170.0).clamp(80.0, 400.0), num("wideWidth", 280.0).clamp(160.0, 600.0));
+        let animate = cx.motion && flag("animate");
+        if !animate { self.di_fade = None; }
         let mut fg = t.c("onSurface");
         let mut bg = None;
+        if matches!(state, "idle" | "media") {
+            if let Some(tint) = crate::conf::parse_hex(cx.cfg.str("island.tint")) {
+                bg = Some(tint);
+                fg = island_ink(tint);
+            }
+        }
         let mut els = vec![];
         self.pulsing = state == "recording";
         match state {
@@ -734,11 +746,18 @@ impl Bar {
             "media" => {
                 let m = cx.media.clone()?;
                 let wide = (flag("controls") && self.di_hover) || hub::now_ms() < self.di_track_until;
+                let show_title = match cx.cfg.str("island.mediaTitle") {
+                    "always" => true,
+                    "expanded" => wide,
+                    _ => true,
+                };
                 let art = if flag("art") { self.art(c.g, cx, (20.0 * c.scale).round() as u32) } else { None };
                 els.push(El::Ring { size: 28.0, value: if flag("progress") { m.progress() } else { 0.0 }, icon: "music_note", isize: 14.0, fill: true, color: fg, art });
-                let title = if wide && !m.artist.is_empty() { format!("{} • {}", m.title, m.artist) } else { m.title.clone() };
-                let since = scroll_since(&mut self.di_scroll, &title);
-                els.push(El::Scroll(title, txt(13.0, 400), fg, if wide { wide_w } else { text_w }, since));
+                if show_title {
+                    let title = if wide && !m.artist.is_empty() { format!("{} • {}", m.title, m.artist) } else { m.title.clone() };
+                    let since = scroll_since(&mut self.di_scroll, &title);
+                    els.push(El::Scroll(title, txt(13.0, 400), fg, if wide { wide_w } else { text_w }, since));
+                }
                 if !wide && flag("eq") && m.playing { els.push(El::Eq(cx.cfg.viz_color("island.eqColor").unwrap_or_else(|| t.c("primary")), m.playing)); self.eq = m.playing; }
                 if wide && flag("controls") {
                     els.push(btn(CTL, 26.0, "skip_previous", 18.0, true, fg));
@@ -758,7 +777,7 @@ impl Bar {
                     "none" => {}
                     _ => { els.push(El::Ico("waving_hand", 18.0, false, fg)); els.push(El::Txt(crate::desk::greeting(st.wHour).into(), txt(13.0, 400), fg, 200.0)); }
                 }
-                if flag("status") {
+                if flag("status") && pick != "none" {
                     let a = cx.audio.as_ref();
                     for (on, i) in [(a.and_then(|a| a.mic_muted) == Some(true), "mic_off"), (a.is_some_and(|a| a.muted), "volume_off"), (cx.net.is_none(), "wifi_off")] {
                         if on { els.push(El::Ico(i, 16.0, false, t.c("onSurfaceVariant"))); }
@@ -767,7 +786,7 @@ impl Bar {
             }
         }
         // an app holds the mic (icon: red muted, green speaking, else orange) or camera (green); stays while it does
-        if flag("privacy") {
+        if sample.is_none() && flag("privacy") {
             if cx.privacy.mic.is_some() {
                 let (icon, col) = privacy::mic_look(cx.audio.is_some_and(|a| a.mic_muted == Some(true)), media::mic_speaking());
                 els.push(El::Ico(icon, 16.0, true, col));
@@ -787,7 +806,7 @@ impl Bar {
         // a new activity: the colour blends from the old one and the content fades in
         let now = Instant::now();
         if self.di_state != state {
-            if !self.di_state.is_empty() && cx.motion { self.di_fade = Some((now, self.di_bg)); }
+            if !self.di_state.is_empty() && animate { self.di_fade = Some((now, self.di_bg)); }
             self.di_state = state;
         }
         self.di_bg = bg;
@@ -815,7 +834,7 @@ impl Bar {
             let width = *self.drop_width.get_or_insert_with(|| self.island.value().max(wide_w).max(natural));
             width.min(self.island_cap.unwrap_or(width))
         } else { self.drop_width = None; natural };
-        p.fixed = Some(self.island_width(target, now, cx.motion));
+        p.fixed = Some(self.island_width(target, now, animate));
         Some(p)
     }
 
@@ -831,7 +850,8 @@ impl Bar {
         let t = &cx.theme;
         let v = fit.is_some();
         let (fg, muted) = (t.c("onSurface"), t.c("onSurfaceVariant"));
-        let lay = layout(&cx.cfg);
+        let lay: Vec<_> = layout(&cx.cfg).into_iter()
+            .filter(|(id, _)| id != "island" || cx.cfg.bool("island.visible")).collect();
         let on_bar = |id: &str| lay.iter().any(|m| m.0 == id && m.1 != "hidden");
         let island_on = on_bar("island");
         let island_has = |k: &str| island_on && cx.cfg.get(&format!("island.{k}")).as_bool() != Some(false);
@@ -873,7 +893,7 @@ impl Bar {
                     // the visualizer follows system audio, so it shows with or without a media session
                     if !island_on { out.extend(self.viz_pill(cx)); }
                 }
-                "island" => { let ob = &on_bar; out.extend(self.island(c, cx, ob)); out.extend(self.viz_pill(cx)); }
+                "island" => { let ob = &on_bar; out.extend(self.island(c, cx, ob, None)); out.extend(self.viz_pill(cx)); }
                 "workspaces" => {
                     let mon = self.monitor(cx);
                     let shown = mon.and_then(|m| m.workspaces.iter().find(|w| w.displayed)).map(|w| w.name.clone());
@@ -892,14 +912,17 @@ impl Bar {
                             let col = if active { t.c("onPrimary") } else if occ { fg } else { t.c("outline") };
                             El::Txt(label, txt(12.0, if active { 600 } else { 400 }), col, 26.0)
                         } else if occ { El::Dot(8.0, muted) } else { El::Dot(5.0, alpha(t.c("outline"), 0.55)) };
-                        els.push(El::Btn { id: WS + idx, w: ws_w(active, v), h: tk::WS_W, label: Box::new(inner), bg: active.then(|| crate::ui::accent(cx)), round: tk::WS_W / 2.0 });
+                        let (w, h) = (ws_w(active, v), tk::WS_W);
+                        els.push(El::Btn { id: WS + idx, w, h, label: Box::new(inner), bg: active.then(|| crate::ui::accent(cx)), round: h / 2.0 });
                     }
                     out.push(group(WS, els, (4.0, 4.0), 0.0));
                 }
                 "clock" => {
                     let now = util::now();
-                    let text = if v { util::clock(now.wHour, now.wMinute, cx.cfg.get("use24h").as_bool() != Some(false)) } else { sys::luxon(cx.cfg.str("clockFormat"), &now) };
-                    out.push(group(CLOCK, vec![El::Txt(text, txt(13.5, 400), fg, 400.0)], (crate::tokens::CLOCK_PAD, crate::tokens::CLOCK_PAD), crate::tokens::BAR_GROUP_GAP));
+                    let time = || util::clock(now.wHour, now.wMinute, cx.cfg.get("use24h").as_bool() != Some(false));
+                    let text = if v { time() } else { sys::luxon(cx.cfg.str("clockFormat"), &now) };
+                    let pad = (crate::tokens::CLOCK_PAD, crate::tokens::CLOCK_PAD);
+                    out.push(group(CLOCK, vec![El::Txt(text, txt(13.5, 400), fg, 400.0)], pad, crate::tokens::BAR_GROUP_GAP));
                     if !island_has("timer") {
                         if let Some((done, icon, text)) = Self::timer_chip(cx) {
                             let f = if done { t.c("onPrimary") } else { fg };
@@ -1047,9 +1070,6 @@ fn islands_fill(p: &Pill, layer0: Color) -> Color {
     if p.id == ISLAND { p.bg.unwrap_or(layer0) } else { layer0 }
 }
 
-/// Fill, border and shadow of one group for the bar style (bar.html's #bar.<style> / .g-<groups> rules).
-fn group_look(cx: &Ctx, p: &Pill) -> (Option<Color>, Option<Color>, bool) { group_look_for(cx, p, cx.cfg.str("bar.style"), cx.cfg.str("bar.groups")) }
-
 /// `group_look` for a given style and group setting (the Settings preview passes the values being edited).
 fn group_look_for(cx: &Ctx, p: &Pill, style: &str, groups: &str) -> (Option<Color>, Option<Color>, bool) {
     let t = &cx.theme;
@@ -1065,13 +1085,85 @@ fn group_look_for(cx: &Ctx, p: &Pill, style: &str, groups: &str) -> (Option<Colo
     }
 }
 
+fn island_ink(c: Color) -> Color {
+    let linear = |shift: u32| {
+        let channel = ((c >> shift) & 255) as f32 / 255.0;
+        if channel <= 0.04045 { channel / 12.92 } else { ((channel + 0.055) / 1.055).powf(2.4) }
+    };
+    let light = 0.2126 * linear(16) + 0.7152 * linear(8) + 0.0722 * linear(0);
+    if light > 0.179 { 0xFF000000 } else { 0xFFFFFFFF }
+}
+
+fn group_surface(cx: &Ctx, p: &Pill, style: &str, groups: &str) -> (Option<Color>, Option<Color>, bool) {
+    let (fill, border, shadow) = group_look_for(cx, p, style, groups);
+    if p.id != ISLAND { return (fill, border, shadow); }
+    let opacity = cx.cfg.get("island.opacity").as_f64().unwrap_or(1.0).clamp(0.0, 1.0) as f32;
+    let fill = fill.or_else(|| p.bg.filter(|_| crate::conf::parse_hex(cx.cfg.str("island.tint")).is_some()));
+    let border = border.filter(|_| cx.cfg.bool("island.outline"));
+    (fill.filter(|_| opacity > 0.0).map(|col| alpha(col, opacity)),
+        border.filter(|_| opacity > 0.0).map(|col| alpha(col, opacity)), shadow && opacity > 0.0)
+}
+
+fn group_radius(cfg: &crate::conf::Config, p: &Pill, r: R) -> f32 {
+    let max = r.w.min(r.h) / 2.0;
+    if p.id != ISLAND { return max; }
+    match cfg.str("island.shape") { "soft" => max.min(8.0), "square" => max.min(2.0), _ => max }
+}
+
+fn paint_group_surface(c: &mut Canvas, r: R, radius: f32, fill: Option<Color>, border: Option<Color>, hit: bool) {
+    if hit && fill.is_none() { c.rect(r, 0.0, ISLAND_MOUSE_FILL); }
+    if let Some(b) = border { c.rect(r, radius, b); }
+    if let Some(f) = fill {
+        let inner = if border.is_some() { R::new(r.x + 1.0, r.y + 1.0, r.w - 2.0, r.h - 2.0) } else { r };
+        c.rect(inner, (radius - 1.0).max(0.0), f);
+    }
+}
+
+pub fn island_sample_media() -> crate::media::Media {
+    static ART: std::sync::OnceLock<std::sync::Arc<Vec<u8>>> = std::sync::OnceLock::new();
+    let art = ART.get_or_init(|| std::sync::Arc::new(include_bytes!("../assets/zorui.png").to_vec()));
+    crate::media::Media { id: "sample".into(), title: "Midnight on the Coast".into(), artist: "Harbor Lights".into(), album: String::new(),
+        playing: true, can_prev: true, can_next: true, current: true, duration: 220.0, position: 92.0,
+        at: crate::hub::now_ms(), snap: (92.0, 0.0), art: Some(art.clone()) }
+}
+
+/// Draw the actual capsule using a sample activity, without registering any real bar actions.
+pub fn island_preview(c: &mut Canvas, cx: &Ctx, area: R, sample: &'static str, hover: bool) {
+    let edge = cx.bar_edge();
+    let mut bar = Bar::new((0, 0, area.w as i32, area.h as i32), edge, (0, 0));
+    bar.di_hover = hover;
+    bar.island_cap = Some((area.w - 24.0).max(0.0));
+    let Some(p) = bar.island(c, cx, &|id| id == "clock", Some(sample)) else { return };
+    let w = pill_w(c.g, &p).min(area.w - 24.0);
+    let x = match island_side(&cx.cfg).as_deref().unwrap_or("center") {
+        "left" => area.x + 12.0,
+        "right" => area.x + area.w - w - 12.0,
+        _ => area.x + (area.w - w) / 2.0,
+    };
+    let r = R::new(x, area.y + (area.h - GH) / 2.0, w, GH);
+    let style = cx.cfg.str("bar.style");
+    let groups = cx.cfg.str("bar.groups");
+    let (fill, border, _) = group_surface(cx, &p, style, groups);
+    let radius = group_radius(&cx.cfg, &p, r);
+    paint_group_surface(c, r, radius, fill, border, false);
+    let hits = c.hits.len();
+    c.clip_round(r, radius, |c| {
+        let mut x = r.x + p.pad.0;
+        for el in &p.els {
+            draw_el(c, cx, el, x, r.y + r.h / 2.0, 0);
+            x += el_w(c.g, el) + p.gap;
+        }
+    });
+    c.hits.truncate(hits);
+}
+
 impl View for Bar {
     fn accepts_files(&self) -> bool { true }
     fn file_regions(&self, hits: &[(R, u32)], _: f32, _: f32) -> Vec<R> {
         hits.iter().filter(|(_, id)| *id == ISLAND || (BADGE..CTL + CTL_N).contains(id)).map(|(r, _)| *r).collect()
     }
-    fn size(&self, _g: &Gfx, _cx: &Ctx, scale: f32) -> (f32, f32) {
-        if self.edge.vertical() { (BAR_W, self.mon.3 as f32 / scale) } else { (self.mon.2 as f32 / scale, BAR_H) }
+    fn size(&self, _g: &Gfx, cx: &Ctx, scale: f32) -> (f32, f32) {
+        if self.edge.vertical() { (BAR_W, self.mon.3 as f32 / scale) } else { (self.mon.2 as f32 / scale, self.edge.thickness(cx)) }
     }
 
     fn key(&self, cx: &Ctx) -> String {
@@ -1097,11 +1189,13 @@ impl View for Bar {
         self.viz_loud = false; // viz_pill() turns it back on
         let t = &cx.theme;
         let style = cx.cfg.str("bar.style");
+        let groups = cx.cfg.str("bar.groups");
+        let look = |p: &Pill| group_surface(cx, p, style, groups);
         let layer0 = crate::ui::layer0(cx);
         let flat = style == "flat";
         let (v, edge) = (self.edge.vertical(), self.edge);
         let (bx, by, bw, bh) = match (flat, v) {
-            (true, false) => (0.0, 0.0, c.w, BAR_H),
+            (true, false) => (0.0, 0.0, c.w, self.edge.thickness(cx)),
             (true, true) => (0.0, 0.0, c.w, c.h),
             (false, false) => (6.0, 6.0, c.w - 12.0, 44.0),
             (false, true) => (6.0, 6.0, c.w - 12.0, c.h - 12.0),
@@ -1175,16 +1269,18 @@ impl View for Bar {
         // checked after layout, since compact() and fit_column() can narrow a text until it scrolls
         self.scrolling = sides.iter().flatten().flat_map(|p| &p.els).any(|e| matches!(e, El::Scroll(s, f, _, m, _) if c.g.measure(s, *f).0 > *m));
         // one shadow pass for every group (islands style)
-        let shadowed: Vec<R> = placed.iter().filter(|(si, pi, _)| group_look(cx, &sides[*si][*pi]).2).map(|p| p.2).collect();
-        if !shadowed.is_empty() { c.shadow(2.0, 8.0, 0.25, |c, col| if let Some(col) = col { for r in &shadowed { c.rect(*r, r.h.min(r.w) / 2.0, col); } }); }
+        let shadowed: Vec<_> = placed.iter().filter_map(|(si, pi, r)| {
+            let p = &sides[*si][*pi];
+            look(p).2.then(|| (*r, group_radius(&cx.cfg, p, *r)))
+        }).collect();
+        if !shadowed.is_empty() { c.shadow(2.0, 8.0, 0.25, |c, col| if let Some(col) = col { for (r, rad) in &shadowed { c.rect(*r, *rad, col); } }); }
         self.pills.clear();
         for (si, pi, r) in placed {
             let p = &sides[si][pi];
-            let (fill, border, _) = group_look(cx, p);
-            let rad = r.h.min(r.w) / 2.0;
-            if let Some(b) = border { c.rect(r, rad, b); }
-            if let Some(f) = fill { c.rect(if border.is_some() { R::new(r.x + 1.0, r.y + 1.0, r.w - 2.0, r.h - 2.0) } else { r }, rad - 1.0, f); }
-            let hovers_group = p.hover || matches!(cx.cfg.str("bar.groups"), "outlined" | "none") && p.kind == Kind::Group;
+            let (fill, border, _) = look(p);
+            let rad = group_radius(&cx.cfg, p, r);
+            paint_group_surface(c, r, rad, fill, border, p.id == ISLAND);
+            let hovers_group = p.hover || matches!(groups, "outlined" | "none") && p.kind == Kind::Group;
             let over = c.hit(r, p.id) && hover == p.id;
             if over && hovers_group { c.rect(r, rad, alpha(t.c("onSurface"), 0.08)); }
             self.pills.push((p.id, r));
@@ -1551,7 +1647,7 @@ mod tests {
         let mut bar = Bar::new((0, 0, 1920, 1080), Edge::Top, (0, 0));
         for playing in [true, false] {
             cx.media = Some(crate::media::Media { playing, title: "t".into(), current: true, ..Default::default() });
-            let p = bar.island(&mut c, &cx, &|_| true).expect("island with media");
+            let p = bar.island(&mut c, &cx, &|_| true, None).expect("island with media");
             assert_eq!(p.els.iter().any(|e| matches!(e, El::Eq(..))), playing, "playing {playing}");
         }
     }
@@ -1623,6 +1719,91 @@ mod tests {
         assert_eq!(islands_fill(&pill(ISLAND, Some(state)), plain), state);
         assert_eq!(islands_fill(&pill(ISLAND, None), plain), plain);
         assert_eq!(islands_fill(&pill(MEDIA, Some(state)), plain), plain);
+    }
+
+    #[test]
+    fn clear_island_keeps_the_pointer_over_its_padding_during_media_expansion() {
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
+        let g = Gfx::new(&crate::conf::pack_dir().join(r"assets\fonts"), &std::env::temp_dir()).unwrap();
+        let mut cx = Ctx::new(false);
+        cx.cfg = crate::conf::Config::parse(r#"{"bar":{"style":"clear"},"island":{"controls":true}}"#);
+        cx.motion = false;
+        cx.media = Some(media::Media {
+            id: String::new(), title: "Sample song".into(), artist: "Sample artist".into(), album: String::new(),
+            playing: false, can_prev: true, can_next: true, current: true, duration: 120.0,
+            position: 0.0, at: 0.0, snap: (0.0, 0.0), art: None,
+        });
+        let (w, h) = (1920, BAR_H as u32);
+        let mut bar = Bar::new((0, 0, w as i32, 1080), Edge::Top, (0, 0));
+        let paint = |bar: &mut Bar, cx: &Ctx| {
+            let mut pixels = vec![0; (w * h * 4) as usize];
+            let mut c = Canvas::new(&g, &mut pixels, w, h, 1.0, bar.hover).unwrap();
+            bar.paint(&mut c, cx);
+            let island = c.hits.iter().find(|(_, id)| *id == ISLAND).unwrap().0;
+            let controls = c.hits.iter().filter(|(_, id)| (CTL..CTL + CTL_N).contains(id)).count();
+            (pixels, island, controls)
+        };
+        let (before, collapsed, controls) = paint(&mut bar, &cx);
+        assert_eq!(controls, 0);
+        let x = (collapsed.x + collapsed.w / 2.0) as u32;
+        let y = collapsed.y.ceil() as u32 + 1;
+        let alpha_at = |pixels: &[u8], x, y| pixels[((y * w + x) * 4 + 3) as usize];
+        assert_ne!(alpha_at(&before, x, y), 0, "Windows must receive input over the Island's blank padding");
+        assert_eq!(alpha_at(&before, x, 0), 0, "the rest of the clear bar stays transparent");
+
+        bar.input(Input::Hover(ISLAND), &mut cx);
+        let (after, expanded, controls) = paint(&mut bar, &cx);
+        assert!(expanded.w > collapsed.w && expanded.contains(x as f32, y as f32));
+        assert_eq!(controls, CTL_N as usize);
+        assert_ne!(alpha_at(&after, x, y), 0, "expanding must not turn this stationary pointer position click-through");
+    }
+
+    #[test]
+    fn bar_modules_place_the_island_and_the_macos_bar_has_none() {
+        let mut cfg = crate::conf::Config::parse(r#"{"desktop":{"coastalOptions":{"barStyle":"coastal"}},"bar":{"modules":[["island","left"],["clock","hidden"],["resources","right"],["netspeed","center"]]}}"#);
+        let first_four = layout(&cfg)[..4].to_vec();
+        assert_eq!(first_four.iter().map(|(id, side)| (id.as_str(), side.as_str())).collect::<Vec<_>>(),
+            [("island", "left"), ("clock", "hidden"), ("resources", "right"), ("netspeed", "center")]);
+        assert_eq!(island_side(&cfg), None, "macOS has no island");
+        cfg.0["desktop"]["coastal"] = serde_json::json!(true);
+        cfg.0["desktop"]["coastalOptions"]["barStyle"] = serde_json::json!("standard");
+        assert_eq!(island_side(&cfg).as_deref(), Some("left"));
+        cfg.0["island"]["visible"] = serde_json::json!(false);
+        assert_eq!(island_side(&cfg), None);
+    }
+
+    #[test]
+    fn macos_bar_height_and_visibility_follow_the_profile() {
+        let mut cx = Ctx::new(false);
+        cx.cfg = crate::conf::Config::parse(r#"{"desktop":{"coastal":true,"coastalOptions":{"barHeight":44,"menuBar":false}}}"#);
+        assert_eq!(Edge::Top.thickness(&cx), 44.0);
+        assert!(!cx.native("bar"));
+    }
+
+    #[test]
+    fn island_applies_capsule_and_content_preferences() {
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
+        let g = Gfx::new(&crate::conf::pack_dir().join(r"assets\fonts"), &std::env::temp_dir()).unwrap();
+        let mut cx = Ctx::new(false);
+        cx.motion = false;
+        cx.cfg = crate::conf::Config::parse(r##"{"bar":{"modules":[["island","right"]]},"island":{"shape":"square","opacity":0.5,"outline":false,"tint":"#FFC000","idle":"date","mediaTitle":"always"}}"##);
+        cx.media = Some(island_sample_media());
+        let mut pixels = vec![0; 780 * 32 * 4];
+        let mut c = Canvas::new(&g, &mut pixels, 780, 32, 1.0, 0).unwrap();
+        let mut bar = Bar::new((0, 0, 780, 1080), Edge::Top, (0, 0));
+        let idle = bar.island(&mut c, &cx, &|_| true, Some("idle")).unwrap();
+        assert!(matches!(&idle.els[0], El::Ico("calendar_today", _, _, 0xFF000000)));
+        assert_eq!(group_surface(&cx, &idle, "flat", "none"), (Some(0x80FFC000), None, false));
+        assert_eq!(group_radius(&cx.cfg, &idle, R::new(0.0, 0.0, 64.0, 28.0)), 2.0);
+        let media = bar.island(&mut c, &cx, &|_| true, Some("media")).unwrap();
+        assert!(media.els.iter().any(|e| matches!(e, El::Scroll(title, ..) if title == "Midnight on the Coast")));
+        assert!(media.els.iter().any(|e| matches!(e, El::Ring { value, art: Some(_), .. } if *value > 0.0)));
+        bar.paint(&mut c, &cx);
+        assert!(bar.pills.iter().any(|(id, r)| *id == ISLAND && r.x > 390.0));
+        cx.cfg.0["island"]["idle"] = "none".into();
+        assert!(bar.island(&mut c, &cx, &|_| true, Some("idle")).is_none());
     }
 
     #[test]

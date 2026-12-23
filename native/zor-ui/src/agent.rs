@@ -526,8 +526,17 @@ pub fn parse_step(reply: &str) -> Step {
 /// Plays music: an installed app or game with that name starts first ("play valorant"), else the song plays in whatever is live
 /// (`playsong::play_song`: Spotify app, Spotify Web tab, YouTube tab, new YouTube tab) and is checked.
 pub fn play(cfg: &Config, query: &str, service: &str) -> Result<String, String> {
-    if !assist::allowed(cfg, "open") { return Err("Opening apps is turned off in Settings.".into()); }
-    if service.trim().is_empty() { if let Some(r) = assist::launch_named(cfg, assist::app_name_of(query)) { return r; } }
+    if !assist::allowed(cfg, "open") {
+        crate::log::line(&format!("play: skipped query {query:?} with service {service:?}; opening apps is turned off in Settings"));
+        return Err("Opening apps is turned off in Settings.".into());
+    }
+    if service.trim().is_empty() {
+        let start = Instant::now();
+        if let Some(r) = assist::launch_named(cfg, assist::app_name_of(query)) {
+            crate::log::line(&format!("play: query {query:?} matched an installed app; app lookup and launch took {} ms: {r:?}", start.elapsed().as_millis()));
+            return r;
+        }
+    }
     let r = crate::playsong::play_song(query, service);
     crate::log::line(&format!("play {query:?} service {service:?}: {r:?}"));
     r
@@ -558,8 +567,11 @@ fn play_or_wake() -> Result<String, String> {
         if crate::playsong::started(&before, &crate::media::sessions()).is_some() { return Ok("Done.".into()); }
         std::thread::sleep(std::time::Duration::from_millis(150));
     }
-    crate::log::line("media play: nothing started, waking the Spotify tab");
-    crate::playsong::resume_spotify_tab().map_err(|e| format!("Nothing started playing, and {e}."))
+    crate::log::line("media play: Windows media control showed no new or resumed track after 1500 ms; trying the Spotify tab");
+    let start = Instant::now();
+    let result = crate::playsong::resume_spotify_tab();
+    crate::log::line(&format!("media play: Spotify tab resume ended after {} ms: {result:?}", start.elapsed().as_millis()));
+    result.map_err(|e| format!("Nothing started playing, and {e}."))
 }
 
 /// The `crate::media::control` word for a request that is only a player command ("pause", "next song", "stop the music"), so it

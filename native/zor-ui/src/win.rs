@@ -1,7 +1,7 @@
 //! One layered window per widget. A `View` paints into it; the window turns pixels into
 //! UpdateLayeredWindow calls and mouse messages into hover / click / wheel / drag.
 
-use crate::{app::{Action, Ctx}, gfx::{Canvas, Gfx, R}, menu::Item};
+use crate::{app::{Action, Ctx}, gfx::{Canvas, Gfx, Pixmap, R}, menu::Item};
 use windows::{
     core::w,
     Win32::{
@@ -39,6 +39,7 @@ pub enum Phase { Start, Move, End }
 
 pub trait View {
     fn accepts_files(&self) -> bool { false }
+    fn file_receiver(&self) -> Option<crate::filedrop::Receiver> { None }
     /// CSS rectangles that accept file drags. Popups exclude their transparent shadow.
     fn file_regions(&self, _hits: &[(R, u32)], w: f32, h: f32) -> Vec<R> {
         vec![R::new(12.0, 12.0, (w - 24.0).max(0.0), (h - 24.0).max(0.0))]
@@ -53,6 +54,8 @@ pub trait View {
     fn context(&mut self, _id: u32, _cx: &Ctx) -> Vec<Item> { vec![] }
     /// Repaint interval while something moves (16 for the island spring, 100 for pulsing dots), 0 when still.
     fn frame_ms(&self) -> u32 { 0 }
+    /// A view with a complete paint key can skip unrelated context updates.
+    fn key_only(&self) -> bool { false }
     /// Interval at which `key` must be checked although nothing moves (the hidden dock watching the pointer), 0 if never.
     /// Unlike `frame_ms` it doesn't repaint: the window paints only when `key` changes.
     fn poll_ms(&self) -> u32 { 0 }
@@ -62,6 +65,8 @@ pub trait View {
     fn popup_edge(&self) -> Option<crate::bar::Edge> { None }
     /// Popups: height (CSS px) of a header strip that drags the window (settings). 0: not movable.
     fn movable(&self) -> f32 { 0.0 }
+    /// Popups: the see-through margin around the window, where its shadow is. The resize band follows the window's edge.
+    fn inset(&self) -> f32 { 0.0 }
     /// Popups: true if Esc is the view's (clear a search box); it then closes itself with Action::Close.
     fn captures_esc(&self) -> bool { false }
     /// Popups: (min, max) size in CSS px if dragging any edge or corner resizes the window (settings).
@@ -72,6 +77,9 @@ pub trait View {
     fn resize_end(&mut self) {}
     /// Shows the hand over spot `id`. Views return false for background spots (wheel targets, backdrops) so the hand shows only on controls.
     fn hand(&self, id: u32) -> bool { id != 0 }
+    /// The view draws glass: `behind` gets a picture of the screen under the window before it shows.
+    fn wants_behind(&self) -> bool { false }
+    fn behind(&mut self, _screen: Option<Pixmap>) {}
 }
 
 /// Width of the resize band along each edge, CSS px. Settings' panel starts 6 px in and the shadow
@@ -82,6 +90,14 @@ pub const EDGE: f32 = 12.0;
 pub fn edge_at(x: f32, y: f32, w: f32, h: f32) -> (i32, i32) {
     let f = |v: f32, n: f32| if v < EDGE { -1 } else if v >= n - EDGE { 1 } else { 0 };
     (f(x, w), f(y, h))
+}
+
+/// `edge_at` for a window drawn `inset` px inside its bounds: the band goes from 6 px outside its edge to 6 px inside.
+pub fn edge_in(x: f32, y: f32, w: f32, h: f32, inset: f32) -> (i32, i32) {
+    if inset < EDGE { return edge_at(x, y, w, h); }
+    let m = inset - EDGE / 2.0;
+    if x < m || y < m || x > w - m || y > h - m { return (0, 0); }
+    edge_at(x - m, y - m, w - 2.0 * m, h - 2.0 * m)
 }
 
 /// Window rect (left, top, w, h) after dragging `edge` by `d`, with each side held to [min, max].
@@ -142,6 +158,8 @@ mod tests {
         assert_eq!(edge_at(100.0, 695.0, 900.0, 700.0), (0, 1));
         assert_eq!(edge_at(1.0, 1.0, 900.0, 700.0), (-1, -1));
         assert_eq!(edge_at(899.0, 699.0, 900.0, 700.0), (1, 1));
+        assert_eq!(edge_in(899.0, 699.0, 900.0, 700.0, 0.0), (1, 1));
+        assert_eq!([edge_in(22.0, 300.0, 900.0, 700.0, 24.0), edge_in(4.0, 300.0, 900.0, 700.0, 24.0), edge_in(40.0, 300.0, 900.0, 700.0, 24.0), edge_in(878.0, 678.0, 900.0, 700.0, 24.0)], [(-1, 0), (0, 0), (0, 0), (1, 1)], "the shadow does not resize");
     }
 
     #[test]
@@ -170,7 +188,7 @@ mod tests {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum Z { Normal = 0, Bottom = 1, Top = 2 }
+pub enum Z { Normal = 0, Bottom = 1, Top = 2, AboveWallpaper = 4 }
 
 pub struct Win {
     pub hwnd: HWND,
@@ -221,7 +239,7 @@ pub const CLASS: windows::core::PCWSTR = w!("zor-ui-widget");
 pub const WM_MOUSELEAVE: u32 = 0x02A3;
 /// Shell -> app bar notifications (ABN_POSCHANGED...).
 pub const WM_APPBAR: u32 = WM_APP + 1;
-/// GWLP_USERDATA marker for pinned windows (bars); the Z values use 0-2.
+/// GWLP_USERDATA marker for pinned windows (bars).
 const PINNED: isize = 3;
 
 pub fn register(proc_: WNDPROC) {
@@ -249,7 +267,7 @@ impl Win {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, z as isize); // read by wndproc without borrowing the app
             if view.accepts_files() { DragAcceptFiles(hwnd, true); }
             let file_drop = if view.accepts_files() {
-                match crate::filedrop::Registration::new(hwnd) {
+                match crate::filedrop::Registration::new(hwnd, view.file_receiver()) {
                     Ok(target) => Some(target),
                     Err(e) => { crate::log::line(&format!("file drag registration failed: {e}")); None }
                 }
@@ -260,12 +278,30 @@ impl Win {
         }
     }
 
+    /// Explorer may reject direct creation of a custom layered child. Attach the hidden popup before painting.
+    pub fn desktop_child(view: Box<dyn View>, title: &str, at: (i32, i32), parent: HWND) -> windows::core::Result<Win> {
+        let win = Self::new(view, title, 0, 0, Z::Normal, true)?;
+        unsafe {
+            let style = GetWindowLongPtrW(win.hwnd, GWL_STYLE);
+            SetWindowLongPtrW(win.hwnd, GWL_STYLE, (style & !(WS_POPUP.0 as isize)) | WS_CHILD.0 as isize);
+            let result = SetParent(win.hwnd, parent);
+            // SetParent can return a null previous parent on success for a popup.
+            if GetParent(win.hwnd).ok() != Some(parent) {
+                result?;
+                return Err(windows::core::Error::from_win32());
+            }
+        }
+        win.move_to(at.0, at.1);
+        Ok(win)
+    }
+
     pub fn scale(&self) -> f32 { unsafe { GetDpiForWindow(self.hwnd) as f32 / 96.0 } }
 
     pub fn show(&self) {
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-            if GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) == Z::Bottom as isize {
+            let z = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA);
+            if z == Z::Bottom as isize || z == Z::AboveWallpaper as isize {
                 let _ = SetWindowPos(self.hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             }
         }
@@ -389,7 +425,7 @@ impl Win {
         let s = self.scale();
         let (w, h) = self.view.size(g, cx, s);
         let px = ((w * s).ceil() as i32, (h * s).ceil() as i32);
-        let now = (cx.ver, key, self.hover, px);
+        let now = (if self.view.key_only() { 0 } else { cx.ver }, key, self.hover, px);
         if !force && now == self.last { return; }
         self.last = now;
         unsafe {
@@ -514,6 +550,15 @@ impl Win {
     fn hit_at(&self, x: f32, y: f32) -> u32 {
         self.hits.iter().rev().find(|(r, _)| r.contains(x, y)).map_or(0, |&(_, id)| id)
     }
+
+    pub(crate) fn contains_screen_hit(&self, p: POINT, id: u32) -> bool {
+        if !self.visible() { return false; }
+        let bounds = self.rect();
+        if p.x < bounds.left || p.x >= bounds.right || p.y < bounds.top || p.y >= bounds.bottom { return false; }
+        let scale = self.scale();
+        let (x, y) = ((p.x - bounds.left) as f32 / scale, (p.y - bounds.top) as f32 / scale);
+        self.hits.iter().any(|(r, hit)| *hit == id && r.contains(x, y))
+    }
     /// Moves the dragged scrollbar's thumb to pointer y (CSS px).
     fn sbar_to(&self, y: f32) {
         let Some((id, off)) = self.sdrag else { return };
@@ -580,7 +625,7 @@ impl Win {
                             let mut r = RECT::default();
                             let _ = GetWindowRect(self.hwnd, &mut r);
                             let m = (4.0 * k).round() as i32;
-                            (nx, ny) = crate::desk::snap_card((nx, ny), (r.right - r.left, r.bottom - r.top), m, &d.snap, (12.0 * k).round() as i32, (8.0 * k).round() as i32);
+                            (nx, ny) = crate::desk::snap_card((nx, ny), (r.right - r.left, r.bottom - r.top), m, &d.snap, (crate::desk::snap_gap(self.drag_key.as_deref()) * k).round() as i32, (8.0 * k).round() as i32);
                             if crate::guides::wanted(cx) { crate::guides::set(crate::guides::align_lines((nx + m, ny + m, nx + r.right - r.left - m, ny + r.bottom - r.top - m), &d.snap)); }
                         } else { crate::guides::clear(); }
                         let _ = SetWindowPos(self.hwnd, None, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
@@ -600,7 +645,7 @@ impl Win {
                     if self.view.limits().is_some() {
                         let (x, y) = self.xy(lp);
                         let s = self.scale();
-                        EDGE_HOT.with(|e| e.set(edge_at(x, y, self.px.0 as f32 / s, self.px.1 as f32 / s)));
+                        EDGE_HOT.with(|e| e.set(edge_in(x, y, self.px.0 as f32 / s, self.px.1 as f32 / s, self.view.inset())));
                     }
                     if self.sdrag.is_some() { let (_, y) = self.xy(lp); self.sbar_to(y); cx.ver += 1; return false; }
                     if self.held {
@@ -624,7 +669,7 @@ impl Win {
                     let (x, y) = self.xy(lp);
                     if msg == WM_LBUTTONDOWN && self.view.limits().is_some() {
                         let s = self.scale();
-                        let edge = edge_at(x, y, self.px.0 as f32 / s, self.px.1 as f32 / s);
+                        let edge = edge_in(x, y, self.px.0 as f32 / s, self.px.1 as f32 / s, self.view.inset());
                         if edge != (0, 0) {
                             let mut p = POINT::default();
                             let _ = GetCursorPos(&mut p);
@@ -756,11 +801,21 @@ pub unsafe fn early(hwnd: HWND, msg: u32, _wp: WPARAM, lp: LPARAM) -> Option<LRE
             let noact = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_NOACTIVATE.0 as isize != 0;
             Some(LRESULT(if noact { MA_NOACTIVATE } else { MA_ACTIVATE } as isize))
         }
-        WM_WINDOWPOSCHANGING if GetWindowLongPtrW(hwnd, GWLP_USERDATA) == Z::Bottom as isize => {
-            // zOrder "bottom_most": stay under every other window
+        WM_WINDOWPOSCHANGING if [Z::Bottom as isize, Z::AboveWallpaper as isize].contains(&GetWindowLongPtrW(hwnd, GWLP_USERDATA)) => {
             let wp = &mut *(lp.0 as *mut WINDOWPOS);
-            wp.hwndInsertAfter = HWND_BOTTOM;
-            wp.flags &= !SWP_NOZORDER;
+            let z = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+            // Place desktop cards immediately above the top-level wallpaper if it has one.
+            let before = if z == Z::AboveWallpaper as isize {
+                FindWindowW(CLASS, &windows::core::HSTRING::from(crate::desk::coastal::TITLE)).ok()
+                    .and_then(|backdrop| GetWindow(backdrop, GW_HWNDPREV).ok())
+                    .unwrap_or(HWND_BOTTOM)
+            } else { HWND_BOTTOM };
+            if before == hwnd {
+                wp.flags |= SWP_NOZORDER;
+            } else {
+                wp.hwndInsertAfter = before;
+                wp.flags &= !SWP_NOZORDER;
+            }
             Some(LRESULT(0))
         }
         WM_WINDOWPOSCHANGING if GetWindowLongPtrW(hwnd, GWLP_USERDATA) == PINNED => {

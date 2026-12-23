@@ -410,9 +410,14 @@ fn choose_picture(start: &Path) -> windows::core::Result<Option<PathBuf>> {
 /// "buddy-<slot>-<n>": a buddy's picture. The number makes each pick a new file, so a saved buddy keeps its own.
 fn is_buddy_slot(s: &str) -> bool { s.strip_prefix("buddy-").is_some_and(|r| !r.is_empty() && r.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')) }
 
+/// "coastal-day-<n>" or "coastal-night-<n>": a picture for the coastal desktop, numbered by Settings on each pick.
+fn is_coastal_slot(s: &str) -> bool {
+    s.strip_prefix("coastal-day-").or_else(|| s.strip_prefix("coastal-night-")).is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+}
+
 /// Asks for a picture and copies it into the pack's images folder (widgets can only show files inside the pack).
 fn pick_image(slot: &str) -> Value {
-    let ok = slot == "greet" || slot == "sticker" || is_buddy_slot(slot) || (slot.len() == 6 && slot.starts_with("image") && matches!(slot.as_bytes()[5], b'1'..=b'3'));
+    let ok = slot == "greet" || slot == "sticker" || is_buddy_slot(slot) || is_coastal_slot(slot) || (slot.len() == 6 && slot.starts_with("image") && matches!(slot.as_bytes()[5], b'1'..=b'3'));
     if !ok { return json!({ "error": "bad slot" }); }
     let home = PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default());
     let pics = home.join("Pictures");
@@ -480,6 +485,8 @@ mod tests {
         std::fs::write(d.join("b.txt"), b"x").unwrap();
         assert!(install_image(&d.join("b.txt"), &folder, "image1", 8)["error"].is_string());
         assert_eq!(pick_image("nope"), json!({ "error": "bad slot" }));
+        assert!(is_coastal_slot("coastal-day-1798053935123") && is_coastal_slot("coastal-night-1798053938456"));
+        for bad in ["coastal-day", "coastal-day-", "coastal-dusk-1", "coastal-night-..\\1"] { assert!(!is_coastal_slot(bad), "{bad}"); }
         assert!(is_buddy_slot("buddy-a-123") && !is_buddy_slot("buddy-") && !is_buddy_slot("buddy-../x") && !is_buddy_slot("image1"));
         let _ = std::fs::remove_dir_all(&d);
     }

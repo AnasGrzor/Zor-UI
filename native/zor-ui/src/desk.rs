@@ -1,5 +1,9 @@
 //! Desktop cards (desktop.js / desktop.html): one bottom-most window per card, draggable.
 
+pub mod coastal;
+mod converter;
+pub(crate) mod daily;
+pub(crate) mod mac;
 mod np;
 mod small;
 
@@ -17,9 +21,11 @@ use crate::{
 use serde_json::json;
 use std::{path::PathBuf, sync::{atomic::{AtomicIsize, Ordering}, Arc}, time::SystemTime};
 
-/// Cards ported (all of them; desktop.js keeps the same list in NATIVE).
+pub const IMAGE_CONVERTER: &str = "image-converter";
+
+/// Native desktop card IDs.
 pub const PORTED: &[&str] = &["clock", "weather", "week", "greet", "calendar", "worldclock", "resources", "text", "image1", "image2", "image3", "sticker",
-    "media", "lyrics", "cover", "todo", "notes", "timer"];
+    "media", "lyrics", "cover", "todo", "notes", "timer", IMAGE_CONVERTER];
 
 const W: f32 = 310.0; // #col width; cards sit 4px inside it
 const CELL_W: f32 = 130.0; // a preset card grid cell, and the gap between cells
@@ -33,8 +39,8 @@ pub fn grid_size(mode: &str) -> Option<(f32, f32)> {
     Some((c * CELL_W + (c - 1.0) * GAP, r * CELL_H + (r - 1.0) * GAP))
 }
 
-/// Cards that follow `desktop.sizes.<id>`; every other card sizes itself from its content.
-pub const SIZED: [&str; 7] = ["media", "calendar", "weather", "greet", "resources", "image1", "worldclock"];
+/// Cards with a generic grid size. Resources has its own layout selector.
+pub const SIZED: [&str; 6] = ["media", "calendar", "weather", "greet", "image1", "worldclock"];
 
 /// (rows, columns) of preset cells a card window of this size holds: the inverse of `grid_size`.
 fn cells(c: &Canvas) -> (u32, u32) {
@@ -54,16 +60,17 @@ fn slot_height(id: &str) -> f32 {
     match id {
         "clock" => 250.0, "weather" => 92.0, "week" | "greet" => 90.0, "media" => 92.0, "calendar" => 270.0, "todo" => 150.0,
         "notes" => 170.0, "timer" => 100.0, "worldclock" => 140.0, "resources" => 130.0, "text" => 60.0, "lyrics" => 390.0,
-        "cover" => 290.0, "image1" | "image2" | "image3" => 310.0, "sticker" => 180.0, _ => 120.0,
+        "cover" => 290.0, "image1" | "image2" | "image3" => 310.0, "sticker" => 180.0,
+        IMAGE_CONVERTER => converter::HEIGHT, _ => 120.0,
     }
 }
 
 /// defaultSlot() in lib/desk.js: stacked in list order, wrapping into columns (logical px).
-pub fn default_slot(widgets: &[String], id: &str, screen_h: f32) -> (f32, f32) {
+pub fn default_slot(widgets: &[String], id: &str, screen_h: f32, resources_mode: &str) -> (f32, f32) {
     const GAP: f32 = 10.0; const WIDTH: f32 = 428.0; const TOP: f32 = 72.0; const LEFT: f32 = 16.0;
     let (mut x, mut y) = (LEFT, TOP);
     for w in widgets {
-        let h = slot_height(w);
+        let h = if w == "resources" && resources_mode == "3x1" { resources_size(resources_mode).1 } else { slot_height(w) };
         if y > TOP && y + h > screen_h - 16.0 { x += WIDTH + GAP; y = TOP; }
         if w == id { return (x, y); }
         y += h + GAP;
@@ -118,42 +125,107 @@ pub fn snap_targets(me: windows::Win32::Foundation::HWND, m: i32) -> Vec<(i32, i
     scan.out
 }
 
+/// The space a dragged card keeps from the one it snaps to.
+pub fn snap_gap(key: Option<&str>) -> f32 { if key.is_some_and(|k| mac::card_of(k).is_some()) { coastal::GAP } else { GAP } }
+
 /// Rows in this month's calendar grid.
 pub fn month_rows() -> usize { month_cells(&util::now()).len() / 7 }
+
+fn enabled_cards(cfg: &crate::conf::Config) -> Vec<String> {
+    if cfg.get("desktopWidgets").as_bool() == Some(false) {
+        return Vec::new();
+    }
+    let coastal_cards = coastal::selected(cfg, "widgetStyle");
+    cfg.strs("desktop.widgets").into_iter().filter(|id| PORTED.contains(&id.as_str())).map(|id| {
+        if coastal_cards { format!("{}{id}", mac::KEY) } else { id }
+    }).collect()
+}
+
+#[cfg(test)]
+#[test]
+fn coastal_cards_use_the_same_widget_selection() {
+    let mut cfg = crate::conf::Config::parse(r#"{"desktop":{"widgets":["weather","calendar","notes","timer","image-converter"],"coastalOptions":{"widgetStyle":"coastal"}}}"#);
+    assert_eq!(enabled_cards(&cfg), ["coastal-weather", "coastal-calendar", "coastal-notes", "coastal-timer", "coastal-image-converter"]);
+    cfg.0["desktop"]["coastal"] = json!(true);
+    cfg.0["desktop"]["coastalOptions"]["widgetStyle"] = json!("standard");
+    assert_eq!(enabled_cards(&cfg), ["weather", "calendar", "notes", "timer", "image-converter"]);
+    cfg.0["desktopWidgets"] = json!(false);
+    assert!(enabled_cards(&cfg).is_empty());
+}
 
 /// Opens enabled cards and closes disabled ones (on start and whenever config.json changes).
 pub fn sync(app: &mut App) {
     let cfg = &app.cx.cfg;
-    let want: Vec<String> = if app.cx.native("desktop") && cfg.get("desktopWidgets").as_bool() != Some(false) {
-        cfg.strs("desktop.widgets").into_iter().filter(|w| PORTED.contains(&w.as_str())).collect()
-    } else { vec![] };
+    let want = if app.cx.native("desktop") { enabled_cards(cfg) } else { Vec::new() };
     app.wins.retain(|w| w.drag_key.as_ref().is_none_or(|k| want.contains(k)));
     let (mons, work) = util::monitors();
+    let center = ((work.left + work.right) / 2, (work.top + work.bottom) / 2);
+    let primary = mons.iter().copied().find(|m| (m.left..m.right).contains(&center.0) && (m.top..m.bottom).contains(&center.1)).unwrap_or(work);
     let scale = unsafe { windows::Win32::UI::HiDpi::GetDpiForSystem() } as f32 / 96.0;
     app.cx.state.reload(); // a preset apply writes the positions from another thread
     let saved_at = |cx: &Ctx, id: &str| cx.state.v["deskPos"][id].as_object().and_then(|p| Some((p.get("x")?.as_i64()? as i32, p.get("y")?.as_i64()? as i32)));
     let on_screen = |(x, y): (i32, i32)| mons.iter().any(|m| x >= m.left - 40 && x < m.right - 40 && y >= m.top && y < m.bottom - 40);
+    // macOS widgets nobody dragged fill the grid around the ones that were
+    let margin = coastal::WINDOW_MARGIN;
+    let tile = |id: &str| mac::card_of(id).map(|card| mac::tile_size(cfg, card));
+    let at = |id: &str| saved_at(&app.cx, id).filter(|p| on_screen(*p));
+    let (loose, taken): (Vec<&String>, Vec<&String>) = want.iter().filter(|id| tile(id).is_some()).partition(|id| at(id).is_none());
+    let taken: Vec<R> = taken.into_iter().filter_map(|id| {
+        let ((x, y), (w, h)) = (at(id)?, tile(id)?);
+        Some(R::new((x - primary.left) as f32 / scale + margin, (y - primary.top) as f32 / scale + margin, w, h))
+    }).collect();
+    let edges = free_area(&app.cx, primary, scale);
+    let sizes: Vec<(f32, f32)> = loose.iter().filter_map(|id| tile(id)).collect();
+    let zoom = coastal::number(cfg, "widgetSize", 1.0, 0.8, 1.5);
+    let places: Vec<(String, (i32, i32))> = loose.into_iter().cloned().zip(mac::arrange(&sizes, &taken, edges, zoom).into_iter()
+        .map(|(x, y)| (((x - margin) * scale).round() as i32 + primary.left, ((y - margin) * scale).round() as i32 + primary.top))).collect();
+    let place = |id: &str| places.iter().find(|p| p.0 == id).map(|p| p.1);
     for w in &app.wins {
         // cards that are already open follow a changed saved position (a preset moved them)
         let Some(id) = w.drag_key.as_deref() else { continue };
-        if let Some(p) = saved_at(&app.cx, id).filter(|p| on_screen(*p) && *p != w.pos()) { w.move_to(p.0, p.1); }
+        if let Some(p) = at(id).or_else(|| place(id)).filter(|p| *p != w.pos()) { w.move_to(p.0, p.1); }
     }
     for id in &want {
         if app.wins.iter().any(|w| w.drag_key.as_deref() == Some(id)) { continue; }
-        let saved = saved_at(&app.cx, id);
-        let (x, y) = saved.filter(|&p| on_screen(p)).unwrap_or_else(|| {
-            let (x, y) = default_slot(&cfg.strs("desktop.widgets"), id, (work.bottom - work.top) as f32 / scale);
+        let (x, y) = at(id).or_else(|| place(id)).unwrap_or_else(|| {
+            let (x, y) = default_slot(&want, id, (work.bottom - work.top) as f32 / scale, cfg.str("desktop.sizes.resources"));
             ((x * scale) as i32 + work.left, (y * scale) as i32 + work.top)
         });
-        let card = Card::new(id);
+        let mac_card = mac::card_of(id);
+        let card = mac_card.map_or_else(|| Card::new(id), Card::mac);
         let hwnd = card.hwnd.clone();
-        let Ok(mut w) = Win::new(Box::new(card), &format!("Zor UI / desk-{id}"), x, y, Z::Bottom, false) else { continue };
+        // above the coastal wallpaper, which is a window of its own; without one this is the bottom of the desktop
+        let mut w = match Win::new(Box::new(card), &format!("Zor UI / desk-{id}"), x, y, Z::AboveWallpaper, false) {
+            Ok(win) => win,
+            Err(error) => {
+                crate::log::line(&format!("desktop card {id}: could not open: {error}"));
+                continue;
+            }
+        };
         w.drag_key = Some(id.clone());
         hwnd.store(w.hwnd.0 as isize, Ordering::Relaxed);
         w.update(&app.g, &app.cx, true);
+        let look = mac_card.map_or(String::new(), |card| format!(" as a {:?} macOS widget", mac::size_of(cfg, card)));
+        crate::log::line(&format!("desktop card {id}: opened{look} at ({x}, {y}){}", if at(id).is_some() { ", where it was left" } else { "" }));
+        if id == "resources" {
+            crate::log::line(&format!("desktop Resources: opened with layout {:?} at ({x}, {y})", cfg.str("desktop.sizes.resources")));
+        }
         w.show();
         app.wins.push(w);
     }
+    coastal::sync(app);
+    crate::macos::stacks::sync(app);
+}
+
+/// What the bar and Dock leave of the monitor `mon` (CSS px from its corner). They may open after the cards, so their
+/// room is worked out instead of read from the work area.
+pub fn free_area(cx: &Ctx, mon: windows::Win32::Foundation::RECT, scale: f32) -> R {
+    use crate::bar::Edge;
+    let bar = cx.native("bar").then(|| cx.bar_edge());
+    let room = |edge: Edge| bar.filter(|b| *b == edge).map_or(0.0, |b| b.thickness(cx));
+    let (left, top) = (room(Edge::Left) + coastal::PAD, room(Edge::Top) + coastal::PAD);
+    let below = room(Edge::Bottom).max(crate::dock::room(cx)) + coastal::PAD;
+    R::new(left, top, (mon.right - mon.left) as f32 / scale - left - coastal::PAD, (mon.bottom - mon.top) as f32 / scale - top - below)
 }
 
 /// A card was dragged: remember where (physical px).
@@ -162,16 +234,20 @@ pub fn save_pos(cx: &mut Ctx, id: &str, (x, y): (i32, i32)) {
         if !v["deskPos"].is_object() { v["deskPos"] = json!({}); }
         v["deskPos"][id] = json!({ "x": x, "y": y });
     });
+    crate::log::line(&format!("desktop card {id}: moved to ({x}, {y})"));
 }
 
 pub struct Card {
     id: String,
+    /// Drawn as a macOS widget (see `mac`).
+    mac: bool,
     /// The glass fill of this window and what it was made from.
     glass: Option<(String, Pixmap)>,
     img: Option<(PathBuf, SystemTime, u32, Pixmap)>,
     np: np::Np,
     notes: Option<small::Notes>,
     todo: small::Todo,
+    converter: Option<converter::Converter>,
     /// This card's window (notes and the to-do add field take keyboard focus through it).
     hwnd: Arc<AtomicIsize>,
 }
@@ -196,33 +272,35 @@ pub fn month_cells(now: &windows::Win32::Foundation::SYSTEMTIME) -> Vec<(u16, bo
     cells
 }
 
-fn image_conf(cx: &Ctx, id: &str) -> (Shape, f32, String) {
-    let c = cx.cfg.get(&format!("desktop.images.{id}"));
+fn image_conf(cfg: &Config, id: &str) -> (Shape, f32, String) {
+    let c = cfg.get(&format!("desktop.images.{id}"));
     let size = c["size"].as_f64().unwrap_or(if id == "sticker" { 140.0 } else { 280.0 }).clamp(120.0, 800.0) as f32;
     (Shape::parse(c["shape"].as_str().unwrap_or("cookie")), size, c["file"].as_str().unwrap_or("").to_string())
 }
 
-fn greet_conf(cx: &Ctx) -> (String, String, bool, String, String) {
-    let g = cx.cfg.get("desktop.greet");
+fn greet_conf(cfg: &Config) -> (String, String, bool, String, String) {
+    let g = cfg.get("desktop.greet");
     (g["text"].as_str().unwrap_or("").into(), g["sub"].as_str().unwrap_or("").into(), g["date"].as_bool().unwrap_or(true),
         g["file"].as_str().unwrap_or("").into(), g["shape"].as_str().unwrap_or("").into())
 }
 
 impl Card {
     pub fn new(id: &str) -> Card {
-        Card { id: id.into(), glass: None, img: None, np: np::Np::new(), notes: (id == "notes").then(small::Notes::new), todo: small::Todo::new(), hwnd: Default::default() }
+        Card { id: id.into(), mac: false, glass: None, img: None, np: np::Np::new(), notes: (id == "notes").then(small::Notes::new), todo: small::Todo::new(),
+            converter: (id == IMAGE_CONVERTER).then(converter::Converter::new), hwnd: Default::default() }
     }
 
     fn key_time(&self, cx: &Ctx) -> String {
         let st = util::now();
         match self.id.as_str() {
-            "clock" if matches!(clock_style(cx), "digital" | "pixel") => format!("{}{}{}", st.wHour, st.wMinute, st.wDay),
+            "clock" if matches!(clock_style(cx), "digital" | "pixel" | "daily") => format!("{}{}{}", st.wHour, st.wMinute, st.wDay),
             "clock" => format!("{}{}{}", st.wHour, st.wMinute, st.wSecond),
             "worldclock" => format!("{}{}", st.wHour, st.wMinute),
             "greet" => format!("{}{}", st.wHour, st.wDay),
             "todo" => small::todo_key(),
             "notes" => self.notes.as_ref().map_or_else(String::new, |n| n.key()),
             "timer" => small::timer_key(),
+            IMAGE_CONVERTER => self.converter.as_ref().map_or_else(String::new, converter::Converter::key),
             "week" | "calendar" => format!("{}{}", st.wDay, st.wMonth),
             _ => String::new(),
         }
@@ -286,12 +364,26 @@ impl Card {
 }
 
 impl View for Card {
+    fn accepts_files(&self) -> bool { self.converter.is_some() }
+
+    fn file_receiver(&self) -> Option<crate::filedrop::Receiver> {
+        self.converter.as_ref().map(converter::Converter::receiver)
+    }
+
+    fn file_regions(&self, hits: &[(R, u32)], _: f32, _: f32) -> Vec<R> {
+        hits.iter().filter(|(_, id)| *id == converter::DROP).map(|(r, _)| *r).collect()
+    }
+
     fn input(&mut self, ev: Input, cx: &mut Ctx) {
+        // a macOS widget is laid out at 100% and zoomed when it is drawn
+        let zoom = if self.mac { coastal::number(&cx.cfg, "widgetSize", 1.0, 0.8, 1.5) } else { 1.0 };
+        let ev = match ev { Input::Drag(id, x, y, phase) => Input::Drag(id, x / zoom, y / zoom, phase), ev => ev };
         match self.id.as_str() {
             "media" | "lyrics" | "cover" => self.np.input(ev, cx),
             "todo" => self.todo.input(ev, &self.hwnd),
             "timer" => small::timer_input(ev, cx),
             "notes" => if let Some(n) = &mut self.notes { n.input(ev, &self.hwnd) },
+            IMAGE_CONVERTER => if let Some(converter) = &self.converter { converter.input(ev); },
             _ => {}
         }
     }
@@ -304,9 +396,10 @@ impl View for Card {
             _ => None,
         };
         if let Some(text) = copy.filter(|t| !t.is_empty()) { items.push(Item::new("content_copy", "Copy", move |_| util::clipboard_set(&text))); }
-        let section = match self.id.as_str() { id if id.starts_with("image") || id == "sticker" => "Image cards", "greet" => "Greeting card", "timer" => "Pomodoro", _ => "Desktop" };
+        if self.mac { return self.mac_menu(items, cx); }
+        let section = match self.id.as_str() { id if id != IMAGE_CONVERTER && (id.starts_with("image") || id == "sticker") => "Image cards", "greet" => "Greeting card", "timer" => "Pomodoro", "text" | "worldclock" => "Content", "clock" => "Appearance", _ => "Widgets" };
         items.push(Item::new("settings", "Customize in Settings", move |cx| {
-            hub::set(crate::settings::GOTO, Some(format!("bar|{section}")));
+            hub::set(crate::settings::GOTO, Some(format!("widgets|{section}")));
             cx.actions.push(Action::open("settings"));
         }));
         let (cfg, id) = (Config(cx.cfg.0.clone()), self.id.clone());
@@ -327,6 +420,10 @@ impl View for Card {
     }
 
     fn size(&self, g: &Gfx, cx: &Ctx, _scale: f32) -> (f32, f32) {
+        if self.mac {
+            let ((w, h), m) = (mac::tile_size(&cx.cfg, &self.id), coastal::WINDOW_MARGIN);
+            return (w + 2.0 * m, h + 2.0 * m);
+        }
         let pad = 8.0; // #col padding, both sides
         let h3 = 12.0 + 13.0 * LH + 8.0; // .pad top + h3 + its margin
         if self.id == "media" {
@@ -335,6 +432,7 @@ impl View for Card {
             if let (Some(sz), true) = (sized(cx, &self.id), nh > pad) { return sz; }
             return (w, nh);
         }
+        if self.id == "resources" { return resources_size(cx.cfg.str("desktop.sizes.resources")); }
         if SIZED.contains(&self.id.as_str()) { // media returned above
             if let Some(sz) = sized(cx, &self.id) { return sz; }
         }
@@ -343,6 +441,8 @@ impl View for Card {
             "todo" => (W, self.todo.size(g) + pad - 8.0),
             "notes" => (W, self.notes.as_ref().map_or(pad, |n| n.size(g) + pad - 8.0)),
             "timer" => (W, small::timer_size() + pad - 8.0),
+            IMAGE_CONVERTER => (converter::WIDTH, converter::HEIGHT),
+            "clock" if clock_style(cx) == "daily" => (W, daily::Variant::parse(cx.cfg.str("desktop.dailyClock")).height() + pad),
             "clock" => (W, if clock_vertical(cx) { 190.0 } else if matches!(clock_style(cx), "digital" | "pixel") { 150.0 } else { 250.0 } + pad),
             "weather" => (W, 92.0 + pad),
             "week" => (W, 12.0 + 26.0 + 2.0 * (8.0 + 26.0) + 10.0 + pad),
@@ -352,13 +452,12 @@ impl View for Card {
                 (W, h3 + rows * 26.0 + (rows - 1.0) * 2.0 + 12.0 + pad)
             }
             "worldclock" => (W, h3 + cx.cfg.strs("desktop.worldClocks").len() as f32 * (6.0 + 18.0 * LH) + 12.0 + pad),
-            "resources" => (W, h3 + 56.0 + 4.0 + 12.0 * LH + 12.0 + pad),
             "text" => {
                 let t = cx.cfg.str("desktop.text");
                 (W, if t.is_empty() { pad } else { 24.0 + g.measure_wrapped(t, txt(20.0, 500), W - pad - 28.0) + pad })
             }
             id if id.starts_with("image") || id == "sticker" => {
-                let (_, size, file) = image_conf(cx, id);
+                let (_, size, file) = image_conf(&cx.cfg, id);
                 if file.is_empty() { (size + 32.0, 28.0 + 53.0) } else { (size + 32.0, size + 28.0) }
             }
             _ => (W, pad),
@@ -366,20 +465,24 @@ impl View for Card {
     }
 
     fn key(&self, cx: &Ctx) -> String {
+        if self.mac { return self.mac_key(cx); }
         let at = if cx.cfg.bool("desktop.glass.enable") { self.screen_rect().map(|r| format!("{},{}", r.left, r.top)).unwrap_or_default() } else { String::new() };
         format!("{}{at}", self.key_time(cx))
     }
 
     fn paint(&mut self, c: &mut Canvas, cx: &Ctx) {
+        if self.mac { return self.paint_mac(c, cx, &mac::Face::live(cx)); }
         let t = &cx.theme;
         let st = util::now();
         let h24 = cx.cfg.get("use24h").as_bool() != Some(false);
         let (_, h) = (c.w, c.h);
         let card = R::new(4.0, 4.0, c.w - 8.0, h - 8.0);
         let big = sized(cx, &self.id).is_some();
-        let tiles = big && self.id == "resources";
-        let shapes: Vec<R> = if tiles { (0..3).map(|i| R::new(4.0 + i as f32 * (CELL_W + GAP), 4.0, CELL_W, h - 8.0)).collect() } else { vec![card] };
-        let glassy = matches!(self.id.as_str(), "todo" | "notes" | "timer" | "weather" | "week" | "greet" | "calendar" | "worldclock" | "resources" | "media");
+        let resource_mode = cx.cfg.str("desktop.sizes.resources");
+        let shapes: Vec<R> = if self.id == "resources" && resource_grid(resource_mode) {
+            resource_tiles(card, resource_mode == "3x1").into()
+        } else { vec![card] };
+        let glassy = matches!(self.id.as_str(), "todo" | "notes" | "timer" | "weather" | "week" | "greet" | "calendar" | "worldclock" | "resources" | "media" | IMAGE_CONVERTER);
         let back = if glassy { self.glass_back(c, cx, &shapes) } else { None };
         let bg = |c: &mut Canvas| match &back {
             Some(b) => c.image(b, R::new(0.0, 0.0, 0.0, 0.0), 1.0),
@@ -397,6 +500,11 @@ impl View for Card {
             "todo" => { bg(c); self.todo.paint(c, cx); }
             "notes" => { bg(c); if let Some(n) = &mut self.notes { n.paint(c, cx); } }
             "timer" => { bg(c); small::timer_paint(c, cx); }
+            IMAGE_CONVERTER => { bg(c); if let Some(converter) = &self.converter { converter.paint(c, cx, card); } }
+            "clock" if clock_style(cx) == "daily" => {
+                let data = daily::Display::current(cx, &st, h24);
+                daily::paint(c, &cx.theme, card, daily::Variant::parse(cx.cfg.str("desktop.dailyClock")), &data);
+            }
             "clock" => clock(c, cx, &st, h24),
             "weather" if big => {
                 bg(c);
@@ -442,11 +550,10 @@ impl View for Card {
                 }
             }
             "greet" if big => { bg(c); big_greet(self, c, cx, &st); }
-            "resources" if big => big_resources(c, cx, back.as_ref()),
             "greet" => {
                 bg(c);
                 let name = [cx.cfg.str("userName").to_string(), cx.host.clone()].into_iter().find(|s| !s.is_empty()).unwrap_or_else(|| "there".into());
-                let (text, sub, show_date, file, shape) = greet_conf(cx);
+                let (text, sub, show_date, file, shape) = greet_conf(&cx.cfg);
                 let av = R::new(14.0, 14.0, 70.0, 70.0);
                 let drawn = !file.is_empty() && self.shaped_picture(c, &file, if shape.is_empty() { Shape::Round(17.0) } else { Shape::parse(&shape) }, av, scale);
                 if !drawn {
@@ -509,28 +616,15 @@ impl View for Card {
                     y += row_h;
                 }
             }
-            "resources" => {
-                bg(c);
-                let y = h3(c, cx, "monitoring", "Resources");
-                let items = [(cx.cpu, "CPU"), (cx.mem, "RAM"), (cx.disk, "Disk C:")];
-                let slot = (W - 8.0 - 28.0) / 3.0; // justify-content: space-around
-                for (i, (v, label)) in items.iter().enumerate() {
-                    let cxp = 18.0 + slot * (i as f32 + 0.5);
-                    let (cy, r) = (y + 28.0, 25.5);
-                    c.arc(cxp, cy, r, 1.0, 5.0, t.c("secondaryContainer"));
-                    c.arc(cxp, cy, r, *v, 5.0, t.c("primary"));
-                    c.text(&format!("{}%", (v * 100.0).round()), R::new(cxp - 28.0, y, 56.0, 56.0), txt(13.0, 500), fg, Align::Center);
-                    c.text(label, R::new(cxp - 50.0, y + 60.0, 100.0, 12.0 * LH), txt(12.0, 400), fg, Align::Center);
-                }
-            }
+            "resources" => paint_resources(c, cx, card, resource_mode, [cx.cpu, cx.mem, cx.disk], back.as_ref()),
             "text" => {
                 let s = cx.cfg.str("desktop.text");
                 if s.is_empty() { return; }
                 bg(c);
                 c.para(s, R::new(18.0, 16.0, W - 8.0 - 28.0, h - 32.0), txt(20.0, 500), fg, Align::Left);
             }
-            "image1" if big && !image_conf(cx, "image1").2.is_empty() => {
-                let file = image_conf(cx, "image1").2;
+            "image1" if big && !image_conf(&cx.cfg, "image1").2.is_empty() => {
+                let file = image_conf(&cx.cfg, "image1").2;
                 let r = R::new(4.0, 4.0, c.w - 8.0, c.h - 8.0);
                 if let Some(pic) = self.picture_wh(c.g, &file, (r.w * scale).round() as u32, (r.h * scale).round() as u32) {
                     c.shadow(6.0, 16.0, 0.4, |c, col| if let Some(col) = col { c.rect(r, 23.0, col) });
@@ -539,7 +633,7 @@ impl View for Card {
             }
             id if id.starts_with("image") || id == "sticker" => {
                 let id = id.to_string();
-                let (shape, size, file) = image_conf(cx, &id);
+                let (shape, size, file) = image_conf(&cx.cfg, &id);
                 let r = R::new(14.0, 14.0, size, size);
                 if file.is_empty() || self.picture(c.g, &file, (size * scale).round() as u32).is_none() {
                     let box_ = R::new(14.0, 14.0, c.w - 28.0, 53.0);
@@ -563,7 +657,7 @@ fn big_greet(card: &mut Card, c: &mut Canvas, cx: &Ctx, st: &windows::Win32::Fou
     let t = &cx.theme;
     let (fg, muted) = (t.c("onSurface"), t.c("onSurfaceVariant"));
     let name = [cx.cfg.str("userName").to_string(), cx.host.clone()].into_iter().find(|s| !s.is_empty()).unwrap_or_else(|| "there".into());
-    let (text, sub, show_date, file, shape) = greet_conf(cx);
+    let (text, sub, show_date, file, shape) = greet_conf(&cx.cfg);
     let shape = if shape.is_empty() { Shape::Round(17.0) } else { Shape::parse(&shape) };
     let narrow = c.w < 200.0 || (c.h > 150.0 && c.w < 330.0); // text goes under the avatar
     let av_size = if c.w < 200.0 { 52.0 } else if narrow { 96.0 } else if c.h > 150.0 { 112.0 } else { 70.0 };
@@ -587,18 +681,77 @@ fn big_greet(card: &mut Card, c: &mut Canvas, cx: &Ctx, st: &windows::Win32::Fou
     if show_date && !narrow { c.text(&format!("Today \u{2022} {}", date_fmt(st, "dddd, MMM d")), R::new(x, y, wd, 11.0 * LH), txt(11.0, 400), muted, Align::Left); }
 }
 
-/// Resources as the preset shows it: CPU, RAM and disk as three separate one-cell tiles.
-fn big_resources(c: &mut Canvas, cx: &Ctx, back: Option<&Pixmap>) {
+fn resource_grid(mode: &str) -> bool { matches!(mode, "1x3" | "3x1") }
+
+pub(crate) fn resources_size(mode: &str) -> (f32, f32) {
+    if resource_grid(mode) {
+        let (w, h) = grid_size(mode).unwrap();
+        (w + 8.0, h + 8.0)
+    } else {
+        (W, 100.0 + 25.0 * LH)
+    }
+}
+
+fn resource_tiles(card: R, stacked: bool) -> [R; 3] {
+    std::array::from_fn(|i| {
+        let gap = GAP * if stacked { card.h / (3.0 * CELL_H + 2.0 * GAP) } else { card.w / (3.0 * CELL_W + 2.0 * GAP) };
+        if stacked {
+            let h = (card.h - 2.0 * gap) / 3.0;
+            R::new(card.x, card.y + i as f32 * (h + gap), card.w, h)
+        } else {
+            let w = (card.w - 2.0 * gap) / 3.0;
+            R::new(card.x + i as f32 * (w + gap), card.y, w, card.h)
+        }
+    })
+}
+
+pub(crate) fn resource_sample() -> [f32; 3] { [0.04, 0.36, 0.18] }
+
+pub(crate) fn paint_resources(c: &mut Canvas, cx: &Ctx, card: R, mode: &str, values: [f32; 3], back: Option<&Pixmap>) {
+    use crate::tokens::CARD_INSET;
     let t = &cx.theme;
-    let fg = t.c("onSurface");
-    for (i, (icon, v, label)) in [("speed", cx.cpu, "CPU"), ("memory", cx.mem, "RAM"), ("storage", cx.disk, "Disk")].iter().enumerate() {
-        let r = R::new(4.0 + i as f32 * (CELL_W + GAP), 4.0, CELL_W, c.h - 8.0);
-        // the glass picture covers the whole window: clip it to this tile or it paints over the earlier tiles
-        match back { Some(b) => c.clip_round(r, 23.0, |c| c.image(b, R::new(0.0, 0.0, 0.0, 0.0), 1.0)), None => c.rect(r, 23.0, alpha(t.c("surfaceContainerLow"), 0.88)) }
-        c.circle(r.x + r.w - 14.0 - 15.0, r.y + 14.0 + 15.0, 15.0, t.c("primaryContainer"));
-        c.icon(icon, R::new(r.x + r.w - 14.0 - 30.0, r.y + 14.0, 30.0, 30.0), ico(16.0, false), t.c("onPrimaryContainer"));
-        c.text(&format!("{}%", (v * 100.0).round()), R::new(r.x + 14.0, r.y + r.h - 14.0 - 14.0 * LH - 22.0 * LH, r.w - 20.0, 22.0 * LH), txt(22.0, 600), fg, Align::Left);
-        c.text(label, R::new(r.x + 14.0, r.y + r.h - 14.0 - 14.0 * LH, r.w - 20.0, 14.0 * LH), txt(13.0, 400), fg, Align::Left);
+    if let Some(b) = back { c.image(b, R::new(0.0, 0.0, 0.0, 0.0), 1.0); }
+    if !resource_grid(mode) {
+        if back.is_none() { c.rect(card, 23.0, alpha(t.c("surfaceContainerLow"), 0.88)); }
+        let x = card.x + CARD_INSET;
+        let title = R::new(x, card.y + CARD_INSET, 16.0, 13.0 * LH);
+        c.icon("monitoring", title, ico(16.0, false), t.c("onSurfaceVariant"));
+        c.text("Resources", R::new(x + 24.0, title.y, card.w - 48.0, title.h), txt(13.0, 500), t.c("onSurfaceVariant"), Align::Left);
+        let y = title.y + title.h + 8.0;
+        let slot = (card.w - 2.0 * CARD_INSET) / 3.0;
+        for (i, (label, value)) in ["CPU", "RAM", "Disk C:"].into_iter().zip(values).enumerate() {
+            let mid = x + slot * (i as f32 + 0.5);
+            c.arc(mid, y + 28.0, 25.5, 1.0, 5.0, t.c("secondaryContainer"));
+            c.arc(mid, y + 28.0, 25.5, value, 5.0, t.c("primary"));
+            c.text(&format!("{:.0}%", value * 100.0), R::new(mid - 28.0, y, 56.0, 56.0), txt(13.0, 500), t.c("onSurface"), Align::Center);
+            c.text(label, R::new(x + i as f32 * slot, y + 60.0, slot, 12.0 * LH + 4.0), txt(12.0, 400), t.c("onSurface"), Align::Center);
+        }
+        return;
+    }
+    let stacked = mode == "3x1";
+    let accents = [
+        ("primaryContainer", "onPrimaryContainer", "primary", "onPrimary", Shape::Cookie(5, 0.12)),
+        ("secondaryContainer", "onSecondaryContainer", "secondary", "onSecondary", Shape::Cookie(4, 0.18)),
+        ("tertiaryContainer", "onTertiaryContainer", "tertiary", "onTertiary", Shape::Cookie(12, 0.07)),
+    ];
+    let tiles = resource_tiles(card, stacked);
+    for (i, (icon, label)) in [("speed", "CPU"), ("memory", "RAM"), ("storage", "Disk")].into_iter().enumerate() {
+        let r = tiles[i];
+        let (bg, fg, badge, ink, shape) = if stacked { accents[i] } else {
+            ("surfaceContainerLow", "onSurface", "primaryContainer", "onPrimaryContainer", Shape::Circle)
+        };
+        if back.is_none() { c.rect(r, 23.0, if stacked { t.c(bg) } else { alpha(t.c(bg), 0.88) }); }
+        else if stacked { c.rect(r, 23.0, alpha(t.c(bg), 0.80)); }
+        let badge_size = 30.0;
+        let badge_rect = R::new(r.x + r.w - CARD_INSET - badge_size, r.y + CARD_INSET, badge_size, badge_size);
+        if let Some(path) = shape.path(badge_rect) { c.fill_path(&path, t.c(badge)); }
+        c.icon(icon, badge_rect, ico(16.0, stacked), t.c(ink));
+        let w = r.w - 2.0 * CARD_INSET;
+        let label_h = 13.0 * LH + 4.0;
+        let value_h = 22.0 * LH + 4.0;
+        let label_y = r.y + r.h - CARD_INSET - label_h;
+        c.text(&format!("{:.0}%", values[i] * 100.0), R::new(r.x + CARD_INSET, label_y - value_h, w, value_h), txt(22.0, 600), t.c(fg), Align::Left);
+        c.text(label, R::new(r.x + CARD_INSET, label_y, w, label_h), txt(13.0, 400), t.c(fg), Align::Left);
     }
 }
 
@@ -882,9 +1035,9 @@ mod tests {
     #[test]
     fn slots_wrap_into_columns() {
         let w: Vec<String> = ["clock", "weather", "calendar", "lyrics"].iter().map(|s| s.to_string()).collect();
-        assert_eq!(default_slot(&w, "clock", 1040.0), (16.0, 72.0));
-        assert_eq!(default_slot(&w, "weather", 1040.0), (16.0, 332.0));
-        assert_eq!(default_slot(&w, "lyrics", 1040.0), (454.0, 72.0)); // 72+260+102+280 > 1024: next column
+        assert_eq!(default_slot(&w, "clock", 1040.0, ""), (16.0, 72.0));
+        assert_eq!(default_slot(&w, "weather", 1040.0, ""), (16.0, 332.0));
+        assert_eq!(default_slot(&w, "lyrics", 1040.0, ""), (454.0, 72.0)); // 72+260+102+280 > 1024: next column
     }
     #[test]
     fn snapping_lines_cards_up() {
@@ -909,6 +1062,23 @@ mod tests {
         assert_eq!(grid_size("1x2"), Some((272.0, 120.0)));
         assert_eq!(grid_size("0x2"), None);
         assert_eq!(grid_size("big"), None);
+    }
+
+    #[test]
+    fn resources_tiles_fill_the_grid_in_both_directions() {
+        assert!(!SIZED.contains(&"resources"));
+        for (mode, stacked, expected_size) in [("1x3", false, (422.0, 128.0)), ("3x1", true, (138.0, 392.0))] {
+            let (w, h) = resources_size(mode);
+            assert_eq!((w, h), expected_size);
+            let tiles = resource_tiles(R::new(4.0, 4.0, w - 8.0, h - 8.0), stacked);
+            for (i, r) in tiles.iter().enumerate() {
+                let (x, y) = if stacked { (4.0, 4.0 + i as f32 * 132.0) } else { (4.0 + i as f32 * 142.0, 4.0) };
+                assert_eq!((r.x, r.y, r.w, r.h), (x, y, 130.0, 120.0));
+            }
+        }
+        let widgets = ["resources".into(), "clock".into()];
+        assert_eq!(default_slot(&widgets, "clock", 1080.0, "3x1"), (16.0, 474.0));
+        assert_eq!(resource_sample(), [0.04, 0.36, 0.18]);
     }
 
     #[test]

@@ -10,6 +10,8 @@ pub const CTRL: u32 = 4;
 pub const SHIFT: u32 = 8;
 /// Not a modifier: a combo `(DOUBLE, vk)` is the modifier key `vk` tapped twice ("Double RAlt").
 pub const DOUBLE: u32 = 16;
+/// Not a modifier: `(TAP, vk)` is the modifier key `vk` pressed and let go alone. It opens the Apps panel, so it isn't a key you can pick.
+pub const TAP: u32 = 32;
 /// Longest gap between the two taps of a double tap, in ms.
 const TAP_MS: u64 = 400;
 /// The keys a double tap can use, by side: the hook tells left from right.
@@ -137,11 +139,18 @@ pub fn resolve(cfg: &Config) -> Vec<(u32, u32, Do)> {
     let m = mod_name(cfg);
     let mut out: Vec<(u32, u32, Do)> = vec![];
     let mut add = |k: &str, d: Do| if let Some((mods, vk)) = parse(k) { if !out.iter().any(|o| o.0 == mods && o.1 == vk) { out.push((mods, vk, d)); } };
-    for b in BINDS { for k in keys_of(cfg, b) { add(&k, (b.act)()); } }
+    let finder = crate::macos::finder::on(cfg);
+    for b in BINDS { for k in keys_of(cfg, b) { add(&k, if finder && b.id == "files" { Do::Zor("finder new".into()) } else { (b.act)() }); } }
+    if finder { add("Win+E", Do::Zor("finder new".into())); }
     for n in 1..=10 {
         let key = n % 10;
         add(&format!("{m}+{key}"), Do::Wm(format!("focus --workspace {n}")));
         add(&format!("{m}+Shift+{key}"), Do::Wm(format!("move --workspace {n}")));
+    }
+    // where the Start menu would open
+    if crate::macos::apps_on(cfg) {
+        add("Ctrl+Esc", Do::Zor("open apps".into()));
+        for vk in [0x5B, 0x5C] { out.push((TAP, vk, Do::Zor("open apps".into()))); }
     }
     out
 }
@@ -265,7 +274,11 @@ impl Tracker {
             if down { self.held.push(vk); }
             if repeat { return Out::Pass; }
             if !down {
-                if self.alone == Some(vk) { self.alone = None; self.tapped = Some((vk, now)); }
+                if self.alone == Some(vk) {
+                    self.alone = None;
+                    self.tapped = Some((vk, now));
+                    if let (true, Some(i)) = (self.held.is_empty() && !recording, combos.iter().position(|c| *c == (TAP, vk))) { return Out::Fire(i); }
+                }
                 return Out::Pass;
             }
             // another modifier between the taps doesn't count: AltGr sends a Ctrl with every Right Alt
@@ -276,7 +289,7 @@ impl Tracker {
                 if let Some(i) = combos.iter().position(|c| *c == (DOUBLE, vk)) { return Out::Fire(i); }
             }
             self.alone = Some(vk);
-            return if combos.contains(&(DOUBLE, vk)) { Out::Quiet } else { Out::Pass };
+            return if combos.contains(&(DOUBLE, vk)) || combos.contains(&(TAP, vk)) { Out::Quiet } else { Out::Pass };
         }
         if down { self.alone = None; self.tapped = None; }
         if !down { return match self.eaten.iter().position(|e| *e == vk) { Some(i) => { self.eaten.remove(i); Out::Swallow } None => Out::Pass }; }
@@ -375,6 +388,8 @@ unsafe extern "system" fn hook(code: i32, wp: windows::Win32::Foundation::WPARAM
     use windows::Win32::{Foundation::LRESULT, UI::Input::KeyboardAndMouse::GetAsyncKeyState, UI::WindowsAndMessaging::{CallNextHookEx, KBDLLHOOKSTRUCT, LLKHF_INJECTED, WM_KEYDOWN, WM_SYSKEYDOWN}};
     if code >= 0 {
         let k = &*(lp.0 as *const KBDLLHOOKSTRUCT);
+        // typed by a program too: the on-screen keyboard and remote control count as the user here
+        crate::macos::finder::explorer::key(matches!(wp.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN), k.vkCode, k.time);
         if k.flags.0 & LLKHF_INJECTED.0 == 0 {
             let down = matches!(wp.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
             if !down {
@@ -485,6 +500,32 @@ mod tests {
     use super::*;
 
     fn cfg(json: &str) -> Config { Config::parse(json) }
+
+    #[test]
+    fn a_lone_windows_key_opens_apps_and_its_combos_still_work() {
+        const E: u32 = b'E' as u32;
+        let all = resolve(&cfg(r#"{"modKey":"alt","desktop":{"coastal":true}}"#));
+        let act = |m, v| all.iter().find(|c| c.0 == m && c.1 == v).map(|c| c.2.clone());
+        assert_eq!(act(TAP, 0x5B), Some(Do::Zor("open apps".into())));
+        assert_eq!((act(WIN, E), act(ALT, E)), (Some(Do::Zor("finder new".into())), Some(Do::Zor("finder new".into()))));
+        let combos: Vec<(u32, u32)> = all.iter().map(|c| (c.0, c.1)).collect();
+        let tap = combos.iter().position(|c| *c == (TAP, 0x5B)).unwrap();
+        let mut t = Tracker::new();
+        assert_eq!(t.event(true, 0x5B, &combos, false), Out::Quiet, "Start must not open on its release");
+        assert_eq!(t.event(true, 0x5B, &combos, false), Out::Pass, "held down");
+        assert_eq!(t.event(false, 0x5B, &combos, false), Out::Fire(tap));
+        // Win+L, a key we don't handle
+        t.event(true, 0x5B, &combos, false);
+        assert_eq!(t.event(true, b'L' as u32, &combos, false), Out::Pass);
+        t.event(false, b'L' as u32, &combos, false);
+        assert_eq!(t.event(false, 0x5B, &combos, false), Out::Pass);
+        // Ctrl held as well
+        t.event(true, 0xA2, &combos, false);
+        t.event(true, 0x5B, &combos, false);
+        assert_eq!(t.event(false, 0x5B, &combos, false), Out::Pass);
+        assert!(!resolve(&cfg("{}")).iter().any(|c| c.0 == TAP), "the Start menu stays without the macOS bar");
+        assert!(!resolve(&cfg(r#"{"desktop":{"coastal":true,"coastalOptions":{"apps":false}}}"#)).iter().any(|c| c.0 == TAP));
+    }
     const I: u32 = b'I' as u32;
 
     #[test]

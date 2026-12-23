@@ -87,6 +87,20 @@ fn blur(src: &[u8], w: usize, h: usize, r: usize) -> Vec<u8> {
     a
 }
 
+/// Blur a region of the wallpaper with its surrounding pixels available to the filter.
+/// Coordinates are pixels in the decoded wallpaper, which is already fitted to the display.
+pub fn blur_region(wallpaper: &Pixmap, rect: tiny_skia::IntRect, radius: usize) -> Option<Pixmap> {
+    let pad = radius as i32 * 3;
+    let (x, y) = ((rect.left() - pad).max(0), (rect.top() - pad).max(0));
+    let right = (rect.right() + pad).min(wallpaper.width() as i32);
+    let bottom = (rect.bottom() + pad).min(wallpaper.height() as i32);
+    let padded = tiny_skia::IntRect::from_ltrb(x, y, right, bottom)?;
+    let region = wallpaper.clone_rect(padded)?;
+    let soft = blur(region.data(), region.width() as usize, region.height() as usize, radius);
+    let soft = Pixmap::from_vec(soft, padded.size())?;
+    soft.clone_rect(tiny_skia::IntRect::from_xywh(rect.left() - x, rect.top() - y, rect.width(), rect.height())?)
+}
+
 /// Bilinear sample of an RGBA buffer at (x, y) (px), edge pixels repeated; channel `ch` as 0..1.
 fn sample(a: &[u8], w: usize, h: usize, x: f32, y: f32, ch: usize) -> f32 {
     let (x, y) = (x.clamp(0.0, w as f32 - 1.0), y.clamp(0.0, h as f32 - 1.0));
@@ -187,6 +201,23 @@ mod tests {
         assert!(!trim_idle(std::time::Duration::from_secs(60)), "fresh wallpaper stays");
         assert!(trim_idle(std::time::Duration::ZERO), "idle wallpaper goes");
         assert!(WALL.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn dock_region_blurs_across_its_edges_and_stays_aligned() {
+        use tiny_skia::{IntRect, IntSize};
+        let mut source = flat(34, 32, [18, 18, 18]);
+        for row in source.data_mut().chunks_exact_mut(34 * 4) {
+            row[16 * 4..17 * 4].copy_from_slice(&[255, 255, 255, 255]);
+        }
+        let radius = 3;
+        let full = Pixmap::from_vec(blur(source.data(), 34, 32, radius), IntSize::from_wh(34, 32).unwrap()).unwrap();
+        for r in [IntRect::from_xywh(17, 20, 12, 12).unwrap(), IntRect::from_xywh(25, 0, 9, 32).unwrap()] {
+            let result = blur_region(&source, r, radius).unwrap();
+            assert_eq!(result.data(), full.clone_rect(r).unwrap().data());
+        }
+        let r = IntRect::from_xywh(17, 20, 12, 12).unwrap();
+        assert!(blur_region(&source, r, radius).unwrap().data()[0] > 18, "an edge can receive light from outside the shelf");
     }
 
     fn flat(w: u32, h: u32, rgb: [u8; 3]) -> Pixmap {

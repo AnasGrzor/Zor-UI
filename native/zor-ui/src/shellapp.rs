@@ -18,7 +18,7 @@ use windows::Win32::UI::Shell::Common::IObjectArray;
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow, PROPERTYKEY};
 use windows::Win32::UI::Shell::{
     ApplicationDocumentLists, IApplicationDocumentLists, IShellItem, IShellItemImageFactory, IShellLinkW, SHCreateItemInKnownFolder, SHCreateMemStream,
-    SHLoadIndirectString, ShellLink, ADLT_RECENT, FOLDERID_AppsFolder, KNOWN_FOLDER_FLAG, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY,
+    IEnumShellItems, SHCreateItemFromParsingName, SHGetKnownFolderItem, SHLoadIndirectString, ShellLink, ADLT_RECENT, BHID_EnumItems, SIGDN_PARENTRELATIVEPARSING, SIIGBF_THUMBNAILONLY, FOLDERID_AppsFolder, KNOWN_FOLDER_FLAG, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY,
     SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
 };
 
@@ -32,7 +32,7 @@ pub const JUMP_TASKS: usize = 6;
 /// Cached lookups are dropped past this many entries (window handles come and go).
 const CACHE_MAX: usize = 512;
 
-fn com() { unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); } }
+pub fn com() { unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); } }
 
 fn prop_string(store: &IPropertyStore, key: &PROPERTYKEY) -> Option<String> {
     unsafe {
@@ -92,25 +92,111 @@ pub fn aumid_name(aumid: &str) -> Option<String> {
 
 /// The Start-menu icon of AUMID `aumid` at `px` × `px`, premultiplied BGRA like the canvas's images.
 pub fn aumid_icon(aumid: &str, px: u32) -> Option<Pixmap> {
-    let item = apps_item(aumid)?;
+    let icon = item_icon(&apps_item(aumid)?, px);
+    if icon.is_none() { log::line(&format!("dock: no Start-menu icon for app {aumid}")); }
+    icon
+}
+
+/// The icon Explorer shows for a file or shortcut, at `px` × `px`.
+pub fn file_icon(path: &str, px: u32) -> Option<Pixmap> {
+    com();
+    let item: IShellItem = unsafe { SHCreateItemFromParsingName(&HSTRING::from(path), None) }.ok()?;
+    item_icon(&item, px)
+}
+
+fn item_icon(item: &IShellItem, px: u32) -> Option<Pixmap> {
     let f: IShellItemImageFactory = item.cast().ok()?;
-    let bmp = unsafe { f.GetImage(SIZE { cx: px as i32, cy: px as i32 }, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK) };
-    let Ok(bmp) = bmp else { log::line(&format!("dock: no Start-menu icon for app {aumid}")); return None };
-    let px_data = bitmap_bgra(bmp, px);
+    let bmp = unsafe { f.GetImage(SIZE { cx: px as i32, cy: px as i32 }, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK) }.ok()?;
+    let raw = bitmap_raw(bmp);
     unsafe { let _ = windows::Win32::Graphics::Gdi::DeleteObject(bmp); }
-    let mut v = px_data?;
+    let (w, h, mut v) = raw?;
     premultiply(&mut v);
-    Pixmap::from_vec(v, IntSize::from_wh(px, px)?)
+    Pixmap::from_vec(fit(&v, w as usize, h as usize, px as usize), IntSize::from_wh(px, px)?)
+}
+
+/// A program's icon at `BIG` px. Windows centres an icon that has no large picture in an empty frame, so that one is
+/// taken at its own size and enlarged.
+pub const BIG: u32 = 256;
+pub fn big_icon(path: &str) -> Option<Pixmap> {
+    let icon = file_icon(path, BIG)?;
+    let edge = |p: usize| { let (x, y) = (p as u32 % BIG, p as u32 / BIG); x.min(y).min(BIG - 1 - x).min(BIG - 1 - y) };
+    let margin = icon.pixels().iter().enumerate().filter(|(_, p)| p.alpha() > 8).map(|(i, _)| edge(i)).min()?;
+    if margin < BIG / 4 { return Some(icon); }
+    let small = file_icon(path, BIG - 2 * margin)?;
+    let mut out = Pixmap::new(BIG, BIG)?;
+    let k = BIG as f32 / small.width() as f32;
+    let paint = tiny_skia::PixmapPaint { quality: tiny_skia::FilterQuality::Bicubic, ..Default::default() };
+    out.draw_pixmap(0, 0, small.as_ref(), &paint, tiny_skia::Transform::from_scale(k, k), None);
+    Some(out)
+}
+
+/// The picture Explorer shows for a file's contents (an image, a video, a PDF), at most `px` on its longer side.
+/// None: Windows has none for this file.
+pub fn thumbnail(path: &str, px: u32) -> Option<Pixmap> {
+    com();
+    unsafe {
+        let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path), None).ok()?;
+        let bmp = item.cast::<IShellItemImageFactory>().ok()?.GetImage(SIZE { cx: px as i32, cy: px as i32 }, SIIGBF_THUMBNAILONLY).ok()?;
+        let raw = bitmap_raw(bmp);
+        let _ = windows::Win32::Graphics::Gdi::DeleteObject(bmp);
+        let (w, h, mut v) = raw?;
+        // some handlers leave the alpha at zero in a solid picture
+        if v.chunks(4).all(|p| p[3] == 0) { for p in v.chunks_mut(4) { p[3] = 255; } }
+        premultiply(&mut v);
+        Pixmap::from_vec(v, IntSize::from_wh(w as u32, h as u32)?)
+    }
+}
+
+/// Every app in the Start menu, desktop and Store alike: its name and its AUMID.
+pub fn installed() -> Vec<(String, String)> {
+    com();
+    let mut out = vec![];
+    let r = (|| -> windows::core::Result<()> { unsafe {
+        let folder: IShellItem = SHGetKnownFolderItem(&FOLDERID_AppsFolder, KNOWN_FOLDER_FLAG(0), None)?;
+        let all: IEnumShellItems = folder.BindToHandler(None, &BHID_EnumItems)?;
+        loop {
+            let (mut one, mut n) = ([None], 0);
+            if all.Next(&mut one, Some(&mut n)).is_err() || n == 0 { return Ok(()); }
+            let Some(item) = one[0].take() else { return Ok(()) };
+            let text = |kind| item.GetDisplayName(kind).ok().and_then(|p| { let s = p.to_string().ok(); CoTaskMemFree(Some(p.0 as _)); s });
+            if let (Some(name), Some(id)) = (text(SIGDN_NORMALDISPLAY), text(SIGDN_PARENTRELATIVEPARSING)) { out.push((name, id)); }
+        }
+    } })();
+    if let Err(e) = r { log::line(&format!("apps: Windows did not list the Start menu: {}", e.message())); }
+    out
 }
 
 /// A 32-bit bitmap's pixels as top-down BGRA, scaled to `px` × `px`.
-fn bitmap_bgra(bmp: windows::Win32::Graphics::Gdi::HBITMAP, px: u32) -> Option<Vec<u8>> {
+/// Premultiplied pixels resized to `px` x `px`, each target pixel the average of the source area it covers.
+fn fit(src: &[u8], w: usize, h: usize, px: usize) -> Vec<u8> {
+    if (w, h) == (px, px) { return src.to_vec(); }
+    // the source pixels under target pixel `i`, each with its covered share
+    let spans = |n: usize| -> Vec<Vec<(usize, f32)>> {
+        let k = n as f32 / px as f32;
+        (0..px).map(|i| {
+            let (a, b) = (i as f32 * k, (i + 1) as f32 * k);
+            (a as usize..(b.ceil() as usize).min(n)).map(|s| (s, (b.min(s as f32 + 1.0) - a.max(s as f32)) / k)).collect()
+        }).collect()
+    };
+    let (xs, ys) = (spans(w), spans(h));
+    let mut out = Vec::with_capacity(px * px * 4);
+    for row in &ys {
+        for col in &xs {
+            let mut sum = [0.5f32; 4];
+            for &(y, v) in row { for &(x, u) in col { for (c, s) in sum.iter_mut().enumerate() { *s += src[(y * w + x) * 4 + c] as f32 * u * v; } } }
+            out.extend(sum.map(|s| s as u8));
+        }
+    }
+    out
+}
+
+/// A 32-bit bitmap's width, height and pixels as top-down BGRA.
+fn bitmap_raw(bmp: windows::Win32::Graphics::Gdi::HBITMAP) -> Option<(i32, i32, Vec<u8>)> {
     use windows::Win32::Graphics::Gdi::{BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetObjectW, SelectObject, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, SRCCOPY};
     unsafe {
         let mut info = BITMAP::default();
         if GetObjectW(bmp, std::mem::size_of::<BITMAP>() as i32, Some(&mut info as *mut _ as *mut _)) == 0 || info.bmBitsPixel != 32 { return None; }
         let (w, h) = (info.bmWidth, info.bmHeight.abs());
-        // read the source as top-down BGRA, then pick the nearest pixel for each target pixel (it is near the asked size)
         let bi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
         let dc = CreateCompatibleDC(None);
         let mut bits = std::ptr::null_mut();
@@ -125,16 +211,7 @@ fn bitmap_bgra(bmp: windows::Win32::Graphics::Gdi::HBITMAP, px: u32) -> Option<V
         let _ = DeleteObject(dib);
         let _ = DeleteDC(src_dc);
         let _ = DeleteDC(dc);
-        let mut out = vec![0u8; (px * px * 4) as usize];
-        for y in 0..px {
-            for x in 0..px {
-                let (sx, sy) = ((x as i32 * w / px as i32).min(w - 1), (y as i32 * h / px as i32).min(h - 1));
-                let s = ((sy * w + sx) * 4) as usize;
-                let d = ((y * px + x) * 4) as usize;
-                out[d..d + 4].copy_from_slice(&src[s..s + 4]);
-            }
-        }
-        Some(out)
+        Some((w, h, src))
     }
 }
 

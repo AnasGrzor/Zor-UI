@@ -16,13 +16,13 @@ use std::sync::Arc;
 
 /// The lyrics / cover cards are wider than the rest (`body[data-card="lyrics"] #col`).
 pub const W2: f32 = 428.0;
-const PREV: u32 = 1;
-const PP: u32 = 2;
-const NEXT: u32 = 3;
-const SEEK: u32 = 4;
-const MUTE: u32 = 5;
-const VOL: u32 = 6;
-const LYR: u32 = 7;
+pub(super) const PREV: u32 = 1;
+pub(super) const PP: u32 = 2;
+pub(super) const NEXT: u32 = 3;
+pub(super) const SEEK: u32 = 4;
+pub(super) const MUTE: u32 = 5;
+pub(super) const VOL: u32 = 6;
+pub(super) const LYR: u32 = 7;
 const NONE_H: f32 = 16.0 + 20.0 + 16.0; // .np-none: padding 16, 20 px icon
 const WHITE: Color = 0xFFFF_FFFF;
 
@@ -39,11 +39,11 @@ pub struct Np {
     heights: Option<(Arc<Lyrics>, u32, Vec<f32>)>,
     scroll: ui::Scroll,
     plain_h: f32,
-    seek: R,
-    scrub: ui::Scrub,
-    vol: R,
+    pub(super) seek: R,
+    pub(super) scrub: ui::Scrub,
+    pub(super) vol: R,
     mix: AppMix,
-    drag_v: Option<f32>,
+    pub(super) drag_v: Option<f32>,
     /// ms between repaints the card wants right now (0: still).
     pub anim: u32,
 }
@@ -57,14 +57,19 @@ impl Np {
 
 /// Debug builds only: `ZORUI_SAMPLE_ART=<picture>` gives `zorui.exe --render` a cover to draw.
 #[cfg(debug_assertions)]
-fn sampled(mut m: Media) -> Media {
+pub(super) fn sampled(mut m: Media) -> Media {
     if let Some(b) = std::env::var_os("ZORUI_SAMPLE_ART").and_then(|p| std::fs::read(p).ok()) { m.art = Some(Arc::new(b)); }
     m
 }
 #[cfg(not(debug_assertions))]
-fn sampled(m: Media) -> Media { m }
+pub(super) fn sampled(m: Media) -> Media { m }
 
-fn session(cx: &Ctx) -> Option<&Media> { cx.media.as_ref().filter(|m| !m.title.is_empty()) }
+pub(super) fn session(cx: &Ctx) -> Option<&Media> { cx.media.as_ref().filter(|m| !m.title.is_empty()) }
+
+/// A made-up song's words for Settings and `--render`.
+pub(super) fn sample_lyrics() -> Lyr {
+    Lyr::Found(Arc::new(Lyrics::Synced((0..12).map(|i| (i as f64 * 12.0, format!("Sample lyric line number {}", i + 1))).collect())))
+}
 
 /// fmtTime() in core.js.
 pub fn fmt_time(s: f64) -> String {
@@ -160,7 +165,7 @@ fn same_art(a: Option<&Arc<Vec<u8>>>, b: Option<&Arc<Vec<u8>>>) -> bool {
 }
 
 impl Np {
-    fn art_for(&mut self, g: &Gfx, m: &Media, px: u32) -> Option<&Pixmap> {
+    pub(super) fn art_for(&mut self, g: &Gfx, m: &Media, px: u32) -> Option<&Pixmap> {
         let bytes = m.art.as_ref()?;
         if self.art.as_ref().is_none_or(|a| !Arc::ptr_eq(&a.0, bytes) || a.1 != px) {
             self.art = g.load_image_bytes(bytes, px, px).map(|p| (bytes.clone(), px, p));
@@ -169,7 +174,7 @@ impl Np {
     }
 
     /// The playing app's volume: (level, muted, is the app's own). None: nothing to show.
-    fn volume(&self, cx: &Ctx) -> Option<(f32, bool, bool)> { self.mix.level(cx) }
+    pub(super) fn volume(&self, cx: &Ctx) -> Option<(f32, bool, bool)> { self.mix.level(cx) }
 
     fn app_name(&self, cx: &Ctx) -> Option<String> { self.mix.app(cx).map(|a| a.0) }
 
@@ -218,7 +223,7 @@ impl Np {
     }
 
     /// Polls the mixer every 4 s while this card lives (apps start and stop playing).
-    fn poll_mixer(&mut self, cx: &Ctx) { self.mix.poll(cx); }
+    pub(super) fn poll_mixer(&mut self, cx: &Ctx) { self.mix.poll(cx); }
 
     pub fn paint(&mut self, c: &mut Canvas, cx: &Ctx, id: &str, back: Option<&Pixmap>) {
         let t = &cx.theme;
@@ -303,7 +308,7 @@ impl Np {
         }
     }
 
-    fn lyr_state(&self, cx: &Ctx, m: &Media) -> Option<Lyr> {
+    pub(super) fn lyr_state(&self, cx: &Ctx, m: &Media) -> Option<Lyr> {
         #[cfg(debug_assertions)]
         if std::env::var_os("ZORUI_SAMPLE").is_some() { // `--render` has no network: a made-up song
             let l: Vec<(f64, String)> = (0..12).map(|i| (i as f64 * 7.0, format!("Sample lyric line number {i}, a little long to wrap around"))).collect();
@@ -412,7 +417,7 @@ impl Np {
     /// `.lyr`: synced lyrics with the current line in the middle and a slide when it changes, plain lyrics as a scrolling list,
     /// or a status line. `centre`: lyrics card (centred, padding 3/10) vs cover card (left, padding-right 18 %).
     #[allow(clippy::too_many_arguments)] // the args mirror the callers; a signature refactor is out of scope
-    fn paint_lyr(&mut self, c: &mut Canvas, cx: &Ctx, r: R, lyr: Option<&Lyr>, pos: f64, playing: bool, fg: Color, centre: bool, cur_size: f32) {
+    pub(super) fn paint_lyr(&mut self, c: &mut Canvas, cx: &Ctx, r: R, lyr: Option<&Lyr>, pos: f64, playing: bool, fg: Color, centre: bool, cur_size: f32) {
         let now = hub::now_ms();
         let msg = |c: &mut Canvas, s: &str| c.text(s, r, txt(13.0, 400), alpha(fg, 0.6), Align::Center);
         let lyr = match lyr {

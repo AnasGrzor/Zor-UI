@@ -10,7 +10,7 @@
 
 mod form;
 mod keyboard;
-mod layout;
+pub(crate) mod layout;
 mod pages;
 mod registry;
 mod wallpaper;
@@ -194,6 +194,10 @@ pub struct Settings {
     we_type: String,
     imgs: HashMap<String, Option<tiny_skia::Pixmap>>,
     wallpaper_preview: Option<pages::WallpaperPreview>,
+    coastal_previews: Vec<pages::CoastalPreview>,
+    /// The macOS widgets of the preview, each with its picture and the settings that picture was drawn from.
+    mac_cards: HashMap<String, (crate::desk::Card, String, crate::gfx::Pixmap)>,
+    island_preview_ctx: Option<Box<Ctx>>,
     bl: Option<Bl>,
     bl_focus: Option<String>,
     bl_geo: Vec<(String, R, Vec<(String, R)>)>,
@@ -267,7 +271,8 @@ impl Settings {
             nav_collapsed: false, page_scrolls: HashMap::new(), inbox: Inbox::default(), cfgc: Config::parse(""),
             over: HashMap::new(), glass_prev: None, buddy_sprites: Default::default(), creator_prev: None, creator_sprites: Default::default(), acts: vec![], fields: HashMap::new(), focus: None, keyboard: keyboard::Keyboard::default(), active: true, menu: None, picker: None, pick_path: None, sl: None, drag_val: None, toast: None, flash: None,
             busy: String::new(), info: Info::default(), wallpaper_draft: None, wallpaper_preview_cache: vec![], online: Load::Idle, local: Load::Idle, we: Load::Idle, we_list: Load::Idle, keys: Load::Idle, rec: None, claude: Load::Idle, claude_arm: None, mons: Load::Idle, wmons: Load::Idle,
-            models: Load::Idle, we_type: "all".into(), imgs: HashMap::new(), wallpaper_preview: None, bl: None, bl_focus: None, bl_geo: vec![], rendering: env.is_some(), index: vec![], sections: vec![], section_tabs: HashMap::new(),
+            models: Load::Idle, we_type: "all".into(), imgs: HashMap::new(), wallpaper_preview: None, coastal_previews: Default::default(), mac_cards: HashMap::new(),
+            island_preview_ctx: None, bl: None, bl_focus: None, bl_geo: vec![], rendering: env.is_some(), index: vec![], sections: vec![], section_tabs: HashMap::new(),
         };
         if std::env::var("ZORUI_RENDER_DEMO").is_ok() { s.demo(); }
         // `--render settings` with ZORUI_RENDER_SECTION=<tab title> shows that tab of the page
@@ -334,7 +339,14 @@ impl Settings {
             return Value::Null;
         }
         if let Some((v, _)) = self.over.get(path) { return v.clone(); }
-        match cfg.get(path) { Value::Null => default_for(path), v => v.clone() }
+        match cfg.get(path) {
+            Value::Null if path == "desktop.coastalOptions.clockTransparency" => {
+                let style = self.lookup(cfg, "desktop.coastalClock");
+                json!(crate::desk::coastal::ClockStyle::parse(style.as_str().unwrap_or("")).default_transparency())
+            }
+            Value::Null => default_for(path),
+            v => v.clone(),
+        }
     }
     pub fn get(&self, cx: &Ctx, path: &str) -> Value { self.lookup(&cx.cfg, path) }
     pub fn gb(&self, cx: &Ctx, path: &str) -> bool {
@@ -558,8 +570,15 @@ impl Settings {
         let text = f.tb.text.clone();
         match f.kind {
             Kind::Text { list } if text != f.orig => {
+                if matches!(key, "desktop.coastalOptions.dayAt" | "desktop.coastalOptions.nightAt") &&
+                    crate::desk::coastal::minute(text.trim()).is_none() {
+                    self.toast("Enter a valid 24-hour time, such as 06:30");
+                    return;
+                }
                 f.orig = text.clone();
-                let v = if list { json!(text.split(',').map(str::trim).filter(|s| !s.is_empty()).collect::<Vec<_>>()) } else { json!(text) };
+                let v = if list { json!(text.split(',').map(str::trim).filter(|s| !s.is_empty()).collect::<Vec<_>>()) }
+                    else if matches!(key, "desktop.coastalOptions.dayAt" | "desktop.coastalOptions.nightAt") { json!(text.trim()) }
+                    else { json!(text) };
                 self.set(key, v);
                 if !key.starts_with("$theme.") { self.toast("Saved"); }
             }
@@ -748,15 +767,35 @@ impl Settings {
             "pick-image" => {
                 let slot = arg.clone();
                 // Generate a unique destination when invoked, keeping control identity stable across paints.
-                let destination = if arg.starts_with("buddy-") { format!("{arg}-{}", hub::now_ms() as i64) } else { arg };
+                let destination = if arg.starts_with("buddy-") || matches!(arg.as_str(), "coastal-day" | "coastal-night") {
+                    format!("{arg}-{}", hub::now_ms() as i64)
+                } else { arg };
                 store::bridge(cx, &inbox, "pick-image", vec![destination], move |s, r| {
                     if let (Some(f), Some(k)) = (r["file"].as_str(), slot.strip_prefix("buddy-").and_then(|r| r.split('-').next())) {
                         s.set(&format!("buddies.{k}.image"), json!(f));
                     } else if let Some(f) = r["file"].as_str() {
+                        if matches!(slot.as_str(), "coastal-day" | "coastal-night") {
+                            s.set(if slot == "coastal-day" { "desktop.coastalOptions.wallDay" } else { "desktop.coastalOptions.wallNight" }, json!(f));
+                            return;
+                        }
                         s.set(&if slot == "greet" { "desktop.greet.file".to_string() } else { format!("desktop.images.{slot}.file") }, json!(f));
                         s.show_card(&slot);
                     } else if let Some(e) = r["error"].as_str() { s.toast(e); }
                 });
+            }
+            "coastal-reset-wall" => {
+                let path = if arg == "night" { "desktop.coastalOptions.wallNight" } else { "desktop.coastalOptions.wallDay" };
+                self.set(path, json!(""));
+            }
+            "coastal-reset-widgets" => {
+                cx.state.update(|v| {
+                    if let Some(positions) = v["deskPos"].as_object_mut() {
+                        positions.retain(|key, _| crate::desk::mac::card_of(key).is_none());
+                    }
+                });
+                self.set("desktop.layoutReset", json!(hub::now_ms() as i64));
+                crate::log::line("coastal desktop: reset widget positions");
+                self.toast("Widget positions reset");
             }
             "wall-image" => { self.set(&format!("desktop.images.{arg}.file"), json!("wallpaper.jpg")); self.show_card(&arg); }
             "tz" => {
@@ -1220,7 +1259,16 @@ impl Settings {
         }
     }
 
-    fn layout_now(&self) -> layout::Layout { layout::bar_layout(&self.lookup(&self.cfgc, "bar.modules"), self.cfgc.bool("showNetSpeed")) }
+    fn layout_now(&self) -> layout::Layout { self.configured_bar_layout(&self.cfgc) }
+
+    fn configured_bar_layout(&self, base: &Config) -> layout::Layout {
+        let mut cfg = base.clone();
+        for key in ["position", "modules"] {
+            cfg.0["bar"][key] = self.lookup(base, &format!("bar.{key}"));
+        }
+        cfg.0["showNetSpeed"] = self.lookup(base, "showNetSpeed");
+        crate::bar::layout(&cfg)
+    }
 
     /// The palette the picked colour would give, painted over the whole window until the picker closes (nothing is written).
     fn update_preview(&mut self) {
@@ -1639,7 +1687,7 @@ impl Settings {
         // .me
         let av = R::new(x + 6.0, y0 + 6.0, 42.0, 42.0);
         p.c.circle(av.x + 21.0, av.y + 21.0, 21.0, p.col("primaryContainer"));
-        let file = self.gs(p.cx, "desktop.greet.file"); // the Avatar picture (Desktop > Greeting card)
+        let file = self.gs(p.cx, "desktop.greet.file"); // the Avatar picture (Widgets > Greeting card)
         // a picture that does not decode leaves the circle empty, so it falls back to the initial like no picture at all
         if !(avatar_is_picture(&file) && self.picture(p, &conf::pack_dir().join("images").join(&file), av, 21.0)) {
             p.c.text(&avatar_initial(&name), av, txt(18.0, 600), p.col("onPrimaryContainer"), Align::Center);

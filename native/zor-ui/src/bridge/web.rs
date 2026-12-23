@@ -671,7 +671,7 @@ fn int_or(v: &Value, default: i64) -> i64 {
 /// Preset widget key -> native desktop card id.
 const CARD_IDS: [(&str, &str); 15] = [("clock", "clock"), ("weather", "weather"), ("calendar", "calendar"), ("userCard", "greet"), ("media", "media"), ("resources", "resources"),
     ("worldClock", "worldclock"), ("todo", "todo"), ("notes", "notes"), ("timers", "timer"), ("customText", "text"), ("imageCard", "image1"), ("customImage", "image2"),
-    ("images", "image3"), ("sticker", "sticker")];
+    ("images", crate::desk::IMAGE_CONVERTER), ("sticker", "sticker")];
 
 /// Enabled desktop widgets in a preset that this app has no card for (`visualizer` is handled separately).
 fn unsupported_from_end4(preset: &Value) -> Vec<String> {
@@ -790,13 +790,25 @@ fn extras_from_end4(preset: &Value, cfg: &Value) -> serde_json::Map<String, Valu
 fn desktop_from_end4(pw: &Value, mut desktop: Value) -> Value {
     if pw.is_object() && desktop.is_object() {
         desktop["widgets"] = json!(CARD_IDS.iter().filter(|(k, _)| truthy(&pw[*k]["enable"])).map(|(_, id)| *id).collect::<Vec<_>>());
-        if let Some(st) = pw["clock"]["style"].as_str().filter(|s| ["cookie", "digital", "pixel"].contains(s)) { desktop["clock"] = json!(st); }
+        if let Some(st) = pw["clock"]["style"].as_str().filter(|s| ["cookie", "digital", "pixel", "daily"].contains(s)) {
+            desktop["clock"] = json!(st);
+            if st == "daily" {
+                let variant = pw["clock"]["daily"]["variant"].as_str().unwrap_or_default();
+                desktop["dailyClock"] = json!(crate::desk::daily::Variant::parse(variant).id());
+            }
+        }
         if let Some(t) = pw["customText"]["content"].as_str() { desktop["text"] = json!(t); }
         if let Some(v) = pw["clock"]["digital"]["vertical"].as_bool() { desktop["clockVertical"] = json!(v); }
         // "<rows>x<cols>" cell sizes of the cards that have a big layout
-        // resources has no size in a preset: it is always a row of three tiles
         let sizes: serde_json::Map<String, Value> = CARD_IDS.iter().filter(|(k, _)| truthy(&pw[*k]["enable"]))
-            .filter_map(|(k, id)| Some((id.to_string(), if *k == "resources" { "1x3".into() } else { pw[*k]["sizeMode"].as_str().filter(|m| m.len() == 3 && m.contains('x'))?.into() }))).collect();
+            .filter_map(|(k, id)| {
+                let mode = if *k == "resources" {
+                    if truthy(&pw[*k]["vertical"]) { "3x1" } else { "1x3" }
+                } else {
+                    pw[*k]["sizeMode"].as_str().filter(|m| m.len() == 3 && m.contains('x'))?
+                };
+                Some((id.to_string(), json!(mode)))
+            }).collect();
         desktop["sizes"] = Value::Object(sizes);
         // world clock cities
         let zones: Vec<&str> = pw["worldClock"]["timezones"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
@@ -899,6 +911,13 @@ fn preset_apply_online(cfg: &Config, name: &str) -> Value {
         let preset = get_json_e(&format!("{RAW}/main/presets/{q}/{q}.json"), &[], 20)?;
         crate::log::line(&format!("preset {name}: json fetched"));
         let mapped = windows_settings_from_end4(&preset, &raw_config()["visualizer"]);
+        let desktop = &mapped["config"]["desktop"];
+        if let Some(layout) = desktop["sizes"]["resources"].as_str() {
+            crate::log::line(&format!("preset {name}: Resources grid {layout}"));
+        }
+        if desktop["clock"] == "daily" {
+            crate::log::line(&format!("preset {name}: Daily clock variant {}", desktop["dailyClock"]));
+        }
         let mut wall = None;
         if let Some(w) = mapped["wallpaper"].as_str().filter(|w| !w.is_empty()) {
             let file = w.rsplit(['/', '\\']).next().unwrap_or(w);
@@ -958,17 +977,34 @@ fn preset_save(name: &str) -> Value {
 
 fn preset_apply_local(cfg: &Config, pid: &str) -> Value {
     crate::log::line(&format!("preset {pid}: apply local"));
-    let p = load_json(&root().join("presets").join(safe_id(pid)).join("preset.json"), Value::Null);
+    let mut p = load_json(&root().join("presets").join(safe_id(pid)).join("preset.json"), Value::Null);
     if !truthy(&p) { return err("preset not found"); }
+    if restore_cached_preset_converter(&mut p) {
+        crate::log::line(&format!("preset {pid}: restored the image converter from a cached community preset"));
+    }
     let wall = p["wallpaper"].as_str().filter(|w| !w.is_empty() && Path::new(w).exists());
     let scheme = p.get("scheme").and_then(Value::as_str).unwrap_or("auto");
-    let mapped = json!({ "scheme": scheme, "config": p.get("config").cloned().unwrap_or(json!({})) });
+    let mapped = json!({ "scheme": scheme, "config": p.get("config").cloned().unwrap_or(json!({})), "positions": p["positions"] });
     if let (None, Some(color)) = (wall, p["color"].as_str().filter(|c| !c.is_empty())) {
         merge_config(&mapped["config"]);
         let mode = p.get("mode").and_then(Value::as_str).unwrap_or("dark");
         return json!({ "ok": true, "theme": run_switchwall(cfg, &["-Color", color, "-Scheme", scheme, "-Mode", mode]) });
     }
     json!({ "ok": true, "theme": apply_settings(cfg, &mapped, wall, p["mode"].as_str()) })
+}
+
+/// Older community downloads saved the converter as Image 3. User-created presets can contain a real Image 3.
+fn restore_cached_preset_converter(preset: &mut Value) -> bool {
+    if preset["from"] != "online" { return false; }
+    let Some(widgets) = preset["config"]["desktop"]["widgets"].as_array_mut() else { return false; };
+    let Some(old) = widgets.iter_mut().find(|id| **id == "image3") else { return false; };
+    *old = json!(crate::desk::IMAGE_CONVERTER);
+    if let Some(positions) = preset["positions"].as_object_mut() {
+        if let Some(position) = positions.remove("image3") {
+            positions.insert(crate::desk::IMAGE_CONVERTER.into(), position);
+        }
+    }
+    true
 }
 
 fn preset_delete(pid: &str) -> Value {
@@ -1166,21 +1202,60 @@ mod tests {
         assert!(unsupported_from_end4(&json!({})).is_empty());
     }
 
-    /// Network: every preset in the community repo maps without panicking, and the widgets we drop are only the known ones.
+    #[test]
+    fn image_converter_imports_with_its_own_position_and_keeps_manual_image_cards() {
+        let widgets = json!({ "images": { "enable": true, "x": 24, "y": 780 } });
+        let desktop = desktop_from_end4(&widgets, json!({ "images": { "image3": { "file": "photo.png" } } }));
+        assert_eq!(desktop["widgets"], json!([crate::desk::IMAGE_CONVERTER]));
+        assert_eq!(desktop["images"]["image3"]["file"], "photo.png");
+        assert_eq!(positions_from_end4(&widgets), json!({ (crate::desk::IMAGE_CONVERTER): { "x": 24, "y": 780 } }));
+        assert!(preset_images(&widgets).is_empty());
+
+        let mut saved = json!({ "from": "local", "config": { "desktop": { "widgets": ["image3"] } },
+            "positions": { "image3": { "x": 24, "y": 780 } } });
+        assert!(!restore_cached_preset_converter(&mut saved));
+        assert_eq!(saved["config"]["desktop"]["widgets"], json!(["image3"]));
+        saved["from"] = json!("online");
+        assert!(restore_cached_preset_converter(&mut saved));
+        assert_eq!(saved["config"]["desktop"]["widgets"], desktop["widgets"]);
+        assert_eq!(saved["positions"], positions_from_end4(&widgets));
+        assert!(!restore_cached_preset_converter(&mut saved));
+    }
+
+    #[test]
+    fn gallery_daily_clock_variants_are_preserved() {
+        for (upstream, native) in [("badge", "badge"), ("morning", "morning"), ("script", "script"), ("bold", "bold"), ("unknown", "badge")] {
+            let widgets = json!({ "clock": { "enable": true, "style": "daily", "daily": { "variant": upstream } } });
+            let desktop = desktop_from_end4(&widgets, json!({ "clock": "cookie" }));
+            assert_eq!(desktop["widgets"], json!(["clock"]));
+            assert_eq!(desktop["clock"], "daily");
+            assert_eq!(desktop["dailyClock"], native);
+        }
+    }
+
+    /// Network: all enabled desktop widgets in the community presets map to native cards.
     /// `cargo test -- --ignored every_community_preset` to run it.
     #[test]
     #[ignore]
     fn every_community_preset_maps() {
-        let index = get_json_e(&format!("{RAW}/gallery-data/index.json"), &[], 30).expect("index");
+        let tree = get_json_e(&format!("https://api.github.com/repos/{PRESET_REPO}/git/trees/main?recursive=1"), &[], 30).expect("gallery tree");
+        assert_eq!(tree["truncated"], false);
+        let revision = tree["sha"].as_str().expect("gallery revision");
+        let (names, _) = preset_names(&tree);
+        assert!(!names.is_empty());
         let mut dropped = std::collections::BTreeMap::<String, usize>::new();
-        for name in index["presets"].as_object().expect("presets").keys() {
+        for name in &names {
             let q = enc(name, false);
-            let Ok(p) = get_json_e(&format!("{RAW}/main/presets/{q}/{q}.json"), &[], 30) else { continue };
+            let p = get_json_e(&format!("{RAW}/{revision}/presets/{q}/{q}.json"), &[], 30)
+                .unwrap_or_else(|error| panic!("could not fetch {name}: {error}"));
             let m = windows_settings_from_end4(&p, &json!({}));
             assert!(m["config"].is_object(), "{name}");
+            for widget in m["config"]["desktop"]["widgets"].as_array().into_iter().flatten() {
+                assert!(crate::desk::PORTED.contains(&widget.as_str().unwrap()), "{name}: {widget}");
+            }
             for k in unsupported_from_end4(&p) { *dropped.entry(k).or_default() += 1; }
         }
-        println!("widgets with no native card: {dropped:?}");
+        println!("checked {} presets at {revision}; widgets with no native card: {dropped:?}", names.len());
         assert!(dropped.is_empty(), "{dropped:?}");
     }
 
@@ -1211,6 +1286,17 @@ mod tests {
         let d = desktop_from_end4(&pw, json!({}));
         assert_eq!(d["sizes"], json!({ "calendar": "2x3" }));
         assert_eq!(desktop_from_end4(&json!({ "resources": { "enable": true } }), json!({}))["sizes"], json!({ "resources": "1x3" }));
+    }
+
+    #[test]
+    fn resources_preserves_vertical_layout_and_position() {
+        let widgets = json!({ "resources": { "enable": true, "vertical": true, "x": 63, "y": 74 } });
+        let desktop = desktop_from_end4(&widgets, json!({ "sizes": { "resources": "1x3" } }));
+        assert_eq!(desktop["sizes"]["resources"], "3x1");
+        assert_eq!(desktop["widgets"], json!(["resources"]));
+        assert_eq!(positions_from_end4(&widgets)["resources"], json!({ "x": 63, "y": 74 }));
+        let disabled = json!({ "resources": { "enable": false, "vertical": true } });
+        assert!(desktop_from_end4(&disabled, desktop)["sizes"]["resources"].is_null());
     }
 
     #[test]

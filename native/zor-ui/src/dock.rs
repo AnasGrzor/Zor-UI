@@ -12,21 +12,25 @@ use crate::{
     peek, proc, shellapp, ui,
     win::{Btn, Input, Phase, View, Win, Z},
 };
+mod mac;
+pub use mac::{app_tile, art_px, coastal_preview_height, fills_square, paint_coastal_preview};
+
 use serde_json::{json, Value};
 use std::{
     cell::Cell,
     collections::{HashMap, HashSet},
+    rc::{Rc, Weak},
     sync::{atomic::{AtomicU32, Ordering}, Arc, Mutex},
     time::{Duration, Instant},
 };
 use windows::{
     core::{w, PCWSTR},
     Win32::{
-        Foundation::{HWND, POINT},
+        Foundation::{HWND, POINT, RECT},
         UI::{
             Input::KeyboardAndMouse::{keybd_event, GetAsyncKeyState, GetKeyState, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_CONTROL, VK_D, VK_LBUTTON, VK_LWIN, VK_SHIFT},
             Shell::ShellExecuteW,
-            WindowsAndMessaging::{FindWindowW, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, RegisterShellHookWindow, RegisterWindowMessageW, SW_SHOWNORMAL},
+            WindowsAndMessaging::{FindWindowW, GetClassNameW, GetCursorPos, GetForegroundWindow, GetShellWindow, GetWindowRect, GetWindowThreadProcessId, RegisterShellHookWindow, RegisterWindowMessageW, SW_SHOWNORMAL},
         },
     },
 };
@@ -43,6 +47,122 @@ pub fn look(cfg: &Config) -> Look {
     let radius = if plain { 0.0 } else { cfg.get("dock.radius").as_f64().unwrap_or(30.0).clamp(0.0, 40.0) as f32 };
     Look { icon, item, h: item + 14.0 + gap + 2.0, gap, radius, plain }
 }
+
+fn desktop_look(cx: &Ctx) -> Look {
+    if coastal_style(cx) {
+        coastal_look(&cx.cfg)
+    } else {
+        look(&cx.cfg)
+    }
+}
+
+pub fn coastal_look(cfg: &Config) -> Look {
+    use crate::desk::coastal::number;
+    let icon = number(cfg, "dockSize", 48.0, 20.0, 96.0);
+    let item = icon + 2.0;
+    let gap = number(cfg, "dockGap", 6.0, 0.0, 24.0);
+    let radius = number(cfg, "dockRadius", 24.0, 0.0, 36.0);
+    Look { icon, item, h: item + gap + 16.0 + mac::headroom(icon, coastal_magnification(cfg)), gap, radius, plain: false }
+}
+
+pub fn coastal_magnification(cfg: &Config) -> f32 {
+    crate::desk::coastal::number(cfg, "dockMagnification", 0.5, 0.0, 1.0)
+}
+
+fn coastal_blur_radius(cfg: &Config, scale: f32) -> usize {
+    (crate::desk::coastal::number(cfg, "dockBlur", 16.0, 0.0, 28.0) * scale).round() as usize
+}
+
+fn coastal_opacity(cfg: &Config) -> f32 { crate::desk::coastal::number(cfg, "dockOpacity", 1.0, 0.0, 1.0) }
+
+pub fn paint_coastal_shelf(c: &mut Canvas, cfg: &Config, r: R, radius: f32, night: bool, right: bool) {
+    use crate::{anim::mix, desk::coastal::tint};
+    let opacity = coastal_opacity(cfg);
+    // Liquid Glass: mostly the blurred wallpaper, a little lighter by day and darker by night
+    let fill = tint(cfg, "dockTint", if night { 0xFF20242E } else { 0xFFF4F7FA });
+    let (lit, shade) = (alpha(mix(fill, 0xFFFFFFFF, 0.12), opacity * 0.34), alpha(fill, opacity * 0.42));
+    c.gradient_rect(r, radius, lit, shade, right);
+    c.outline(r, radius, 1.0, alpha(0xFFFFFFFF, opacity * if night { 0.28 } else { 0.60 }));
+    let inner = R::new(r.x + 1.0, r.y + 1.0, r.w - 2.0, r.h - 2.0);
+    c.outline(inner, (radius - 1.0).max(0.0), 1.0, alpha(0xFF000000, opacity * 0.08));
+}
+
+/// Original Windows utility tiles, shared with the Settings preview.
+fn paint_coastal_tile(c: &mut Canvas, name: &str, at: (f32, f32), side: f32, opacity: f32) {
+    if side <= 1.0 { return; }
+    let r = R::new(at.0 - side / 2.0, at.1 - side / 2.0, side, side);
+    let radius = side * 0.24;
+    let (from, to, ink, symbol) = match name {
+        "explorer" => (0xFF91D8FA, 0xFF267BBD, 0xFFF1FCFF, Some("folder")),
+        "notepad" => (0xFFFBF4DF, 0xFFE0B874, 0xFF2F2A33, Some("description")),
+        "calc" | "calculatorapp" => (0xFF576583, 0xFF20293B, 0xFFE4EDFF, Some("calculate")),
+        "systemsettings" => (0xFFCED5E1, 0xFF7A899E, 0xFF202E47, Some("settings")),
+        _ => (0xFF819EBE, 0xFF3C597B, 0xFFFFFFFF, None),
+    };
+    c.rect(R::new(r.x, r.y + 2.0, side, side), radius, alpha(0xFF10192A, opacity * 0.42));
+    c.gradient_rect(r, radius, alpha(from, opacity), alpha(to, opacity), false);
+    c.outline(r, radius, 0.8, alpha(0xFFFFFFFF, opacity * 0.34));
+    if let Some(symbol) = symbol {
+        c.icon(symbol, r, crate::gfx::ico(side * 0.59, true), alpha(ink, opacity));
+    } else {
+        let letter: String = label(name).chars().next().into_iter().collect();
+        c.text(&letter, r, txt(side * 0.46, 650), alpha(ink, opacity), Align::Center);
+    }
+}
+
+fn coastal_running_dot(c: &mut Canvas, at: (f32, f32), night: bool, opacity: f32) {
+    c.circle(at.0, at.1, 2.0, alpha(if night { 0xD9FFFFFF } else { 0xBF000000 }, opacity));
+}
+
+fn paint_coastal_blur(c: &mut Canvas, cfg: &Config, shelf: R, radius: f32, image: &Pixmap, at: R) {
+    c.clip_round(shelf, radius, |c| c.image(image, at, coastal_opacity(cfg)));
+}
+
+pub fn enabled(cx: &Ctx) -> bool {
+    cx.native("dock") && match cx.cfg.str("dock.visibility") {
+        "on" => true,
+        "off" => false,
+        _ if cx.cfg.bool("desktop.coastal") => crate::desk::coastal::on(&cx.cfg, "dock"),
+        _ => cx.cfg.bool("dock.enabled"),
+    }
+}
+
+pub fn on_right(cx: &Ctx) -> bool {
+    let position = cx.cfg.str("dock.position");
+    if matches!(position, "bottom" | "right") { return position == "right"; }
+    let side = if cx.cfg.bool("desktop.coastal") {
+        crate::desk::coastal::string(&cx.cfg, "dockEdge")
+    } else {
+        cx.cfg.str("dock.side")
+    };
+    side == "right"
+}
+
+const PINS: &str = "dock.pinned";
+
+pub(crate) fn coastal_style(cx: &Ctx) -> bool {
+    crate::desk::coastal::selected(&cx.cfg, "dockStyle")
+}
+
+pub(crate) fn pin_list(cfg: &Config) -> &Value {
+    let shared = cfg.get(PINS);
+    if shared.is_array() { return shared; }
+    let legacy = cfg.get("desktop.coastalPins");
+    if legacy.is_array() { return legacy; }
+    static STARTERS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
+        let windows = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
+        json!([
+            {"name": "explorer", "path": format!(r"{windows}\explorer.exe")},
+            {"name": "notepad", "path": format!(r"{windows}\System32\notepad.exe")},
+            {"name": "calc", "path": format!(r"{windows}\System32\calc.exe")},
+            {"name": "SystemSettings", "path": "ms-settings:"}
+        ])
+    });
+    &STARTERS
+}
+/// The pinned apps as this dock shows them.
+fn pins(cx: &Ctx) -> Value { if coastal_style(cx) { mac::pins(pin_list(&cx.cfg)) } else { pin_list(&cx.cfg).clone() } }
+
 /// Room kept free at each end of the edge when the dock is full.
 const EDGE_ROOM: f32 = 16.0;
 /// The smallest a slot gets when many apps share the dock.
@@ -78,7 +198,7 @@ pub fn fit(k: Look, n: usize, sep: bool, extra: f32, avail: f32) -> Look {
 }
 
 /// The docks' (window handle, monitor rect) so a config change can close them.
-static CUR: Mutex<Vec<(isize, [i32; 6])>> = Mutex::new(Vec::new());
+static CUR: Mutex<Vec<(isize, [i32; 7])>> = Mutex::new(Vec::new());
 
 /// One dock button: an app and its windows.
 #[derive(Debug, PartialEq)]
@@ -124,9 +244,17 @@ pub fn app_icon(g: &Gfx, name: &str, px: u32) -> Option<Pixmap> {
 /// turned topmost later (or one Windows raised) would otherwise cover it.
 fn raise_docks() {
     use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE};
-    for &(h, _) in CUR.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+    // `sync` holds this lock while a new dock paints for the first time, and a new dock is on top already
+    let Ok(docks) = CUR.try_lock() else { return };
+    for &(h, _) in docks.iter() {
         unsafe { let _ = SetWindowPos(HWND(h as _), HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
     }
+}
+
+fn task_manager() {
+    // ShellExecute, not Command: Task Manager asks for admin in its manifest, and only the shell shows that prompt
+    let r = unsafe { ShellExecuteW(HWND::default(), w!("open"), w!("taskmgr.exe"), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) }.0 as isize;
+    log::line(&if r > 32 { "dock: opened Task Manager".to_string() } else { format!("dock: could not open Task Manager (ShellExecute returned {r})") });
 }
 
 /// Ends the processes behind `hwnds` (End task): no chance to save, as on the taskbar. zorui itself is never ended.
@@ -181,7 +309,8 @@ fn settle_launches(now_wins: impl Fn(&str) -> usize) {
 
 /// The exe that starts `name`: its pinned path, else the path its running process came from (`app-icons`).
 fn exe_for(cx: &Ctx, name: &str, seen: Option<String>) -> Option<String> {
-    let pinned = cx.cfg.get("dock.pinned").as_array().and_then(|a| a.iter().find(|p| p["name"] == name)).and_then(|p| p["path"].as_str()).map(String::from);
+    let list = pins(cx);
+    let pinned = list.as_array().and_then(|a| a.iter().find(|p| p["name"] == name)).and_then(|p| p["path"].as_str()).map(crate::bridge::sys::current_exe_path);
     pinned.or(seen).filter(|p| !p.is_empty())
 }
 
@@ -190,6 +319,10 @@ fn launch(name: &str, exe: Option<String>, wins_now: usize, why: &str) { launch_
 
 /// `launch`, as administrator when `admin` (Ctrl+Shift+click, as on the taskbar: Windows asks first).
 fn launch_as(name: &str, exe: Option<String>, wins_now: usize, why: &str, admin: bool) {
+    if name == mac::FINDER {
+        log::line(&format!("dock: a new Finder window ({why})"));
+        return crate::macos::finder::open_later(None, None, true); // File Explorer when the Finder is off
+    }
     let Some(exe) = exe else { return log::line(&format!("dock: can't start {name} ({why}), no exe path known (elevated app?)")) };
     log::line(&format!("dock: starting {name} ({why}){}: {exe}", if admin { " as administrator" } else { "" }));
     if let Ok(mut l) = LAUNCHING.lock() { l.retain(|x| x.0 != name); l.push((name.to_string(), Instant::now(), wins_now)); }
@@ -382,6 +515,28 @@ struct Shared {
     stamp: u64,
 }
 
+enum WallpaperSource {
+    Coastal(Weak<Pixmap>),
+    Desktop(std::path::PathBuf, std::time::SystemTime),
+}
+
+impl WallpaperSource {
+    fn matches(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Coastal(a), Self::Coastal(b)) => a.ptr_eq(b),
+            (Self::Desktop(a, a_stamp), Self::Desktop(b, b_stamp)) => a == b && a_stamp == b_stamp,
+            _ => false,
+        }
+    }
+}
+
+struct ShelfWallpaper {
+    source: WallpaperSource,
+    rect: tiny_skia::IntRect,
+    radius: usize,
+    blurred: Option<Pixmap>,
+}
+
 pub struct Dock {
     /// The monitor's left, top, right, bottom in physical px.
     mon: [i32; 4],
@@ -425,7 +580,30 @@ pub struct Dock {
     /// The tray button's rect and the canvas scale (filled by paint), to hang the tray flyout from it.
     tray_rect: Cell<R>,
     scale: Cell<f32>,
+    wallpaper: Option<ShelfWallpaper>,
+    desktop_wallpaper: Option<(u64, Option<std::path::PathBuf>)>,
+    /// The macOS dock: the pointer's place along the shelf, how far icons have swelled for it (0..1), and whether
+    /// this dock is one (its idle frames are free, since `key` watches the pointer).
+    pointer: f32,
+    swell: f32,
+    mac: Cell<bool>,
 }
+
+/// When the dock shows by itself: with the pointer at its edge only, also over the desktop, or always.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Reveal { Edge, Desktop, Always }
+impl Reveal {
+    fn parse(s: &str) -> Reveal { match s { "always" => Reveal::Always, "desktop" => Reveal::Desktop, _ => Reveal::Edge } }
+}
+
+/// The macOS dock that is always up keeps its strip of the screen: maximized and tiled windows end above it.
+fn reserves(cx: &Ctx) -> bool {
+    let show = Some(cx.cfg.str("dock.show")).filter(|s| !s.is_empty()).unwrap_or(if cx.cfg.bool("desktop.coastal") { crate::desk::coastal::string(&cx.cfg, "dockMode") } else { "" });
+    coastal_style(cx) && Reveal::parse(show) == Reveal::Always
+}
+
+/// The macOS dock takes the place of the Windows taskbar.
+pub fn replaces_taskbar(cx: &Ctx) -> bool { enabled(cx) && coastal_style(cx) }
 
 /// Physical monitor bounds and this dock's DPI define both reveal and hover.
 fn pointer_in_zone(mon: [i32; 4], right: bool, up: bool, h: f32, scale: f32, x: i32, y: i32) -> bool {
@@ -435,10 +613,32 @@ fn pointer_in_zone(mon: [i32; 4], right: bool, up: bool, h: f32, scale: f32, x: 
         && if right { x >= r - zone } else { y >= b - zone }
 }
 
+fn desktop_foreground(hwnd: HWND) -> bool {
+    if hwnd == unsafe { GetShellWindow() } { return true; }
+    let mut name = [0u16; 32];
+    let n = unsafe { GetClassNameW(hwnd, &mut name) }.max(0) as usize;
+    matches!(String::from_utf16_lossy(&name[..n]).as_str(), "Progman" | "WorkerW")
+}
+
+fn covers_shelf(hwnd: HWND, origin: (i32, i32), shelf: R, scale: f32) -> bool {
+    let mut window = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut window) }.is_err() { return false; }
+    let left = origin.0 as f32 + shelf.x * scale;
+    let top = origin.1 as f32 + shelf.y * scale;
+    left < window.right as f32 && left + shelf.w * scale > window.left as f32
+        && top < window.bottom as f32 && top + shelf.h * scale > window.top as f32
+}
+
 impl Dock {
     pub fn new(mon: [i32; 4], right: bool) -> Dock {
         Dock { mon, right, sh: Default::default(), icons: HashMap::new(), slots: vec![], wins: vec![], hover: 0, tips: vec![], up: Cell::new(false), last_hit: Cell::new(None), foreground: Cell::new(0), held: None, dropped: false, pinned_spans: vec![],
-            mo: HashMap::new(), show: 0.0, span: 0.0, last: None, moving: Cell::new(false), menu_at: Cell::new(None), hover_at: None, badges: HashMap::new(), drag_over: None, tray_rect: Cell::new(R::default()), scale: Cell::new(1.0) }
+            mo: HashMap::new(), show: 0.0, span: 0.0, last: None, moving: Cell::new(false), menu_at: Cell::new(None), hover_at: None, badges: HashMap::new(), drag_over: None, tray_rect: Cell::new(R::default()), scale: Cell::new(1.0), wallpaper: None, desktop_wallpaper: None, pointer: 0.0, swell: 0.0, mac: Cell::new(false) }
+    }
+
+    pub fn for_render(mon: [i32; 4], right: bool) -> Dock {
+        let dock = Self::new(mon, right);
+        dock.up.set(true);
+        dock
     }
 
     /// The exe path `app-icons` found for a running app.
@@ -454,6 +654,61 @@ impl Dock {
         if self.right { (r - e, t) } else { (l, b - e) }
     }
 
+    fn paint_wallpaper_blur(&mut self, c: &mut Canvas, cx: &Ctx, shelf: R, look: &Look) {
+        let radius = coastal_blur_radius(&cx.cfg, c.scale);
+        if radius == 0 || coastal_opacity(&cx.cfg) == 0.0 {
+            self.wallpaper = None;
+            return;
+        }
+        let [l, t, r, b] = self.mon;
+        let center = (l + (r - l) / 2, t + (b - t) / 2);
+        let (x, y) = self.origin(look.h, c.scale);
+        let w = (c.w * c.scale).round() as u32;
+        let h = (c.h * c.scale).round() as u32;
+        // An app covering the shelf should keep showing through the glass.
+        let foreground = HWND(self.foreground.get() as _);
+        if !foreground.is_invalid() && !desktop_foreground(foreground) && covers_shelf(foreground, (x, y), shelf, c.scale) { return; }
+        let coastal = crate::desk::coastal::wallpaper_frame(center.0, center.1);
+        let source = if let Some((_, image)) = &coastal {
+            WallpaperSource::Coastal(Rc::downgrade(image))
+        } else {
+            if self.desktop_wallpaper.as_ref().is_none_or(|(version, _)| *version != cx.ver) {
+                let path = cx.theme.monitor_wallpaper().or_else(|| cx.state.v["image"].as_str())
+                    .filter(|path| !path.is_empty()).map(String::from)
+                    .or_else(crate::agent::readback::wallpaper_now).map(std::path::PathBuf::from);
+                self.desktop_wallpaper = Some((cx.ver, path));
+            }
+            let desktop = self.desktop_wallpaper.as_ref().and_then(|(_, path)| path.as_ref())
+                .and_then(|path| std::fs::metadata(path).ok()?.modified().ok().map(|stamp| (path, stamp)));
+            let Some((path, stamp)) = desktop else {
+                if self.wallpaper.take().is_some() { log::line("dock: wallpaper unavailable, using translucent shelf"); }
+                return;
+            };
+            WallpaperSource::Desktop(path.clone(), stamp)
+        };
+        let Some(rect) = tiny_skia::IntRect::from_xywh(x, y, w, h) else { return };
+        if self.wallpaper.as_ref().is_none_or(|old| !old.source.matches(&source) || old.rect != rect || old.radius != radius) {
+            let blurred = if let Some((bounds, image)) = coastal {
+                tiny_skia::IntRect::from_xywh(x - bounds.left, y - bounds.top, w, h)
+                    .and_then(|area| crate::glass::blur_region(&image, area, radius))
+            } else if let WallpaperSource::Desktop(path, _) = &source {
+                let (monitors, _) = crate::util::monitors();
+                let monitor = monitors.into_iter().find(|m| (m.left..m.right).contains(&center.0) && (m.top..m.bottom).contains(&center.1))
+                    .map_or((l, t, r, b), |m| (m.left, m.top, m.right, m.bottom));
+                crate::glass::backdrop(c.g, path, monitor, (x, y, w, h)).and_then(|band| {
+                    let area = tiny_skia::IntRect::from_xywh(0, 0, w, h)?;
+                    crate::glass::blur_region(&band, area, radius)
+                })
+            } else { None };
+            if blurred.is_some() { log::line(&format!("dock: blurred wallpaper ({radius}px, {w}x{h} band)")); }
+            else { log::line("dock: could not sample wallpaper, using translucent shelf"); }
+            self.wallpaper = Some(ShelfWallpaper { source, rect, radius, blurred });
+        }
+        if let Some(blurred) = self.wallpaper.as_ref().and_then(|cache| cache.blurred.as_ref()) {
+            paint_coastal_blur(c, &cx.cfg, shelf, look.radius, blurred, R::default());
+        }
+    }
+
     /// The position along the dock: x on the bottom edge, y on the right edge.
     fn along(&self, (x, y): (f32, f32)) -> f32 { if self.right { y } else { x } }
 
@@ -465,21 +720,22 @@ impl Dock {
 
     /// Ends a drag: writes the new dock.pinned order, or logs why the drop changed nothing.
     fn drop_held(&mut self, cx: &Ctx) {
-        let to = self.drag_target();
+        let mac = coastal_style(cx);
+        let to = self.drag_target().map(|t| if mac { t.max(1) } else { t }); // the Finder stays first
         let Some(h) = self.held.take().filter(|h| h.moved) else { return };
         self.dropped = true;
         let Some(to) = to else { return log::line(&format!("dock: drop of {} ignored, it landed among the running apps", h.name)) };
         let exe = self.sh.lock().ok().and_then(|s| s.exes.get(&h.name).cloned());
-        let Some(list) = reordered(cx.cfg.get("dock.pinned"), &h.name, to, exe.as_deref()) else {
+        let Some(list) = reordered(&pins(cx), &h.name, to, exe.as_deref()) else {
             return log::line(&format!("dock: drop of {} at slot {to} changed nothing (same place, or no exe path to pin it)", h.name));
         };
         log::line(&format!("dock: moved {} to slot {to}, pinned order now {}", h.name, list.as_array().map_or(0, |a| a.len())));
         let cfg = Config(cx.cfg.0.clone());
-        std::thread::spawn(move || { proc::bridge(&cfg, "config-set", &["dock.pinned", &list.to_string()]); }); // reloads config.json
+        std::thread::spawn(move || { proc::bridge(&cfg, "config-set", &[PINS, &list.to_string()]); }); // reloads config.json
     }
 
     /// Updates `up` from the pointer: reveal at the monitor's bottom (or right) 2 px, stay up while over the dock.
-    fn track(&self, h: f32) -> bool {
+    fn track(&self, h: f32, reveal: Reveal) -> bool {
         let mut p = POINT::default();
         let on = unsafe { GetCursorPos(&mut p) }.is_ok()
             && pointer_in_zone(self.mon, self.right, self.up.get(), h, self.scale.get(), p.x, p.y);
@@ -488,8 +744,14 @@ impl Dock {
         if !menu && self.menu_at.get().is_some() { self.menu_at.set(None); log::line("dock: its menu closed, the dock may hide again"); }
         let hit = on || self.held.is_some() || menu || peek::showing(self.mon).is_some(); // a drag keeps the dock up
         if hit { self.last_hit.set(Some(Instant::now())); }
-        let up = hit || self.last_hit.get().is_some_and(|t| t.elapsed() < Duration::from_millis(400));
         let foreground = unsafe { GetForegroundWindow() };
+        let desktop = match reveal {
+            Reveal::Edge => false,
+            Reveal::Desktop => desktop_foreground(foreground),
+            // a full-screen app has the display to itself, as on macOS
+            Reveal::Always => crate::buddy::fullscreen_monitor().is_none_or(|m| (m.left, m.top) != (self.mon[0], self.mon[1])),
+        };
+        let up = desktop || hit || self.last_hit.get().is_some_and(|t| t.elapsed() < Duration::from_millis(400));
         let changed = self.foreground.replace(foreground.0 as isize) != foreground.0 as isize;
         // Restore z-order after launch/restore/minimize without taking focus, or
         // raising over our own menus and previews. Cursor presence, not focus,
@@ -508,7 +770,7 @@ impl Dock {
     }
 
     fn pinned(cx: &Ctx) -> Vec<String> {
-        cx.cfg.get("dock.pinned").as_array().map(|a| a.iter().filter_map(|p| p["name"].as_str().map(String::from)).collect()).unwrap_or_default()
+        pins(cx).as_array().map(|a| a.iter().filter_map(|p| p["name"].as_str().map(String::from)).collect()).unwrap_or_default()
     }
 
     /// Asks the bridge for icons of apps not asked about yet (one call for the batch).
@@ -537,8 +799,9 @@ impl Dock {
     }
 
     /// An app's icon (or its first letter) centred on `at`, `icon` px at `size` times, at `opacity`.
-    #[allow(clippy::too_many_arguments)] // all of them are the icon's own: where, how big, how see-through
-    fn draw_icon(&mut self, c: &mut Canvas, t: &conf::Theme, name: &str, at: (f32, f32), icon: f32, size: f32, opacity: f32) {
+    #[allow(clippy::too_many_arguments)]
+    fn draw_icon(&mut self, c: &mut Canvas, cx: &Ctx, name: &str, at: (f32, f32), icon: f32, size: f32, opacity: f32) {
+        let t = &cx.theme;
         match self.icon(c.g, name, (icon * c.scale).round() as u32) {
             Some(p) => c.image_centered(&p, at.0, at.1, size, opacity),
             None => {
@@ -589,6 +852,7 @@ impl Dock {
 
     /// Files dropped on an app open in it (its exe gets them as arguments, as the taskbar does).
     fn drop_files(&mut self, id: u32, paths: &[std::path::PathBuf], cx: &Ctx) {
+        if id == mac::TRASH_ID { return mac::throw_away(paths); }
         let Some(name) = self.slots.get((id as usize).wrapping_sub(1)).cloned() else {
             return log::line(&format!("dock: {} file(s) dropped beside the apps, ignored", paths.len()));
         };
@@ -604,6 +868,7 @@ impl Dock {
     /// The edge items: show desktop (Win+D, as the taskbar's corner), the tray flyout, the notifications.
     fn edge_click(&mut self, id: u32, cx: &mut Ctx) {
         match id {
+            mac::TRASH_ID => { log::line("dock: opening the Trash"); mac::open_trash(); }
             DESK_ID => {
                 log::line("dock: show desktop (Win+D)");
                 unsafe { // injected keys: zorui's own key hook lets them pass to Windows
@@ -615,7 +880,7 @@ impl Dock {
             }
             TRAY_ID => {
                 let r = self.tray_rect.get();
-                let (ox, oy) = self.origin(look(&cx.cfg).h, self.scale.get());
+                let (ox, oy) = self.origin(desktop_look(cx).h, self.scale.get());
                 let s = self.scale.get();
                 let at = if self.right { (ox + (r.x * s) as i32, oy + ((r.y + r.h / 2.0) * s) as i32) } else { (ox + ((r.x + r.w / 2.0) * s) as i32, oy + (r.y * s) as i32 - 4) };
                 log::line("dock: opening the tray flyout");
@@ -655,14 +920,28 @@ fn pill_rect(right: bool, cw: f32, ch: f32, n: usize, sep: bool, k: &Look, extra
 impl View for Dock {
     fn size(&self, _: &Gfx, cx: &Ctx, scale: f32) -> (f32, f32) {
         let [l, t, r, b] = self.mon;
-        let h = look(&cx.cfg).h;
+        let h = desktop_look(cx).h;
         if self.right { (h, (b - t) as f32 / scale) } else { ((r - l) as f32 / scale, h) }
     }
 
-    fn key(&self, cx: &Ctx) -> String { self.track(look(&cx.cfg).h).to_string() }
+    fn key(&self, cx: &Ctx) -> String {
+        let mac = coastal_style(cx);
+        self.mac.set(mac);
+        let preset = cx.cfg.bool("desktop.coastal").then(|| crate::desk::coastal::string(&cx.cfg, "dockMode")).unwrap_or("edge");
+        let show = Some(cx.cfg.str("dock.show")).filter(|s| !s.is_empty()).unwrap_or(preset);
+        let look = desktop_look(cx);
+        // the room above a macOS shelf is for swelled icons: the pointer there doesn't call the dock
+        let h = if mac { look.item + 14.0 + look.gap } else { look.h };
+        let up = self.track(h, Reveal::parse(show));
+        if !mac { return format!("{up}:false"); }
+        // a pointer moving over the shelf starts the frames
+        let mut p = POINT::default();
+        let over = up && unsafe { GetCursorPos(&mut p) }.is_ok() && pointer_in_zone(self.mon, self.right, true, look.h, self.scale.get(), p.x, p.y);
+        format!("{up}:{}:{}:{:?}", crate::desk::coastal::night(cx), mac::trash_full(), over.then_some(if self.right { p.y } else { p.x }))
+    }
 
     /// 16 ms frames while something moves, 50 ms while up (hover dwell, clock). Hidden and still: no paints, only `poll_ms`.
-    fn frame_ms(&self) -> u32 { if self.moving.get() { 16 } else if self.up.get() || self.show > 0.0 { 50 } else { 0 } }
+    fn frame_ms(&self) -> u32 { if self.moving.get() { 16 } else if self.mac.get() { 0 } else if self.up.get() || self.show > 0.0 { 50 } else { 0 } }
 
     /// The hidden dock checks the pointer for the reveal; `key` (track) changes when it arrives, and that repaints.
     fn poll_ms(&self) -> u32 { 50 }
@@ -673,6 +952,7 @@ impl View for Dock {
             let w = |id: &str, p: &str, f: bool| GWin { id: id.into(), process: p.into(), focus: f, ..Default::default() };
             self.wins = vec![w("1", "msedge", false), w("2", "Code", true), w("3", "Code", false), w("4", "WindowsTerminal", false)];
         }
+        if coastal_style(cx) { return self.paint_mac(c, cx); }
         let t = &cx.theme;
         let list = self.items(cx);
         let all: Vec<GWin> = if self.wins.is_empty() { crate::dock_windows::windows(&cx.wm.windows) } else { self.wins.clone() };
@@ -699,7 +979,7 @@ impl View for Dock {
         let clock = !cx.native("bar"); // no bar to hold the tray and clock: the dock does, as the taskbar does
         let extra = extras_len(clock, ver);
         let sep0 = list.iter().position(|g| !g.pinned).filter(|&i| i > 0);
-        let k = fit(look(&cx.cfg), list.len(), sep0.is_some(), extra, if ver { c.h } else { c.w } - 2.0 * EDGE_ROOM);
+        let k = fit(desktop_look(cx), list.len(), sep0.is_some(), extra, if ver { c.h } else { c.w } - 2.0 * EDGE_ROOM);
         let (item, icon, n) = (k.item, k.icon, list.len());
         let along = |r: R| if ver { r.y } else { r.x };
         let length = |r: R| if ver { r.h } else { r.w };
@@ -752,7 +1032,8 @@ impl View for Dock {
             let prog_to = prog.map_or(0.0, |k| k.value);
             let badge = mark.as_ref().map_or(0, |k| k.badge);
             let m = self.mo.entry(g.name.clone()).or_insert(Mo { at: offs[j], grow: if first { 1.0 } else { 0.0 }, lift: 0.0, press: 0.0, bar: bar_to, focus: focused as u8 as f32, prog: prog_to, badge: 0.0 });
-            moving |= ease(&mut m.at, offs[j], kk, 0.2) | ease(&mut m.grow, 1.0, kk, 0.004) | ease(&mut m.lift, hovered as u8 as f32, kk, 0.004)
+            let lift = hovered as u8 as f32;
+            moving |= ease(&mut m.at, offs[j], kk, 0.2) | ease(&mut m.grow, 1.0, kk, 0.004) | ease(&mut m.lift, lift, kk, 0.004)
                 | ease(&mut m.press, pressed as u8 as f32, kk, 0.004) | ease(&mut m.bar, bar_to, kk, 0.1) | ease(&mut m.focus, focused as u8 as f32, kk, 0.004)
                 | ease(&mut m.prog, prog_to, kk, 0.002) | ease(&mut m.badge, (badge != 0) as u8 as f32, kk, 0.004);
             let m = *m;
@@ -768,7 +1049,7 @@ impl View for Dock {
             let hop = m.lift * 2.0 + if launching { ((now_s * std::f64::consts::PI * 2.4).sin().abs() * 5.0) as f32 } else { 0.0 };
             let at = (b.x + item / 2.0 - if ver { hop } else { 0.0 }, b.y + item / 2.0 - if ver { 0.0 } else { hop });
             let size = m.grow * (1.0 + 0.06 * m.lift) * (1.0 - 0.1 * m.press);
-            self.draw_icon(c, t, &g.name, at, icon, size, if launching { pulse } else { 1.0 } * m.grow.min(1.0));
+            self.draw_icon(c, cx, &g.name, at, icon, size, if launching { pulse } else { 1.0 } * m.grow.min(1.0));
             if badge != 0 && m.badge > 0.01 { // top right of the icon, popping in
                 let px = (BADGE * c.scale).round() as u32;
                 if self.badges.len() > 64 { self.badges.clear(); }
@@ -791,7 +1072,9 @@ impl View for Dock {
                 if e > a { c.rect(if ver { R::new(track.x, track.y + a * len, 3.0, (e - a) * len) } else { R::new(track.x + a * len, track.y, (e - a) * len, 3.0) }, 1.5, col); }
             } else if m.bar > 0.5 { // .running / .focused indicator
                 let col = if focused { t.c("primary") } else { t.c("outline") };
-                c.rect(if ver { R::new(b.x + item - 5.0, b.y + (item - m.bar) / 2.0, 3.0, m.bar) } else { R::new(b.x + (item - m.bar) / 2.0, b.y + item - 5.0, m.bar, 3.0) }, 1.5, col);
+                {
+                    c.rect(if ver { R::new(b.x + item - 5.0, b.y + (item - m.bar) / 2.0, 3.0, m.bar) } else { R::new(b.x + (item - m.bar) / 2.0, b.y + item - 5.0, m.bar, 3.0) }, 1.5, col);
+                }
             }
             // the window previews, once the pointer rests on a running app (at once while another app's are up)
             let rested = self.hover_at.is_some_and(|(h, at)| h == id && (at.elapsed() >= PEEK_DWELL || peek::showing(self.mon).is_some()));
@@ -827,8 +1110,10 @@ impl View for Dock {
         }
         let r = along_r(a, DESK_W);
         let on = c.hit(r, DESK_ID);
-        c.rect(if ver { R::new(r.x + 6.0, r.y, r.w - 12.0, 1.0) } else { R::new(r.x, r.y + 6.0, 1.0, r.h - 12.0) }, 0.0, t.c("outlineVariant"));
-        if on { c.rect(r, 4.0, alpha(t.c("onSurface"), 0.1)); }
+        if on { c.rect(r, 6.0, alpha(t.c("onSurface"), 0.1)); }
+        {
+            c.rect(if ver { R::new(r.x + 6.0, r.y, r.w - 12.0, 1.0) } else { R::new(r.x, r.y + 6.0, 1.0, r.h - 12.0) }, 0.0, t.c("outlineVariant"));
+        }
         self.scale.set(c.scale);
         self.drag_hover(&list, cx, c.scale, k.h);
         match peek_req {
@@ -840,7 +1125,7 @@ impl View for Dock {
             let a = (self.along(h.now) - item / 2.0).clamp(base - 7.0, (base - 7.0 + self.span - item).max(base - 7.0));
             let b = rect_at(a, across);
             let name = list[i].name.clone();
-            self.draw_icon(c, t, &name, (b.x + item / 2.0 - if ver { 4.0 } else { 0.0 }, b.y + item / 2.0 - if ver { 0.0 } else { 4.0 }), icon, 1.1, 0.9);
+            self.draw_icon(c, cx, &name, (b.x + item / 2.0 - if ver { 4.0 } else { 0.0 }, b.y + item / 2.0 - if ver { 0.0 } else { 4.0 }), icon, 1.1, 0.9);
         }
         self.moving.set(moving);
     }
@@ -888,7 +1173,7 @@ impl View for Dock {
         if let Input::Files(id, paths) = &ev { return self.drop_files(*id, paths, cx); }
         let Input::Click(id, btn) = ev else { return };
         if btn == Btn::Left && std::mem::take(&mut self.dropped) { return; } // the release that ended a drag back on its own icon
-        if btn == Btn::Left && matches!(id, DESK_ID | TRAY_ID | CLOCK_ID) { return self.edge_click(id, cx); }
+        if btn == Btn::Left && matches!(id, DESK_ID | TRAY_ID | CLOCK_ID | mac::TRASH_ID) { return self.edge_click(id, cx); }
         let Some(name) = self.slots.get((id as usize).wrapping_sub(1)).cloned() else { return };
         let list = self.items(cx);
         let Some(g) = list.iter().find(|g| g.name == name) else { return };
@@ -909,7 +1194,8 @@ impl View for Dock {
         self.menu_at.set(Some(Instant::now()));
         peek::want(None);
         self.hover_at = None;
-        let mut items = vec![];
+        if crate::macos::on(&cx.cfg) && coastal_style(cx) { return self.mac_menu(id, cx); }
+        let mut items = if id == mac::TRASH_ID { mac::trash_menu() } else { vec![] };
         if let Some(name) = self.slots.get((id as usize).wrapping_sub(1)).cloned() {
             let list = self.items(cx);
             let wins: Vec<GWin> = list.iter().find(|g| g.name == name).map_or(vec![], |g| {
@@ -953,47 +1239,84 @@ impl View for Dock {
             }
             let pinned = Self::pinned(cx).contains(&name);
             let exe = self.seen_exe(&name); // None: e.g. an elevated app, can't be relaunched
-            match repinned(cx.cfg.get("dock.pinned"), &name, exe.as_deref()) {
+            match repinned(&pins(cx), &name, exe.as_deref()) {
+                Some(_) if coastal_style(cx) && name == mac::FINDER => {} // the Finder can't leave the Dock
                 Some(list) => {
                     let cfg = Config(cx.cfg.0.clone());
                     items.push(Item::new("push_pin", if pinned { "Unpin from dock" } else { "Pin to dock" }, move |_| {
                         log::line(&format!("dock: {} {name}", if pinned { "unpinned" } else { "pinned" }));
-                        std::thread::spawn(move || { proc::bridge(&cfg, "config-set", &["dock.pinned", &list.to_string()]); }); // reloads config.json
+                        std::thread::spawn(move || { proc::bridge(&cfg, "config-set", &[PINS, &list.to_string()]); }); // reloads config.json
                     }));
                 }
                 None => log::line(&format!("dock: no Pin item for {name}, its exe path is unknown (elevated app?)")),
             }
         }
         log::line(&format!("dock: right-click on {}, menu with {} items", self.slots.get((id as usize).wrapping_sub(1)).map_or("the dock", |s| s.as_str()), items.len() + 2));
-        items.push(Item::new("monitoring", "Task Manager", |_| { // as on the Windows taskbar's menu
-            // ShellExecute, not Command: Task Manager asks for admin in its manifest, and only the shell shows that prompt
-            let r = unsafe { ShellExecuteW(HWND::default(), w!("open"), w!("taskmgr.exe"), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) }.0 as isize;
-            log::line(&if r > 32 { "dock: opened Task Manager".to_string() } else { format!("dock: could not open Task Manager (ShellExecute returned {r})") });
-        }));
-        items.push(Item::new("settings", "Dock settings", |cx| {
-            log::line("dock: opening Settings at Bar > Desktop > Dock");
-            hub::set(crate::settings::GOTO, Some(SETTINGS_GOTO.into()));
+        items.push(Item::new("monitoring", "Task Manager", |_| task_manager())); // as on the Windows taskbar's menu
+        let (settings_label, route) = if coastal_style(cx) {
+            ("Dock Settings…", "coastal|Dock")
+        } else {
+            ("Dock settings", SETTINGS_GOTO)
+        };
+        items.push(Item::new("settings", settings_label, move |cx| {
+            log::line(&format!("dock: opening Settings at {route}"));
+            hub::set(crate::settings::GOTO, Some(route.into()));
             cx.actions.push(Action::open("settings"));
         }));
         items
     }
 }
 
+/// Room (CSS px) the bottom macOS dock keeps for itself. It ends where macOS ends a zoomed window: just above the shelf,
+/// not above the swelled icons.
+pub fn room(cx: &Ctx) -> f32 {
+    if on_right(cx) || !enabled(cx) || !coastal_style(cx) { return 0.0; }
+    let k = desktop_look(cx);
+    k.item + 14.0 + 2.0 * k.gap
+}
+
 /// Opens / closes the docks to match config.json (called where `desk::sync` is).
 /// shortcut: they need a native bar's GlazeWM feed to list windows.
 pub fn sync(app: &mut App) {
-    let want = app.cx.native("dock") && app.cx.cfg.bool("dock.enabled");
+    let coastal = coastal_style(&app.cx);
+    let want = enabled(&app.cx);
     let (mons, _) = crate::util::monitors();
-    let side = (app.cx.cfg.str("dock.side") == "right") as i32;
-    let k = look(&Config(app.cx.cfg.0.clone()));
+    let side = on_right(&app.cx) as i32;
+    let k = desktop_look(&app.cx);
+    // the strip ends where macOS ends a zoomed window: just above the shelf, not above the swelled icons
+    let reserve = if reserves(&app.cx) { (k.item + 14.0 + 2.0 * k.gap) as i32 } else { 0 };
     // the window's thickness depends on the look, so a change of icon size or style rebuilds it
-    let spec: Vec<[i32; 6]> = if want { mons.iter().map(|m| [m.left, m.top, m.right, m.bottom, side, k.h as i32]).collect() } else { vec![] };
+    let spec: Vec<[i32; 7]> = if want { mons.iter().map(|m| {
+        [m.left, m.top, m.right, m.bottom, side, k.h as i32, reserve]
+    }).collect() } else { vec![] };
     let mut cur = CUR.lock().unwrap_or_else(|e| e.into_inner());
     if !cur.is_empty() && cur.iter().map(|c| c.1).collect::<Vec<_>>() == spec { return; }
+    // only the room above the shelf changed (magnification): the same windows, resized
+    let fixed = |m: &[i32; 7]| (m[0], m[1], m[2], m[3], m[4], m[6]);
+    if !cur.is_empty() && cur.iter().map(|c| fixed(&c.1)).eq(spec.iter().map(fixed)) && spec[0][6] > 0 {
+        for ((h, was), m) in cur.iter_mut().zip(spec) {
+            let Some(w) = app.wins.iter_mut().find(|w| w.hwnd.0 as isize == *h) else { continue };
+            *was = m;
+            w.update(&app.g, &app.cx, true);
+            let edge = (k.h * w.scale()).round() as i32;
+            if m[4] == 1 { w.move_to(m[2] - edge, m[1]) } else { w.move_to(m[0], m[3] - edge) }
+        }
+        return;
+    }
+    // the tray's stand-in taskbar swallows app bar messages once it runs, so a strip can only change in a new process
+    if app.sources_started() && cur.iter().map(|c| c.1[6]).chain(spec.iter().map(|m| m[6])).any(|strip| strip > 0) {
+        drop(cur);
+        log::line("dock: its reserved strip changes, restarting to move it");
+        return app::restart();
+    }
     for (h, _) in cur.drain(..) {
         app.wins.retain(|w| w.hwnd.0 as isize != h);
     }
     if SHELL_MSG.load(Ordering::Relaxed) == 0 { SHELL_MSG.store(unsafe { RegisterWindowMessageW(w!("SHELLHOOK")) }, Ordering::Relaxed); }
+    if want && coastal {
+        log::line(&format!("dock: macOS dock at the {}, {:.0}px icons, {:.0}% magnification{}",
+            if side == 1 { "right" } else { "bottom" }, k.icon, coastal_magnification(&app.cx.cfg) * 100.0, if reserve > 0 { ", always shown on its own strip of the screen" } else { "" }));
+    }
     let mut hooked = false;
     for m in spec {
         let right = m[4] == 1;
@@ -1003,7 +1326,12 @@ pub fn sync(app: &mut App) {
         let edge = (k.h * w.scale()).round() as i32;
         if right { w.move_to(m[2] - edge, m[1]) } else { w.move_to(m[0], m[3] - edge) }
         w.show();
-        w.pin(); // floats over the windows: no app bar, so nothing is reserved
+        if m[6] > 0 {
+            let edge_side = if right { bar::Edge::Right } else { bar::Edge::Bottom };
+            w.dock(RECT { left: m[0], top: m[1], right: m[2], bottom: m[3] }, edge_side, (m[6] as f32 * w.scale()).round() as i32);
+            if right { w.move_to(m[2] - edge, m[1]) } else { w.move_to(m[0], m[3] - edge) }
+        }
+        w.pin(); // without a reserved strip it floats over the windows
         shellapp::keep_in_peek(w.hwnd.0 as isize); // stays up during Aero Peek, as the taskbar does
         if !hooked { // one dock hears the shell's attention flashes for all of them
             hooked = true;
@@ -1018,6 +1346,20 @@ pub fn sync(app: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dock_appearance_and_pins_are_independent_of_the_preset() {
+        let mut cx = Ctx::new(false);
+        cx.cfg = Config::parse(r#"{"desktop":{"coastalOptions":{"dockStyle":"coastal"},"coastalPins":[{"name":"legacy"}]},"dock":{"visibility":"on","position":"right"}}"#);
+        assert!(enabled(&cx) && coastal_style(&cx) && on_right(&cx));
+        assert_eq!(pin_list(&cx.cfg)[0]["name"], "legacy");
+        cx.cfg.0["desktop"]["coastal"] = json!(true);
+        cx.cfg.0["desktop"]["coastalOptions"]["dockStyle"] = json!("standard");
+        assert!(enabled(&cx) && !coastal_style(&cx) && on_right(&cx));
+        assert_eq!(pin_list(&cx.cfg)[0]["name"], "legacy");
+        cx.cfg.0["dock"]["pinned"] = json!([]);
+        assert_eq!(pin_list(&cx.cfg), &json!([]));
+    }
+
     #[test]
     fn dock_hover_uses_its_own_dpi_and_stays_inside_its_monitor() {
         let mon = [0, 0, 1920, 1080];
@@ -1070,6 +1412,23 @@ mod tests {
         let p = look(&cfg(r#"{"dock":{"style":"plain","radius":20}}"#));
         assert!(p.plain && p.radius == 0.0 && p.gap == 0.0);
         assert_eq!(look(&cfg(r#"{"dock":{"iconSize":500}}"#)).icon, 56.0);
+    }
+    #[test]
+    fn a_dock_that_slides_in_while_docks_are_being_made_does_not_deadlock() {
+        let _making = CUR.lock().unwrap_or_else(|e| e.into_inner());
+        raise_docks();
+    }
+
+    #[test]
+    fn coastal_dock_uses_its_own_edge_and_dimensions() {
+        let mut cx = Ctx::new(false);
+        cx.cfg = Config::parse(r#"{"desktop":{"coastal":true,"coastalOptions":{"dockEdge":"right","dockSize":52,"dockGap":18,"dockRadius":24}},"dock":{"side":"bottom","iconSize":20}}"#);
+        let look = desktop_look(&cx);
+        assert!(on_right(&cx));
+        assert_eq!((look.icon, look.gap, look.radius), (52.0, 18.0, 24.0));
+        cx.cfg.0["desktop"]["coastal"] = false.into();
+        assert!(!on_right(&cx));
+        assert_eq!(desktop_look(&cx).icon, 20.0);
     }
     #[test]
     fn pill_sits_on_the_chosen_edge() {

@@ -4,7 +4,7 @@
 use super::{h3, LH, W};
 use crate::{
     app::Ctx,
-    gfx::{alpha, ico, txt, Align, Canvas, R},
+    gfx::{alpha, ico, txt, Align, Canvas, Color, R},
     hub,
     menu::Item,
     ui::{self, Edit, EditCmd, TextBox},
@@ -22,7 +22,7 @@ const NOTES: &str = "zor-ui.notes";
 const TIMER: &str = "zor-ui.timer";
 const ITEM0: u32 = 100;
 const AREA: u32 = 1;
-const GO: u32 = 2;
+pub(super) const GO: u32 = 2;
 const INNER: f32 = W - 8.0 - 28.0; // .pad content width
 /// The note text's width: the scroll area is INNER wide and its scrollbar keeps the right BAR_ROOM.
 const NOTE_W: f32 = INNER - crate::tokens::BAR_ROOM;
@@ -45,7 +45,7 @@ const DEL: u32 = 1000; // delete button ids: DEL + index (toggle ids are ITEM0 +
 const DEL_W: f32 = 28.0; // delete button width, reserved at the row's right edge
 const TEXT_W: f32 = INNER - 26.0 - DEL_W; // a task's text width (after the tick and the delete button)
 
-fn todo_list() -> Vec<(String, bool)> {
+pub(super) fn todo_list() -> Vec<(String, bool)> {
     hub::get_json(TODO).as_array().map(|a| a.iter().map(|t| (t["text"].as_str().unwrap_or("").to_string(), t["done"].as_bool().unwrap_or(false))).collect()).unwrap_or_default()
 }
 
@@ -68,10 +68,10 @@ pub fn remove_at(mut list: Value, i: usize) -> Value {
 pub fn todo_key() -> String { hub::get(TODO).unwrap_or_default() }
 
 /// The to-do card: tick or delete a task, or type in the add field at its foot (focused like Notes).
-pub struct Todo { pub tb: TextBox, pub focused: bool }
+pub struct Todo { pub tb: TextBox, pub focused: bool, scroll: ui::Scroll, content: f32, view: f32 }
 
 impl Todo {
-    pub fn new() -> Todo { Todo { tb: TextBox::new(false), focused: false } }
+    pub fn new() -> Todo { Todo { tb: TextBox::new(false), focused: false, scroll: Default::default(), content: 0.0, view: 0.0 } }
 
     pub fn size(&self, g: &crate::gfx::Gfx) -> f32 {
         let list = todo_list();
@@ -112,11 +112,44 @@ impl Todo {
         self.tb.draw(c, cx, R::new(field.x + 12.0, field.y, field.w - 24.0, field.h), txt(13.0, 400), "Add a task", self.focused);
     }
 
+    /// The tasks as macOS Reminders lists them: one line each, scrolling in `r`. `[ink, dim, line, accent]`.
+    pub(super) fn list(&mut self, c: &mut Canvas, cx: &Ctx, r: R, row_h: f32, list: &[(String, bool)], [ink, dim, line, accent]: [Color; 4]) {
+        let f = crate::macos::font(c.g, 13.0, 400);
+        if list.is_empty() { return c.text("No reminders", R::new(r.x, r.y, r.w, row_h), f, dim, Align::Left); }
+        (self.content, self.view) = (list.len() as f32 * row_h, r.h);
+        let w = r.w - ui::bar_room(self.content, r.h);
+        let mut scroll = std::mem::take(&mut self.scroll);
+        scroll.region(c, cx, r, self.content, |c, top| for (i, (text, done)) in list.iter().enumerate() {
+            let y = top + i as f32 * row_h;
+            // hit spots ignore the clip: only a row that is mostly in view can be clicked
+            if y + row_h * 0.5 < r.y || y + row_h * 0.5 > r.y + r.h { continue; }
+            let (row, del) = (R::new(r.x, y, w, row_h), R::new(r.x + w - row_h, y, row_h, row_h));
+            c.hit(row, ITEM0 + i as u32);
+            let on_del = c.hit(del, DEL + i as u32);
+            let mid = y + row_h / 2.0;
+            c.outline(R::new(r.x + 1.0, mid - 7.0, 14.0, 14.0), 7.0, 1.2, if *done { accent } else { dim });
+            if *done { c.circle(r.x + 8.0, mid, 5.0, accent); }
+            let hot = on_del || c.hover == ITEM0 + i as u32;
+            c.text(text, R::new(r.x + 24.0, y, w - 24.0 - if hot { row_h } else { 0.0 }, row_h), f, if *done { dim } else { ink }, Align::Left);
+            if hot { c.icon("close", del, ico(14.0, false), if on_del { ink } else { dim }); }
+            if i + 1 < list.len() { c.rect(R::new(r.x + 24.0, y + row_h - 0.5, w - 24.0, 0.5), 0.0, line); }
+        });
+        self.scroll = scroll;
+    }
+
+    /// The "New Reminder" line under the list. `[ink, dim, accent]`.
+    pub(super) fn field(&mut self, c: &mut Canvas, r: R, f: crate::gfx::Font, colors: [Color; 3]) {
+        c.hit(r, AREA);
+        c.icon("add_circle", R::new(r.x - 1.0, r.y, 18.0, r.h), ico(17.0, true), colors[2]);
+        self.tb.draw_in(c, colors, R::new(r.x + 24.0, r.y, r.w - 24.0, r.h), f, "New Reminder", self.focused);
+    }
+
     /// `hwnd`: the card's window, which becomes focusable while the add field is typed in.
     pub fn input(&mut self, ev: Input, hwnd: &Arc<AtomicIsize>) {
         match ev {
             Input::Click(id, _) if id >= DEL =>hub::set(TODO, Some(remove_at(hub::get_json(TODO), (id - DEL) as usize).to_string())),
             Input::Click(id, _) if (ITEM0..DEL).contains(&id) => hub::set(TODO, Some(toggled(hub::get_json(TODO), (id - ITEM0) as usize).to_string())),
+            Input::Wheel(_, d) => self.scroll.wheel(d, self.content, self.view),
             Input::Drag(AREA, x, y, Phase::Start) => {
                 self.tb.press(x, y);
                 if !self.focused { self.focused = true; set_focus(hwnd.load(Ordering::Relaxed), true); }
@@ -190,23 +223,27 @@ impl Notes {
     }
 
     pub fn paint(&mut self, c: &mut Canvas, cx: &Ctx) {
+        let y = h3(c, cx, "sticky_note_2", "Notes");
+        let t = &cx.theme;
+        self.body(c, cx, R::new(18.0, y, INNER, c.h - 8.0 - 12.0 - y), txt(13.0, 400), [t.c("onSurface"), alpha(t.c("onSurfaceVariant"), 0.8), t.c("primary")]);
+    }
+
+    /// The text in `r`, scrolling. `colors`: the text, the placeholder, and the caret and selection.
+    pub(super) fn body(&mut self, c: &mut Canvas, cx: &Ctx, r: R, f: crate::gfx::Font, colors: [Color; 3]) {
         if !self.focused { let s = hub::get(NOTES).unwrap_or_default(); if s != self.tb.text { self.tb.set(&s); } }
         if let Some(cmd) = take_cmd() { self.apply(cmd); }
-        let y = h3(c, cx, "sticky_note_2", "Notes");
-        let h = c.h - 8.0 - 12.0 - y;
-        let r = R::new(18.0, y, INNER, h);
+        let (h, w) = (r.h, r.w - crate::tokens::BAR_ROOM);
         c.hit(r, AREA);
-        let f = txt(13.0, 400);
-        let content = c.g.measure_wrapped(&self.tb.text, f, NOTE_W);
+        let content = c.g.measure_wrapped(&self.tb.text, f, w);
         self.content = content.max(h);
         self.view = h;
         if std::mem::take(&mut self.follow) {
-            let (_, top, ch) = c.g.caret(&self.tb.text, f, NOTE_W, true, self.tb.caret);
+            let (_, top, ch) = c.g.caret(&self.tb.text, f, w, true, self.tb.caret);
             if let Some(t) = caret_follow(self.scroll.y, top, ch, h) { self.scroll.to(t, self.content, h); }
         }
         let (tb, focus) = (&mut self.tb, self.focused);
         self.scroll.region(c, cx, r, self.content, |c, top| {
-            tb.draw(c, cx, R::new(r.x, top, NOTE_W, content.max(h)), f, "Write something", focus);
+            tb.draw_in(c, colors, R::new(r.x, top, w, content.max(h)), f, "Write something", focus);
         });
     }
 
@@ -276,7 +313,7 @@ pub fn toggle_sw(t: &mut Value, now: f64) {
     } else { sw["start"] = json!(now); sw["running"] = json!(true); }
 }
 
-fn phase_name(p: &str) -> &'static str { match p { "short" => "Short break", "long" => "Long break", _ => "Focus" } }
+pub(super) fn phase_name(p: &str) -> &'static str { match p { "short" => "Short break", "long" => "Long break", _ => "Focus" } }
 
 pub fn timer_key() -> String { util_secs() }
 fn util_secs() -> String { (hub::now_ms() / 1000.0).floor().to_string() }

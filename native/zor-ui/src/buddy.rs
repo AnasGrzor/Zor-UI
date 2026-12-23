@@ -16,7 +16,7 @@ use crate::{
     gfx::{alpha, polygon, txt, Align, Canvas, Color, Gfx, R},
     pack::{self, Pack},
     util,
-    win::{Btn, Input, View, Win, Z},
+    win::{Btn, Input, Phase, View, Win, Z},
 };
 use std::{
     collections::HashMap,
@@ -38,6 +38,10 @@ static ON: AtomicBool = AtomicBool::new(false);
 
 /// True while Gojo is turned on; the Claude usage poll only runs then.
 pub fn on() -> bool { ON.load(Ordering::Relaxed) }
+
+pub(crate) fn owns_window(hwnd: HWND) -> bool {
+    !hwnd.0.is_null() && HWNDS.iter().any(|slot| slot.load(Ordering::Relaxed) == hwnd.0 as isize)
+}
 
 /// Window size and where his feet sit in it (CSS px). The window's top lines up with the monitor
 /// top while he stands on the bar; the rest is transparent, so clicks pass through it.
@@ -188,7 +192,9 @@ pub fn sync(app: &mut App) {
     crate::voice::configure(app.cx.cfg.get("voice"), app.cx.cfg.str("buddies.a.character"), app.cx.cfg.str("buddies.b.character"));
     BAR_EDGE.store(app.cx.bar_edge() as u8, Ordering::Relaxed);
     PRIMARY.store((app.cx.cfg.str("buddies.primary") == "b") as usize, Ordering::Relaxed);
+    let no_ledge = app.cx.native("bar") && crate::macos::on(&app.cx.cfg); // the macOS bar is too thin to stand on
     for (slot, want) in wants.into_iter().enumerate() {
+        let want = want && !no_ledge;
         let at = app.wins.iter().position(|w| w.hwnd.0 as isize == HWNDS[slot].load(Ordering::Relaxed));
         match (want, at) {
             (true, None) => {
@@ -415,7 +421,6 @@ pub struct Gojo {
     /// When the last left click landed: a second one soon after is a double-click (the hop moves the
     /// window, so Windows' own double-click detection misses it).
     last_click: f32,
-    was_down: bool,
     chat_at: f32,
     /// The desktop as he last saw it, and whether he has seen enough to compare against.
     around: Around,
@@ -488,7 +493,7 @@ impl Gojo {
         Gojo {
             x: f32::NAN, y: f32::NAN, vy: 0.0, mode: Mode::Stand, to: 0.0, wait: 4.0, dir: -1.0, t: 0.0, last: Instant::now(),
             rng: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15), peek: 0.0, hovered: false, peek_said: -99.0, bubble: None, infinity: 0.0,
-            move_t: None, playing: Move::None, poof: Some(0.0), hop: None, press: None, grab: (0.0, 0.0), dragged: false, last_click: -9.0, was_down: false,
+            move_t: None, playing: Move::None, poof: Some(0.0), hop: None, press: None, grab: (0.0, 0.0), dragged: false, last_click: -9.0,
             near: false, chat_at: 200.0, around: Around::default(), primed: false, quiet: 0.0, queued: None, hidden: false, check_at: 0.0, perch: None, sit_after: false, sit_k: 0.0, k_t: 0.0,
             mon: RECT::default(), scale: 1.0,
             slot, cast: cast::CASTS[slot.min(cast::CASTS.len() - 1)].clone(), style: Hair::default(), trim: Trim::default(), pack: None, sprites: Sprites::default(), sprite_h: pack::DEFAULT_H, fy: FY, body: (11.0, 48.0), name: String::new(), walk: true, chatty: 1.0, pair: false, banter_at: clock() + 30.0, greeted: false,
@@ -715,9 +720,8 @@ impl Gojo {
         self.hovered = !self.hidden && cx >= bl && cx < br && cy >= bt && cy < bb;
         self.near = !self.hidden && near((bl, bt, br, bb), (cx, cy), NEAR * s);
 
-        // left button: press over him, then a drag past 6 px picks him up
+        // A press delivered to his body can turn into a pick-up after moving 6 px.
         let down = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } as u16 & 0x8000 != 0;
-        if down && !self.was_down && self.hovered { self.press = Some((cur.x, cur.y)); }
         if !down { self.press = None; }
         if let Some((px, py)) = self.press {
             if self.mode != Mode::Held && (cur.x - px).pow(2) + (cur.y - py).pow(2) > 36 {
@@ -730,7 +734,6 @@ impl Gojo {
                 self.say(&l, 2.5);
             }
         }
-        self.was_down = down;
 
         let line = self.line();
         let idle_s = unsafe {
@@ -1171,7 +1174,19 @@ impl View for Gojo {
     }
 
     fn input(&mut self, ev: Input, _cx: &mut Ctx) {
-        let Input::Click(_, b) = ev else { return };
+        let b = match ev {
+            Input::Drag(1, _, _, Phase::Start) => {
+                let mut point = POINT::default();
+                if unsafe { GetCursorPos(&mut point) }.is_ok() { self.press = Some((point.x, point.y)); }
+                return;
+            }
+            Input::Drag(1, _, _, Phase::End) => {
+                self.press = None;
+                return;
+            }
+            Input::Click(_, button) => button,
+            _ => return,
+        };
         if std::mem::take(&mut self.dragged) && b == Btn::Left { return; } // the end of a drag isn't a click
         match b {
             Btn::Left if self.t - std::mem::replace(&mut self.last_click, self.t) < 0.45 => self.input(Input::Click(1, Btn::Double), _cx),
@@ -1480,6 +1495,18 @@ pub fn fullscreen_monitor() -> Option<RECT> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn buddy_arms_a_drag_only_for_its_own_body() {
+        let mut buddy = Gojo::new();
+        let mut cx = Ctx::new(false);
+        buddy.input(Input::Drag(0, 0.0, 0.0, Phase::Start), &mut cx);
+        assert!(buddy.press.is_none());
+        buddy.input(Input::Drag(1, 0.0, 0.0, Phase::Start), &mut cx);
+        assert!(buddy.press.is_some());
+        buddy.input(Input::Drag(1, 0.0, 0.0, Phase::End), &mut cx);
+        assert!(buddy.press.is_none());
+    }
 
     /// `notice` in Gojo's words, which these tests were written against.
     fn notice(old: &Around, new: &Around) -> Option<String> { super::notice(old, new, &cast::GOJO_SAY) }

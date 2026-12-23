@@ -1385,6 +1385,14 @@ impl Island {
     }
 }
 
+pub fn paint_panel(c: &mut Canvas, cx: &Ctx, r: R) {
+    ui::panel(c, cx, r, panel_radius(&cx.cfg));
+}
+
+pub fn panel_radius(cfg: &crate::conf::Config) -> f32 {
+    cfg.get("island.panelRadius").as_f64().unwrap_or(crate::tokens::ISLAND_PANEL_R as f64).clamp(2.0, 32.0) as f32
+}
+
 impl View for Island {
     fn accepts_files(&self) -> bool { true }
     /// The scroll areas only take the wheel: the whole-panel one would otherwise show the hand everywhere.
@@ -1408,7 +1416,7 @@ impl View for Island {
         if sess != self.picks_for { self.picks.clear(); self.picks_for = sess; self.choice_scroll = Default::default(); self.panel_scroll = Default::default(); }
         let plan = self.plan(c.g, cx);
         let (h, x) = ((Self::content_h(&plan) + 2.0 * PAD).min(self.max_h - 24.0), crate::tokens::ISLAND_SHADOW_ROOM + PAD);
-        ui::panel(c, cx, R::new(crate::tokens::ISLAND_SHADOW_ROOM, crate::tokens::ISLAND_SHADOW_ROOM, self.width.get(), h), crate::tokens::ISLAND_PANEL_R);
+        paint_panel(c, cx, R::new(crate::tokens::ISLAND_SHADOW_ROOM, crate::tokens::ISLAND_SHADOW_ROOM, self.width.get(), h));
         let lyr = Self::lyrics_h(cx);
         let mut y = crate::tokens::ISLAND_SHADOW_ROOM + PAD;
         let asking = |p: &(Sec, f32)| matches!(p.0, Sec::Ask(_) | Sec::Permit(..));

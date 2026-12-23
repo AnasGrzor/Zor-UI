@@ -88,9 +88,15 @@ pub(crate) fn update_config(config: &Path, edit: impl FnOnce(&mut Value)) -> Val
 /// ShellExecute "open" on a URL or path (default browser / default app).
 /// True if Windows accepted it: ShellExecute returns a value above 32 on success.
 pub(crate) fn shell_open(target: &str) -> bool {
+    shell_open_result(target).is_ok()
+}
+
+/// The ShellExecute failure code, without logging the target, which may contain private data.
+pub(crate) fn shell_open_result(target: &str) -> Result<(), isize> {
     let t = wide(target);
     let r = unsafe { ShellExecuteW(HWND::default(), windows::core::w!("open"), PCWSTR(t.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
-    r.0 as isize > 32
+    let code = r.0 as isize;
+    if code > 32 { Ok(()) } else { Err(code) }
 }
 
 /// Where the pointer should jump: the center of the window that took the foreground, unless the
@@ -129,12 +135,24 @@ fn open(url: &str) -> Value {
 }
 
 /// Apps pinned in config.json's dock.pinned (entries with a name and a path).
+/// `exe`, or the launcher one folder up when the app updated itself: Discord and others keep each version in its own
+/// `app-1.2.3` folder and delete the old one, so a pinned path stops existing.
+pub(crate) fn current_exe_path(exe: &str) -> String {
+    let p = Path::new(exe);
+    if p.is_file() { return exe.into(); }
+    let up = || {
+        let dir = p.parent()?;
+        if !dir.file_name()?.to_str()?.starts_with("app-") { return None; }
+        Some(dir.parent()?.join(p.file_name()?)).filter(|f| f.is_file())
+    };
+    up().map_or_else(|| exe.into(), |f| f.to_string_lossy().into_owned())
+}
+
 fn dock_pinned() -> Vec<(String, String)> {
-    let cfg = load_json(&pack().join("config.json"), json!({}));
-    let list = cfg.get("dock").and_then(|d| d.get("pinned")).and_then(Value::as_array).cloned().unwrap_or_default();
-    list.iter().filter_map(|p| {
+    let cfg = crate::conf::Config::load();
+    crate::dock::pin_list(&cfg).as_array().into_iter().flatten().filter_map(|p| {
         let (n, path) = (p.get("name")?.as_str()?, p.get("path")?.as_str()?);
-        (!n.is_empty() && !path.is_empty()).then(|| (n.to_string(), path.to_string()))
+        (!n.is_empty() && !path.is_empty()).then(|| (n.to_string(), current_exe_path(path)))
     }).collect()
 }
 
@@ -191,21 +209,21 @@ fn app_icons(names: &[&str]) -> Value {
     }
     let folder = pack().join("icons");
     let _ = std::fs::create_dir_all(&folder);
-    let todo: Vec<(&String, &String)> = exes.iter().filter(|(n, e)| !folder.join(format!("{n}.png")).exists() && Path::new(e.as_str()).is_file()).collect();
-    if !todo.is_empty() {
-        let ps = icon_script(&todo, &folder);
-        // shortcut: waits for PowerShell; use ExtractIconEx + a PNG encoder to drop it
-        let _ = hidden("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &ps]).output();
+    let todo: Vec<(&String, &String)> = exes.iter().filter(|(n, e)| !sharp(&folder.join(format!("{n}.png"))) && Path::new(e.as_str()).is_file()).collect();
+    for (n, e) in todo {
+        let saved = crate::shellapp::big_icon(e).ok_or_else(|| "Windows has no icon for it".to_string())
+            .and_then(|icon| crate::creator::encode_png(&icon))
+            .and_then(|png| std::fs::write(folder.join(format!("{n}.png")), png).map_err(|e| e.to_string()));
+        crate::log::line(&match saved { Ok(()) => format!("icons: saved {n} at {} px", crate::shellapp::BIG), Err(why) => format!("icons: no icon for {n} ({e}): {why}") });
     }
     json!({ "exes": exes })
 }
 
-/// The PowerShell that extracts each exe's icon to `<folder>\<name>.png`.
-fn icon_script(todo: &[(&String, &String)], folder: &Path) -> String {
-    // PowerShell also takes the curly single quotes as quote characters
-    let q = |s: &str| format!("'{}'", s.replace(['\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'], "''"));
-    let saves: Vec<String> = todo.iter().map(|(n, e)| format!("try {{ [Drawing.Icon]::ExtractAssociatedIcon({}).ToBitmap().Save({}) }} catch {{ }}", q(e), q(&folder.join(format!("{n}.png")).to_string_lossy()))).collect();
-    format!("Add-Type -AssemblyName System.Drawing; {}", saves.join("; "))
+/// Whether `png` is an icon at full size: older versions saved 32 px ones, which are replaced.
+fn sharp(png: &Path) -> bool {
+    use std::io::Read;
+    let mut head = [0u8; 24]; // the PNG signature, then the IHDR chunk, whose first field is the width
+    std::fs::File::open(png).and_then(|mut f| f.read_exact(&mut head)).is_ok() && u32::from_be_bytes([head[16], head[17], head[18], head[19]]) >= crate::shellapp::BIG
 }
 
 // ---------------------------------------------------------------- nightlight
@@ -416,15 +434,23 @@ mod tests {
     }
 
     #[test]
-    fn icon_script_curly_quotes() {
-        let (n, e) = ("a\u{2019}b".to_string(), "C:/x.exe".to_string());
-        assert!(icon_script(&[(&n, &e)], Path::new("C:/i")).contains("a''b.png'"));
+    fn an_app_that_updated_itself_is_found_by_its_launcher() {
+        let dir = std::env::temp_dir().join(format!("zorui-moved-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("app-2")).unwrap();
+        let path = |p: &str| dir.join(p).to_string_lossy().into_owned();
+        for f in ["Chat.exe", r"app-2\Chat.exe"] { std::fs::write(path(f), b"").unwrap(); }
+        assert_eq!(current_exe_path(&path(r"app-2\Chat.exe")), path(r"app-2\Chat.exe"), "a path that works is kept");
+        assert_eq!(current_exe_path(&path(r"app-1\Chat.exe")), path("Chat.exe"));
+        assert_eq!(current_exe_path(&path(r"old\Chat.exe")), path(r"old\Chat.exe"), "only version folders are skipped");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn icon_script_quotes() {
-        let (n, e) = ("A'b".to_string(), "C:\\x\\it's.exe".to_string());
-        let s = icon_script(&[(&n, &e)], Path::new("C:\\i"));
-        assert!(s.contains("'C:\\x\\it''s.exe'") && s.contains("'C:\\i\\A''b.png'"), "{s}");
+    fn small_icons_from_older_versions_are_replaced() {
+        let dir = std::env::temp_dir().join(format!("zorui-icons-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let save = |px| { let f = dir.join(format!("{px}.png")); std::fs::write(&f, crate::creator::encode_png(&tiny_skia::Pixmap::new(px, px).unwrap()).unwrap()).unwrap(); f };
+        assert!(!sharp(&save(32)) && sharp(&save(256)) && !sharp(&dir.join("none.png")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

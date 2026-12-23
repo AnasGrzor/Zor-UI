@@ -12,14 +12,19 @@ use crate::{
 pub struct Item {
     pub icon: &'static str,
     pub label: String,
+    /// A submenu. Only the macOS menu draws one.
+    pub sub: Vec<Item>,
     /// Runs on the UI thread when the item is clicked.
     pub run: Box<dyn FnOnce(&mut Ctx)>,
 }
 
 impl Item {
     pub fn new(icon: &'static str, label: &str, run: impl FnOnce(&mut Ctx) + 'static) -> Item {
-        Item { icon, label: label.into(), run: Box::new(run) }
+        Item { icon, label: label.into(), sub: vec![], run: Box::new(run) }
     }
+    pub fn sub(icon: &'static str, label: &str, sub: Vec<Item>) -> Item { Item { sub, ..Item::new(icon, label, |_| {}) } }
+    /// A separator in the macOS menu.
+    pub fn line() -> Item { Item::new("", "", |_| {}) }
 }
 
 /// Cut, Copy, Paste and Select all for a text box. The menu runs outside the view, so `pick(cmd)` gives what each item

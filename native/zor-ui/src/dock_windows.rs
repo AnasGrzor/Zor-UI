@@ -21,8 +21,10 @@ fn scan() -> Vec<GWin> {
         if GetShellWindow() == h { return true.into(); }
         let mut pid = 0;
         GetWindowThreadProcessId(h, Some(&mut pid));
-        if pid == std::process::id() { return true.into(); }
-        let Some(exe) = crate::playsong::exe_name(pid) else { return true.into() };
+        // our own windows are panels, except the Finder's: they stand under the Finder in the Dock
+        let finder = pid == std::process::id();
+        if finder && !crate::macos::finder::is_window(h.0 as isize) { return true.into(); }
+        let exe = if finder { "explorer".to_string() } else { let Some(exe) = crate::playsong::exe_name(pid) else { return true.into() }; exe };
         let mut title = [0u16; 2048];
         let n = GetWindowTextW(h, &mut title).max(0) as usize;
         let out = &mut *(data.0 as *mut Vec<GWin>);

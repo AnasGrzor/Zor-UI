@@ -358,7 +358,7 @@ fn app_path_items(keys: &[(String, String)]) -> Vec<(String, String)> {
 }
 
 /// Everything "open X" can start: Steam games, then Start Menu apps, then App Paths exes (Notepad has no Start Menu shortcut).
-fn launchables(_cfg: &Config) -> Vec<(String, String)> {
+pub(crate) fn launchables(_cfg: &Config) -> Vec<(String, String)> {
     let env = |k: &str| std::env::var(k).unwrap_or_default();
     let steam = steam_dir().unwrap_or_else(|| PathBuf::from(env("ProgramFiles(x86)")).join("Steam")).join("steamapps");
     let mut all: Vec<(String, String)> = steam_libraries(&steam).iter().flat_map(|d| steam_games(d)).collect();
@@ -662,7 +662,7 @@ pub fn run_with(intent: Intent, cfg: &Config, confirm: &mut dyn FnMut(&str) -> b
 pub fn run_cleared(_permit: &crate::agent::policy::Cleared, intent: Intent, cfg: &Config) -> Result<String, String> {
     match intent {
         Intent::Search(_) if !allowed(cfg, "search") => Err("Web search is turned off in Settings.".into()),
-        Intent::Open(_) | Intent::Play { .. } if !allowed(cfg, "open") => Err("Opening apps is turned off in Settings.".into()),
+        Intent::Open(_) if !allowed(cfg, "open") => Err("Opening apps is turned off in Settings.".into()),
         Intent::Message { .. } if !allowed(cfg, "message") => Err("Messages are turned off in Settings.".into()),
         Intent::Search(q) => {
             if !crate::bridge::sys::shell_open(&format!("https://www.google.com/search?q={}", util::url_encode(&q))) { return Err("Windows couldn't open the browser.".into()); }

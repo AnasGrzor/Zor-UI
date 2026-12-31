@@ -219,11 +219,12 @@ fn app_icons(names: &[&str]) -> Value {
     json!({ "exes": exes })
 }
 
-/// Whether `png` is an icon at full size: older versions saved 32 px ones, which are replaced.
+/// Whether `png` is an icon at full size: older versions saved 32 px ones, and small ones in an empty frame, which are replaced.
 fn sharp(png: &Path) -> bool {
-    use std::io::Read;
-    let mut head = [0u8; 24]; // the PNG signature, then the IHDR chunk, whose first field is the width
-    std::fs::File::open(png).and_then(|mut f| f.read_exact(&mut head)).is_ok() && u32::from_be_bytes([head[16], head[17], head[18], head[19]]) >= crate::shellapp::BIG
+    let Ok(img) = image::open(png).map(|i| i.into_rgba8()) else { return false };
+    let (w, h) = img.dimensions();
+    let icon = tiny_skia::IntSize::from_wh(w, h).and_then(|s| tiny_skia::Pixmap::from_vec(img.into_raw(), s));
+    w >= crate::shellapp::BIG && icon.is_some_and(|i| crate::shellapp::framed(&i).is_none())
 }
 
 // ---------------------------------------------------------------- nightlight

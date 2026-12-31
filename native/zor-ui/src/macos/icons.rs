@@ -145,29 +145,67 @@ pub fn finder(c: &mut Canvas, x: f32, y: f32, side: f32, opacity: f32) {
     c.polyline(&smile, w, ink);
 }
 
-/// The Trash: a translucent tapered bin, with paper in it when `full`.
+/// The Trash as macOS Tahoe draws it: an open frosted bin with a white rim, crumpled paper in it when `full`.
 pub fn trash(c: &mut Canvas, x: f32, y: f32, side: f32, full: bool, opacity: f32) {
     let at = |px: f32, py: f32| (x + (px - 0.5) * side, y + (py - 0.5) * side);
-    let body = [at(0.17, 0.17), at(0.83, 0.17), at(0.74, 0.93), at(0.70, 0.97), at(0.30, 0.97), at(0.26, 0.93)];
-    if full {
-        for (px, py, s) in [(0.36, 0.15, 0.15), (0.54, 0.11, 0.17), (0.67, 0.17, 0.12)] {
-            let (cx, cy) = at(px, py);
-            let pts: Vec<_> = (0..9).map(|i| { let a = i as f32 / 9.0 * std::f32::consts::TAU; let r = s * side * if i % 2 == 0 { 1.0 } else { 0.78 }; (cx + r * a.cos(), cy + r * a.sin()) }).collect();
-            if let Some(p) = crate::gfx::polygon(&pts) { c.fill_path(&p, alpha(0xFFF4F6F9, opacity)); }
-            c.polyline(&pts, side * 0.012, alpha(0xFFB9C1CC, opacity));
-        }
+    let area = |px: f32, py: f32, w: f32, h: f32| { let (l, t) = at(px, py); R::new(l, t, w * side, h * side) };
+    let ink = |col: Color, a: f32| alpha(col, a * opacity);
+    // a full bin sits lower, so the paper stays inside the icon's box
+    let (top, half) = if full { (0.077, 0.40) } else { (0.04, 0.4225) };
+    let (mouth, line, base, foot, round) = (0.147, 0.02, 0.96, 0.32, 0.09);
+    let (left, mid) = (0.5 - half, top + mouth / 2.0);
+    // down the left side, around the base and up the right side
+    let mut wall = vec![at(left, mid)];
+    for i in 0..=16 {
+        let a = i as f32 / 8.0 * std::f32::consts::FRAC_PI_2;
+        let cx = if i <= 8 { 0.5 - foot + round } else { 0.5 + foot - round };
+        wall.push(at(cx - round * a.cos(), base - round + round * a.sin()));
+        if i == 8 { wall.push(at(0.5 + foot - round, base)); }
     }
-    let area = R::new(x - side / 2.0, y - side / 2.0, side, side);
-    c.clip(crate::gfx::polygon(&body), |c| {
-        c.gradient_rect(area, 0.0, alpha(0xFFF9FBFD, 0.82 * opacity), alpha(0xFFBEC8D4, 0.82 * opacity), false);
-        for i in 0..7 { // the ribs, leaning in towards the base
-            let t = i as f32 / 6.0;
-            c.line(at(0.23 + 0.54 * t, 0.24), at(0.31 + 0.38 * t, 0.92), side * 0.016, alpha(0xFF8492A4, 0.45 * opacity));
+    wall.push(at(1.0 - left, mid));
+    c.clip(crate::gfx::polygon(&wall), |c| {
+        c.gradient_rect(area(0.0, mid, 1.0, base - mid), 0.0, ink(0xFFA4A4A6, 0.96), ink(0xFFEDEDEF, 0.96), false);
+        if full { // the paper showing through the frosted side
+            for (px, py, r, col) in [(0.45, 0.30, 0.12, 0xFFE8D23C), (0.60, 0.34, 0.14, 0xFF6F86E8), (0.76, 0.62, 0.15, 0xFFE85FA8), (0.30, 0.42, 0.13, 0xFF5E7C86)] {
+                let (cx, cy) = at(px, py);
+                for i in 1..=6 { c.circle(cx, cy, r * side * i as f32 / 6.0, ink(col, 0.05)); }
+            }
         }
+        for i in 1..=8 { c.polyline(&wall, side * 0.022 * i as f32, ink(0xFFFFFFFF, 0.075)); } // light gathers along the edges
     });
-    let (lx, ly) = at(0.13, 0.12);
-    c.rect(R::new(lx, ly, side * 0.74, side * 0.07), side * 0.035, alpha(0xFFFFFFFF, 0.95 * opacity));
-    c.outline(R::new(lx, ly, side * 0.74, side * 0.07), side * 0.035, 0.8, alpha(0xFF98A5B5, 0.7 * opacity));
+    c.rect(area(left, top, 2.0 * half, mouth), mouth / 2.0 * side, ink(0xFFFCFCFD, 1.0));
+    let (il, it, iw, ih) = (left + line, top + line, 2.0 * (half - line), mouth - 2.0 * line);
+    c.gradient_rect(area(il, it, iw, ih), ih / 2.0 * side, ink(0xFF9C9C9F, 1.0), ink(0xFFBDBDC0, 1.0), false);
+    if !full { return; }
+
+    // the paper rises out of the mouth: cut off by the front of the rim, free above it
+    let r = ih / 2.0;
+    let mut open = vec![at(il, 0.0)];
+    open.extend((0..=16).map(|i| {
+        let a = i as f32 / 8.0 * std::f32::consts::FRAC_PI_2;
+        at(if i <= 8 { il + r } else { il + iw - r } - r * a.cos(), it + r + r * a.sin())
+    }));
+    open.push(at(il + iw, 0.0));
+    let shape = |pts: &[(f32, f32)]| crate::gfx::polygon(&pts.iter().map(|&(px, py)| at(px, py)).collect::<Vec<_>>());
+    c.clip(crate::gfx::polygon(&open), |c| {
+        let mut paper = |pts: &[(f32, f32)], col: Color| if let Some(p) = shape(pts) { c.fill_path(&p, ink(col, 1.0)); };
+        // a newspaper page
+        paper(&[(0.116, 0.152), (0.188, 0.096), (0.252, 0.077), (0.188, 0.040), (0.268, 0.029), (0.353, 0.035), (0.364, 0.096), (0.400, 0.23), (0.116, 0.23)], 0xFFF1F1F2);
+        paper(&[(0.116, 0.152), (0.188, 0.096), (0.252, 0.077), (0.300, 0.144), (0.220, 0.23), (0.116, 0.23)], 0xFFA3A3A6);
+        paper(&[(0.188, 0.040), (0.268, 0.029), (0.353, 0.035), (0.324, 0.061), (0.252, 0.062)], 0xFF6E6E72);
+        // a yellow note
+        paper(&[(0.377, 0.112), (0.463, 0.109), (0.476, 0.128), (0.520, 0.23), (0.392, 0.23)], 0xFFF7DB2B);
+        paper(&[(0.377, 0.112), (0.463, 0.109), (0.425, 0.158)], 0xFFC7A40C);
+        // a photo with a white border
+        paper(&[(0.464, 0.122), (0.522, 0.046), (0.572, 0.040), (0.644, 0.106), (0.748, 0.110), (0.730, 0.23), (0.490, 0.23)], 0xFFFFFFFF);
+        // a teal wrapper
+        paper(&[(0.728, 0.130), (0.820, 0.098), (0.810, 0.068), (0.844, 0.056), (0.878, 0.072), (0.873, 0.128), (0.868, 0.23), (0.728, 0.23)], 0xFF1E9CC4);
+        paper(&[(0.820, 0.098), (0.810, 0.068), (0.844, 0.056), (0.878, 0.072), (0.850, 0.112)], 0xFF0F7599);
+        for (a, b) in [((0.312, 0.080), (0.335, 0.165)), ((0.336, 0.076), (0.360, 0.160)), ((0.15, 0.150), (0.24, 0.118))] { c.line(at(a.0, a.1), at(b.0, b.1), side * 0.010, ink(0xFF55555A, 0.8)); }
+        let photo = area(0.48, 0.05, 0.26, 0.16);
+        c.clip(shape(&[(0.482, 0.126), (0.530, 0.060), (0.564, 0.056), (0.636, 0.122), (0.730, 0.126), (0.716, 0.23), (0.500, 0.23)]), |c| c.gradient_rect(photo, 0.0, ink(0xFF1E86F5, 1.0), ink(0xFF8DEBD8, 1.0), true));
+        c.clip(shape(&[(0.482, 0.126), (0.600, 0.160), (0.730, 0.126), (0.716, 0.23), (0.500, 0.23)]), |c| c.gradient_rect(photo, 0.0, ink(0xFFF04BE0, 1.0), ink(0xFFFFB02E, 1.0), true));
+    });
 }
 
 #[cfg(test)]
@@ -180,5 +218,27 @@ mod tests {
         assert!(b.left() > 0.0 && b.right() < 24.0 && b.top() >= -0.1 && b.bottom() <= 24.1, "{b:?}");
         assert!(b.height() > 23.0, "both the body and the leaf are there");
         assert!(svg("M0 0q1 1 2 2").is_none(), "an unsupported command is refused, not misdrawn");
+    }
+
+    #[test]
+    fn the_trash_is_an_open_bin_and_shows_coloured_paper_only_when_full() {
+        unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED); }
+        let g = crate::gfx::Gfx::new(&crate::conf::pack_dir().join(r"assets\fonts"), &std::env::temp_dir()).unwrap();
+        let draw = |full| {
+            let mut px = vec![0; 120 * 120 * 4];
+            let mut c = Canvas::new(&g, &mut px, 120, 120, 1.0, 0).unwrap();
+            trash(&mut c, 60.0, 60.0, 100.0, full, 1.0);
+            px
+        };
+        let dot = |px: &[u8], x: usize, y: usize| { let i = (y * 120 + x) * 4; [px[i], px[i + 1], px[i + 2], px[i + 3]] };
+        let coloured = |px: &[u8]| px.chunks(4).filter(|p| p[..3].iter().max().unwrap() - p[..3].iter().min().unwrap() > 60).count();
+        let (empty, full) = (draw(false), draw(true));
+        // rim, the hollow behind it, rim again: no lid
+        assert!(dot(&empty, 60, 15)[0] > 240 && dot(&empty, 60, 21)[0] < 200 && dot(&empty, 60, 27)[0] > 240);
+        assert_eq!(coloured(&empty), 0);
+        assert!(coloured(&full) > 100, "{}", coloured(&full));
+        for px in [&empty, &full] {
+            assert!((0..120).all(|i| dot(px, i, 9)[3] == 0 && dot(px, i, 110)[3] == 0 && dot(px, 9, i)[3] == 0 && dot(px, 110, i)[3] == 0), "it stays in its box");
+        }
     }
 }

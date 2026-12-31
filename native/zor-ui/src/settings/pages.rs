@@ -558,7 +558,7 @@ impl Settings {
         // a switch, an id and a sign-in: nothing here changes a look, so there is no preview
         p.h2("headset_mic", "Discord call", "");
         p.card(|p| {
-            self.sw(p, "discordCall.enabled", "Show my Discord call", "Who is in the call and who is speaking, with mute, deafen and leave. In the island panel, on Now", "headset_mic");
+            self.sw(p, "discordCall.enabled", "Show my Discord call", "First in the island, ahead of music. Its panel shows who is speaking, with mute, deafen and leave", "headset_mic");
             if !self.gb(p.cx, "discordCall.enabled") { return; }
             use crate::discord_call as call;
             self.text_ph(p, "discordCall.appId", "Application ID", "From General Information at discord.com/developers/applications", "tag", "17 to 20 digits");

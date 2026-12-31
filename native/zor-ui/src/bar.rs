@@ -361,6 +361,8 @@ pub struct Bar {
     island_cap: Option<f32>, // the most width the island may take on a narrow bar (from the last frame)
     drop_width: Option<f32>, // hold the width chosen on drag entry until the file leaves
     di_focus: String,
+    /// A Discord call was on last frame, so a new one can take the front (new_call).
+    di_call: bool,
     di_track: String,
     di_track_until: f64,
     di_scroll_at: f64,
@@ -406,7 +408,7 @@ impl Bar {
     }
 
     pub fn new(mon: (i32, i32, i32, i32), edge: Edge, origin: (i32, i32)) -> Bar {
-        Bar { mon, edge, origin, island: Motion::default(), di_state: "", di_bg: None, di_fade: None, di_hover: false, island_cap: None, drop_width: None, di_focus: String::new(), di_track: String::new(), di_track_until: 0.0, di_scroll_at: 0.0,
+        Bar { mon, edge, origin, island: Motion::default(), di_state: "", di_bg: None, di_fade: None, di_hover: false, island_cap: None, drop_width: None, di_focus: String::new(), di_call: false, di_track: String::new(), di_track_until: 0.0, di_scroll_at: 0.0,
             di_scroll: Default::default(), media_scroll: Default::default(), scrolling: false, art: None, tray_px: HashMap::new(), pills: vec![], hover: 0, ws_names: vec![], wm_cmds: vec![], tray_ids: vec![], tray_tips: vec![], utils: vec![], pulsing: false, eq: false, mic_live: false,
             viz: Default::default(), viz_stream: None, viz_loud: false }
     }
@@ -592,6 +594,14 @@ pub fn agent_pill_parts(label: &str, tool: &str, pct: &str) -> (String, String) 
 /// The sample agent the island version preview draws: a Claude agent on a Bash tool long enough to scroll.
 pub fn island_version_sample() -> (&'static str, &'static str, &'static str) { ("Claude", "Bash: cargo test --release -p zor-ui", " · 33%") }
 
+/// The Discord call on the pill: a headset that turns green while someone speaks, the channel, and how many are in it.
+/// The names stay in the panel: a name per speaker would resize the pill with every sentence.
+fn call_els(call: &crate::discord_call::Call, fg: Color, muted: Color, text_w: f32, since: f64) -> Vec<El> {
+    let icon = if call.deaf { "headset_off" } else if call.mute { "mic_off" } else { "headset_mic" };
+    let ink = if call.people.iter().any(|p| p.speaking) { crate::island::SPEAKING } else { fg };
+    vec![El::Ico(icon, 18.0, true, ink), El::Scroll(call.name.clone(), txt(13.0, 400), fg, text_w, since), El::Txt(call.people.len().to_string(), txt(13.0, 400), muted, 40.0)]
+}
+
 /// Identifies one pending permission: its session and the time it was asked. A new prompt gets a new key.
 fn permit_key(a: &Value) -> Option<String> {
     a["permit"].is_object().then(|| format!("{}|{}", a["permit"]["session"].as_str().unwrap_or(""), a["permit"]["at"]))
@@ -619,7 +629,9 @@ impl Bar {
     fn rec_started() -> f64 { hub::get("zor-ui.rec").and_then(|v| v.parse().ok()).unwrap_or(0.0) }
 
     /// diProviders() in bar.js: what the island could show, most important first; .2 = wins outright.
-    fn island_list(cx: &Ctx) -> Vec<(&'static str, bool)> {
+    fn island_list(cx: &Ctx) -> Vec<(&'static str, bool)> { Self::island_order(cx, crate::discord_call::active()) }
+
+    fn island_order(cx: &Ctx, in_call: bool) -> Vec<(&'static str, bool)> {
         let di = |k: &str| cx.cfg.get(&format!("island.{k}")).as_bool() != Some(false);
         let agents = &cx.agents;
         // a permission the user clicked on the pill leaves the pill; the panel still shows it until it is answered
@@ -634,11 +646,21 @@ impl Bar {
         if cx.notif.as_ref().is_some_and(|n| n.until > now) { l.push(("notification", true)); }
         if cx.osd.as_ref().is_some_and(|o| o.until > now) { l.push(("osd", true)); }
         if asks { l.push(("agent", true)); } // a waiting prompt wins outright, so a badge focus can't hide it
+        if in_call { l.push(("call", false)); }
         if di("recording") && Self::rec_started() > 0.0 { l.push(("recording", false)); }
         if di("timer") && Self::timer_chip(cx).is_some() { l.push(("timer", false)); }
         if di("media") && cx.media.is_some() { l.push(("media", false)); }
         if di("agents") && di("agentWorking") && !asks && agents.iter().any(|a| a["state"] == "working") { l.push(("agent", false)); }
         l
+    }
+
+    /// A call that just started comes to the front, even when a badge click had picked something else before it.
+    fn new_call(&mut self, on: bool) {
+        if on && !self.di_call {
+            crate::log::line(&format!("island: a Discord call started, showing it first{}", if self.di_focus.is_empty() { String::new() } else { format!(" instead of the picked {}", self.di_focus) }));
+            self.di_focus.clear();
+        }
+        self.di_call = on;
     }
 
     /// The island's content and its state colours (renderIsland in bar.js).
@@ -647,6 +669,7 @@ impl Bar {
         let num = |k: &str, d: f64| cx.cfg.get(&format!("island.{k}")).as_f64().unwrap_or(d) as f32;
         let flag = |k: &str| cx.cfg.get(&format!("island.{k}")).as_bool() != Some(false);
         let list = sample.map_or_else(|| Self::island_list(cx), |state| vec![(state, false)]);
+        if sample.is_none() { self.new_call(list.iter().any(|p| p.0 == "call")); }
         let win = list.iter().find(|p| p.1).copied();
         let main = win.or_else(|| list.iter().find(|p| p.0 == self.di_focus).copied()).or_else(|| list.first().copied());
         let state = main.map_or("idle", |m| m.0);
@@ -731,6 +754,11 @@ impl Bar {
                 if let Some(v) = o.value { els.push(El::Meter(110.0, v)); }
                 els.push(El::Txt(o.text.clone(), txt(13.0, 400), fg, 200.0));
             }
+            "call" => {
+                let call = crate::discord_call::shown()?;
+                let since = scroll_since(&mut self.di_scroll, &call.name);
+                els.extend(call_els(&call, fg, t.c("onSurfaceVariant"), text_w, since));
+            }
             "recording" => {
                 (bg, fg) = (Some(t.c("error")), t.c("onError"));
                 let pulse = 0.25 + 0.75 * (0.5 + 0.5 * (hub::now_ms() as f32 / 900.0 * std::f32::consts::PI).cos());
@@ -798,7 +826,7 @@ impl Bar {
         if win.is_none() && flag("badges") {
             for (i, (id, _)) in list.iter().enumerate() {
                 if Some(*id) == main.map(|m| m.0) { continue; }
-                let icon = match *id { "recording" => "screen_record", "timer" => "timer", "media" => "music_note", _ => "smart_toy" };
+                let icon = match *id { "call" => "headset_mic", "recording" => "screen_record", "timer" => "timer", "media" => "music_note", _ => "smart_toy" };
                 els.push(El::Btn { id: BADGE + i as u32, w: 26.0, h: 26.0, label: Box::new(El::Ico(icon, 15.0, true, t.c("onSecondaryContainer"))), bg: Some(t.c("secondaryContainer")), round: 13.0 });
             }
         }
@@ -1171,7 +1199,7 @@ impl View for Bar {
         let m = cx.media.as_ref().map_or(0, |m| (m.progress() * 200.0) as i32);
         // sound starting or stopping in the bar visualizer repaints it
         let loud = self.viz_stream.is_some() && self.viz.levels.lock().is_ok_and(|g| g.iter().any(|&v| v > 0.0));
-        format!("{}{}{}{m}{}{loud}", st.wHour, st.wMinute, st.wSecond, theme_key(&cx.theme))
+        format!("{}{}{}{m}{}{loud}{}", st.wHour, st.wMinute, st.wSecond, theme_key(&cx.theme), crate::discord_call::rev())
     }
 
     // scrolling text moves SCROLL_PX_PER_S (30 px/s): 33 ms frames step it 1 px each, and the visualizer's levels come
@@ -1660,6 +1688,52 @@ mod tests {
         assert_eq!(Bar::island_list(&cx).first().map(|p| p.0), Some("media"));
         cx.agents = vec![serde_json::json!({ "label": "a", "state": "waiting" })];
         assert_eq!(Bar::island_list(&cx).first().map(|p| p.0), Some("agent"));
+    }
+
+    /// A Discord call goes before music and a recording; only an agent that waits for you goes before the call.
+    #[test]
+    fn a_call_comes_before_the_music() {
+        let mut cx = Ctx::new(false);
+        cx.media = Some(crate::media::Media { playing: true, title: "t".into(), current: true, ..Default::default() });
+        let ids = |cx: &Ctx, on| Bar::island_order(cx, on).iter().map(|p| p.0).collect::<Vec<_>>();
+        assert_eq!(ids(&cx, true), ["call", "media"]);
+        assert_eq!(ids(&cx, false), ["media"]);
+        cx.agents = vec![serde_json::json!({ "label": "a", "state": "waiting" })];
+        assert_eq!(ids(&cx, true), ["agent", "call", "media"]);
+    }
+
+    /// A picked badge gives way when a call starts, and a badge picked during the call stays picked.
+    #[test]
+    fn a_new_call_takes_the_front_once() {
+        let mut bar = Bar::new((0, 0, 1920, 1080), Edge::Top, (0, 0));
+        bar.di_focus = "media".into();
+        bar.new_call(true);
+        assert_eq!(bar.di_focus, "");
+        bar.di_focus = "media".into();
+        bar.new_call(true);
+        assert_eq!(bar.di_focus, "media");
+        bar.new_call(false);
+        bar.new_call(true);
+        assert_eq!(bar.di_focus, "");
+    }
+
+    #[test]
+    fn the_call_pill_shows_who_is_heard() {
+        use crate::discord_call::{Call, Person};
+        let mut call = Call::default();
+        call.name = "General".into();
+        call.people = vec![Person::default(), Person { speaking: true, ..Default::default() }];
+        let look = |call: &Call| match &call_els(call, 1, 2, 170.0, 0.0)[..] {
+            [El::Ico(icon, _, _, ink), El::Scroll(name, ..), El::Txt(count, ..)] => (*icon, *ink, name.clone(), count.clone()),
+            _ => panic!("an icon, the channel and a count"),
+        };
+        assert_eq!(look(&call), ("headset_mic", crate::island::SPEAKING, "General".into(), "2".into()));
+        call.people[1].speaking = false;
+        call.mute = true;
+        assert_eq!(look(&call).0, "mic_off");
+        assert_eq!(look(&call).1, 1);
+        call.deaf = true;
+        assert_eq!(look(&call).0, "headset_off");
     }
 
     /// The pill shows only while media plays, in both the island and the media slot; paused or no session gives none.

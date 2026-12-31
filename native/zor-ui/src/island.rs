@@ -638,7 +638,7 @@ fn chip_w(c: &Canvas, label: &str, icon: bool) -> f32 { crate::tokens::CHIP_PAD 
 
 /// The call's title row, and Discord's green for whoever speaks.
 const CALL_HEAD: f32 = 20.0;
-const SPEAKING: Color = 0xFF23A55A;
+pub(crate) const SPEAKING: Color = 0xFF23A55A;
 
 /// How a call of `n` people fits: people per row, how many are drawn, and how many the last cell counts instead.
 fn call_grid(n: usize, w: f32) -> (usize, usize, usize) {

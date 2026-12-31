@@ -40,8 +40,9 @@ pub fn paint(c: &mut Canvas, cx: &Ctx, r: R, input: &mut TextBox, placeholder: &
     let t = &cx.theme;
     let bar_h = height(c, &input.text, r.w, extras.len());
     let bar = R::new(r.x, r.y + r.h - bar_h, r.w, bar_h);
-    c.rect(bar, 30.0, alpha(t.c("outline"), 0.35));
-    c.rect(R::new(bar.x + 1.0, bar.y + 1.0, bar.w - 2.0, bar.h - 2.0), 29.0, t.c("surfaceContainer"));
+    // a fill and an outline, not two stacked fills: the macOS look's colours are see-through
+    c.rect(bar, 30.0, t.c("surfaceContainer"));
+    c.outline(bar, 30.0, 1.0, alpha(t.c("outline"), 0.35));
     c.hit(bar, TEXT);
     input.draw(c, cx, R::new(bar.x + TEXT_X, bar.y + TEXT_Y, text_w(r.w, extras.len()), bar_h - 2.0 * TEXT_Y), txt(FONT, 400), placeholder, focus);
     let sb = R::new(bar.x + bar.w - BTN_EDGE - BTN, bar.y + bar.h - BTN_EDGE - BTN, BTN, BTN);

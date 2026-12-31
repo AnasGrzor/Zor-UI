@@ -89,6 +89,29 @@ pub fn look(cx: &Ctx) -> Look {
     if dark { DARK } else { LIGHT }
 }
 
+/// The theme colour names in the system colors, for a view that also draws in the desktop's own style.
+pub fn palette(look: Look) -> std::collections::HashMap<String, Color> {
+    let orange = if look.dark { 0xFFFF9F0A } else { 0xFFC93400 };
+    let red = if look.dark { 0xFFFF453A } else { 0xFFD70015 };
+    let hair = if look.dark { 0x66FFFFFF } else { 0x4D000000 }; // drawn at 0.4 as a divider
+    let raised = if look.dark { 0x38FFFFFF } else { 0x24000000 };
+    [("background", look.solid), ("onBackground", look.ink), ("surface", look.solid), ("surfaceContainerLowest", look.tile), ("surfaceContainerLow", look.tile),
+        ("surfaceContainer", look.tile), ("surfaceContainerHigh", look.tile), ("surfaceContainerHighest", raised), ("onSurface", look.ink), ("onSurfaceVariant", look.dim),
+        ("outline", look.dim), ("outlineVariant", hair), ("primary", look.accent), ("onPrimary", 0xFFFFFFFF), ("primaryContainer", look.accent), ("onPrimaryContainer", 0xFFFFFFFF),
+        ("secondary", look.dim), ("onSecondary", 0xFFFFFFFF), ("secondaryContainer", look.accent), ("onSecondaryContainer", 0xFFFFFFFF),
+        ("tertiary", orange), ("onTertiary", 0xFFFFFFFF), ("tertiaryContainer", alpha(orange, 0.22)), ("onTertiaryContainer", orange),
+        ("error", red), ("onError", 0xFFFFFFFF), ("inverseSurface", look.ink), ("inverseOnSurface", look.solid)].into_iter().map(|(k, v)| (k.to_string(), v)).collect()
+}
+
+/// A thin macOS slider on the track `t` (6 px tall), `v` 0-1 filled. The caller adds the hit.
+pub fn slider(c: &mut Canvas, t: R, v: f32, look: Look) {
+    c.rect(t, t.h / 2.0, look.line);
+    c.rect(R::new(t.x, t.y, (t.w * v).max(6.0), t.h), t.h / 2.0, look.accent);
+    let knob = R::new(t.x + v * (t.w - 22.0), t.y - 5.0, 22.0, 16.0);
+    c.rect(R::new(knob.x, knob.y + 1.0, knob.w, knob.h), 8.0, 0x33000000);
+    c.rect(knob, 8.0, 0xFFFFFFFF);
+}
+
 type Shape = (f32, f32, f32, f32, f32);
 
 /// Liquid Glass over a picture of what was behind the window when it opened.
@@ -163,6 +186,12 @@ pub fn brightness(img: &Pixmap, rows: u32) -> f32 {
     sum / count.max(1) as f32 / 255.0
 }
 
+/// The chosen segment of a segmented control, which stands out of its track.
+pub fn segment(look: Look) -> Color { if look.dark { 0x47FFFFFF } else { 0xFFFFFFFF } }
+
+/// Corner radius of a sidebar's glass panel.
+pub const SIDEBAR_RADIUS: f32 = 26.0;
+
 /// A soft press or hover wash.
 pub fn wash(look: Look, a: f32) -> Color { alpha(if look.dark { 0xFFFFFFFF } else { 0xFF000000 }, a) }
 
@@ -186,6 +215,14 @@ mod tests {
         let out = crop(&img, -1, -1, (4, 2)).unwrap();
         let reds: Vec<u8> = out.data().as_chunks::<4>().0.iter().map(|p| p[0]).collect();
         assert_eq!(reds, [1, 1, 9, 9, 1, 1, 9, 9]);
+    }
+
+    #[test]
+    fn the_system_palette_has_every_theme_colour() {
+        for look in [LIGHT, DARK] {
+            let p = palette(look);
+            for (name, _) in crate::conf::FALLBACK { assert!(p.contains_key(*name), "{name} would keep the wallpaper's colour"); }
+        }
     }
 
     #[test]

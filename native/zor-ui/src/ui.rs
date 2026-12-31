@@ -42,6 +42,13 @@ pub fn boost_accent(c: Color, dark: bool) -> Color {
     crate::settings::picker::hsv_argb(h, s * tk::ACCENT_SAT, v)
 }
 
+/// Fill and ink of a quiet control beside an accent one. The macOS palette has the accent as its secondary container,
+/// which would hide a ring's value on its track, so grey takes its place there.
+pub fn tonal(cx: &Ctx) -> (Color, Color) {
+    let t = &cx.theme;
+    if t.c("secondaryContainer") == t.c("primary") { (t.c("surfaceContainerHighest"), t.c("onSurface")) } else { (t.c("secondaryContainer"), t.c("onSecondaryContainer")) }
+}
+
 /// The accent colour for switches, slider fills and filled icon buttons.
 pub fn accent(cx: &Ctx) -> Color { boost_accent(cx.theme.c("primary"), cx.theme.dark) }
 
@@ -150,12 +157,13 @@ pub fn wave(c: &mut Canvas, r: R, id: u32, p: f32, playing: bool, color: Color) 
 /// ring() in core.js: track + value arc centred at (cx_, cy_), `size` px wide.
 pub fn ring(c: &mut Canvas, cx: &Ctx, cx_: f32, cy_: f32, size: f32, stroke: f32, value: f32) {
     let r = (size - stroke) / 2.0;
-    c.arc(cx_, cy_, r, 1.0, stroke, cx.theme.c("secondaryContainer"));
+    c.arc(cx_, cy_, r, 1.0, stroke, tonal(cx).0);
     c.arc(cx_, cy_, r, value, stroke, cx.theme.c("primary"));
 }
 
 /// `.tabbar` in `r` (height 46): hit ids are `id0 + index`. items: (icon, label); either may be empty.
-pub fn tabs(c: &mut Canvas, cx: &Ctx, r: R, id0: u32, items: &[(&str, &str)], sel: usize) {
+/// `segment`: the open tab's fill in the macOS look, None for the desktop's own.
+pub fn tabs(c: &mut Canvas, cx: &Ctx, r: R, id0: u32, items: &[(&str, &str)], sel: usize, segment: Option<Color>) {
     let t = &cx.theme;
     c.rect(r, r.h / 2.0, t.c("surfaceContainerLow"));
     if items.is_empty() { return; }
@@ -176,8 +184,8 @@ pub fn tabs(c: &mut Canvas, cx: &Ctx, r: R, id0: u32, items: &[(&str, &str)], se
         let b = R::new(bx, r.y + 4.0, w, r.h - 8.0);
         bx += w + 2.0;
         let on = i == sel;
-        let fg = if on { t.c("onSecondaryContainer") } else { t.c("onSurfaceVariant") };
-        if on { c.rect(b, b.h / 2.0, t.c("secondaryContainer")); }
+        let fg = t.c(if !on { "onSurfaceVariant" } else if segment.is_some() { "onSurface" } else { "onSecondaryContainer" });
+        if on { c.rect(b, b.h / 2.0, segment.unwrap_or(t.c("secondaryContainer"))); }
         let over = c.hit(b, id0 + i as u32);
         if !on { hover_bg(c, cx, b, b.h / 2.0, over); }
         let tw = if label.is_empty() { 0.0 } else { c.g.measure(label, txt(12.5, 400)).0.ceil() };

@@ -91,13 +91,13 @@ impl Todo {
                 }
             });
         }
-        let input = R::new(pr.x, add, pr.w - 42.0, FIELD_H);
+        let input = R::new(pr.x, add, pr.w - 36.0 - crate::tokens::SP_S, FIELD_H);
         // a fill and an outline, not two stacked fills: the macOS look's colours are see-through
         c.rect(input, FIELD_H / 2.0, t.c("surfaceContainer"));
         c.outline(input, FIELD_H / 2.0, 1.0, if self.focus { t.c("primary") } else { t.c("outlineVariant") });
         c.hit(input, FIELD);
         self.field.draw(c, cx, R::new(input.x + 14.0, input.y, input.w - 28.0, FIELD_H), txt(14.0, 400), "Add a task", self.focus);
-        ui::icon_btn(c, cx, R::new(pr.x + pr.w - 36.0, add, 36.0, 36.0), ADD, "add", ui::IconKind::Filled, 20.0, false);
+        ui::icon_btn(c, cx, R::new(pr.x + pr.w - 36.0, add + (FIELD_H - 36.0) / 2.0, 36.0, 36.0), ADD, "add", ui::IconKind::Filled, 20.0, false);
     }
 
     /// Scrolls the list; false when it has nothing to scroll.

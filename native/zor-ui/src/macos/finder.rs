@@ -889,7 +889,7 @@ impl View for Finder {
         format!("{}|{}|{}|{over:?}|{}", self.rev.get(), pics::CHANGES.load(Ordering::Relaxed), super::look(cx).dark, self.lists.version())
     }
     fn frame_ms(&self) -> u32 {
-        if self.tab().scroll.moving() || self.side_scroll.moving() || self.tab().col_scroll.iter().any(|s| s.moving()) { 16 }
+        if self.tab().scroll.moving() || self.side_scroll.moving() || self.tab().col_scroll.iter().any(|s| s.moving()) { crate::win::SMOOTH }
         else if self.rename_at.is_some() { 100 } else if self.focus && (self.renaming.is_some() || self.searching) { 500 } else { 0 }
     }
     fn poll_ms(&self) -> u32 { 500 }

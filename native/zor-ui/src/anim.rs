@@ -84,16 +84,62 @@ pub fn clip_round(px: &mut [u8], w: usize, r: R, rad: f32) {
         let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - rad;
         (0.5 - d).clamp(0.0, 1.0)
     };
+    let (l, e) = ((r.x.floor().max(0.0) as usize).min(w), ((r.x + r.w).ceil().max(0.0) as usize).min(w));
     for (y, row) in px.chunks_exact_mut(w.max(1) * 4).enumerate() {
         let (top, bot) = (y as f32, y as f32 + 1.0);
         if bot <= r.y || top >= r.y + r.h { row.fill(0); continue; }
         let solid = top >= r.y + rad && bot <= r.y + r.h - rad; // no corner on this row: only the sides need work
-        for (x, p) in row.chunks_exact_mut(4).enumerate() {
-            if solid && x as f32 >= r.x && x as f32 + 1.0 <= r.x + r.w { continue; }
+        row[..l * 4].fill(0);
+        row[e * 4..].fill(0);
+        for (x, p) in row.chunks_exact_mut(4).enumerate().take(e).skip(l) {
+            if solid && x > l && x + 1 < e { continue; }
             let k = cover(x as f32 + 0.5, y as f32 + 0.5);
             if k < 1.0 { for b in p.iter_mut() { *b = (*b as f32 * k) as u8; } }
         }
     }
+}
+
+/// `src` (premultiplied, `w` x `h` px) shrunk by `zoom` (at most 1) around its middle into `dst`, bilinear. A panel's zoom
+/// runs this on its whole window every frame, and tiny-skia's transformed `draw_pixmap` is several times slower.
+pub fn zoom_into(src: &[u8], dst: &mut [u8], w: usize, h: usize, zoom: f32) {
+    dst.fill(0);
+    if w < 2 || h < 2 || zoom <= 0.0 { return; }
+    let src = src.as_chunks::<4>().0;
+    // source positions in 24.8 fixed point; None where the shrunk picture doesn't reach
+    let map = |i: usize, n: usize| -> Option<(usize, u32)> {
+        let at = (i as f32 + 0.5 - n as f32 / 2.0) / zoom + n as f32 / 2.0 - 0.5;
+        if at < -0.5 || at > n as f32 - 0.5 { return None; }
+        let at = (at.clamp(0.0, (n - 1) as f32) * 256.0) as usize;
+        let lo = (at >> 8).min(n - 2);
+        Some((lo, (at - (lo << 8)) as u32))
+    };
+    let cols: Vec<(usize, usize, u32)> = (0..w).filter_map(|x| map(x, w).map(|(a, f)| (x, a, f))).collect();
+    let row_of = |y: usize, row: &mut [u8], line: &mut Vec<[u8; 4]>| {
+        let Some((sy, fy)) = map(y, h) else { return };
+        // the two source rows into one first, a plain loop over bytes that the compiler turns into SIMD
+        let (top, bot, fy) = (&src[sy * w..(sy + 1) * w], &src[(sy + 1) * w..(sy + 2) * w], fy as u16);
+        for ((o, t), b) in line.iter_mut().zip(top).zip(bot) { for k in 0..4 { o[k] = ((t[k] as u16 * (256 - fy) + b[k] as u16 * fy) >> 8) as u8; } }
+        let row = row.as_chunks_mut::<4>().0;
+        for &(x, sx, fx) in &cols {
+            let (a, b) = (u32::from_le_bytes(line[sx]), u32::from_le_bytes(line[sx + 1]));
+            // two channels at a time: each has 16 bits, enough for a byte times 256
+            let mix = |a: u32, b: u32| ((a & 0x00FF_00FF) * (256 - fx) + (b & 0x00FF_00FF) * fx) >> 8 & 0x00FF_00FF;
+            row[x] = if a == b { a } else { mix(a, b) | mix(a >> 8, b >> 8) << 8 }.to_le_bytes();
+        }
+    };
+    let band = |from: usize, rows: &mut [u8]| {
+        let mut line = vec![[0u8; 4]; w];
+        for (i, row) in rows.chunks_exact_mut(w * 4).enumerate() { row_of(from + i, row, &mut line); }
+    };
+    // a panel near the size of the screen takes longer than a refresh on one thread
+    let n = if w * h < 300_000 { 1 } else { std::thread::available_parallelism().map_or(1, |n| n.get()).min(4) };
+    let tall = h.div_ceil(n);
+    std::thread::scope(|s| {
+        let mut bands = dst.chunks_mut(tall * w * 4).enumerate();
+        let first = bands.next();
+        for (i, rows) in bands { let band = &band; s.spawn(move || band(i * tall, rows)); }
+        if let Some((_, rows)) = first { band(0, rows); }
+    });
 }
 
 /// Control points of `cubic-bezier(.45,0,.2,1)`, the island's shrink curve (the Coucou close curve).
@@ -322,6 +368,33 @@ mod tests {
         assert!(at(3, 3) > 0 && at(3, 3) < 255, "the curve has a soft edge");
         assert_eq!((at(10, 2), at(2, 10), at(10, 10)), (255, 255, 255), "edges and middle stay");
         assert!(round.chunks(4).all(|c| c.iter().all(|&b| b == c[3])), "every channel scales with alpha (premultiplied)");
+    }
+
+    #[test]
+    fn zoom_matches_tiny_skia_and_keeps_the_picture_at_full_size() {
+        let (w, h) = (90usize, 70usize);
+        let src: Vec<u8> = (0..h).flat_map(|y| (0..w).flat_map(move |x| {
+            let a = if x < 8 || y < 8 || x >= w - 8 || y >= h - 8 { 0u32 } else { 120 + (x + y) as u32 % 130 };
+            [a * x as u32 / 90, a * y as u32 / 70, a / 2, a].map(|v| v as u8)
+        })).collect();
+        let mut got = vec![7u8; src.len()];
+        zoom_into(&src, &mut got, w, h, 1.0);
+        assert_eq!(got, src);
+        for zoom in [0.94f32, 0.97, 0.995] {
+            zoom_into(&src, &mut got, w, h, zoom);
+            let mut want = tiny_skia::Pixmap::new(w as u32, h as u32).unwrap();
+            let t = tiny_skia::Transform::from_row(zoom, 0.0, 0.0, zoom, w as f32 * (1.0 - zoom) * 0.5, h as f32 * (1.0 - zoom) * 0.5);
+            want.draw_pixmap(0, 0, tiny_skia::PixmapRef::from_bytes(&src, w as u32, h as u32).unwrap(), &tiny_skia::PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, ..Default::default() }, t, None);
+            let off = got.iter().zip(want.data()).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+            assert!(off <= 4, "zoom {zoom}: off by {off}");
+        }
+        zoom_into(&[1, 2, 3, 4], &mut [0; 4], 1, 1, 0.9); // too small to sample: no panic
+        // a window large enough for several threads: every band is drawn, in its place
+        let (w, h) = (701usize, 501usize);
+        let src: Vec<u8> = (0..h).flat_map(|y| [(y / 2) as u8, 0, 0, 255].repeat(w)).collect();
+        let mut got = vec![0u8; src.len()];
+        zoom_into(&src, &mut got, w, h, 1.0);
+        assert_eq!(got, src);
     }
 
     #[test]

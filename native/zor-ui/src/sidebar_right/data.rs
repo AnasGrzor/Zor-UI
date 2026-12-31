@@ -363,11 +363,6 @@ pub fn edit_timer(f: impl FnOnce(&mut Value)) {
     hub::set("zor-ui.timer", Some(t.to_string()));
 }
 
-// ------------------------------------------------------------------ to-do
-
-pub fn todos() -> Vec<Value> { hub::get_json("zor-ui.todo").as_array().cloned().unwrap_or_default() }
-pub fn save_todos(t: &[Value]) { hub::set("zor-ui.todo", Some(Value::Array(t.to_vec()).to_string())); }
-
 #[cfg(test)]
 mod tests {
     #[test]

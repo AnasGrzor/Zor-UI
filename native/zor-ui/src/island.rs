@@ -6,7 +6,7 @@ use crate::{
     app::{self, Action, Ctx},
     conf::Config, countdown,
     gfx::{alpha, ico, txt, Align, Canvas, Gfx, Pixmap, R},
-    hub, lyrics::{self, Lyr, Lyrics, Track}, media, mixer_app::AppMix, ui, util, weather,
+    hub, lyrics::{self, Lyr, Lyrics, Track}, media, mixer_app::AppMix, sidebar_right::todo::{self, Todo}, ui, util, weather,
     win::{Btn, Input, Phase, View},
 };
 use serde_json::{json, Value};
@@ -72,12 +72,16 @@ const CLIP_CHARS: usize = 80;
 const TAB: u32 = 200;
 const TABS_H: f32 = 30.0;
 const TAB_TIMERS: usize = 4;
-const TABS: [(&str, &str, &str); 5] = [
+const TAB_TODO: usize = 5;
+/// Most height the To-do tab gives its tasks before they scroll.
+const TODO_MAX_H: f32 = 320.0;
+const TABS: [(&str, &str, &str); 6] = [
     ("Now", "music_note", "Nothing playing or recording"),
     ("Agents", "smart_toy", "No agents running"),
     ("Inbox", "notifications", "No notifications"),
     ("Clipboard", "content_paste", "Clipboard history is off in Settings"),
     ("Timers", "timer", "Timers are off in Settings"),
+    ("To-do", "checklist", "The to-do list is off in Settings"),
 ];
 const TIMER_READOUT_H: f32 = 44.0;
 /// Below this width, give the time and the buttons their own rows.
@@ -108,7 +112,7 @@ const SESSION: u32 = 280;
 /// permission); the answer finds its session itself.
 /// Notifs carries the rows shown and how many more the notifCount setting hides.
 /// Tabs(agents running or waiting, notifications) is the tab row; Empty is the note for a tab with nothing in it.
-enum Sec { Ask(String), Permit(String, String, Value), Tabs([TabItem; TABS.len()]), Empty(&'static str), Media, Rec, Timer(bool), Countdown, Idle, Agents(Vec<Value>, (usize, usize, usize)), Notifs(Vec<Value>, usize), NotifDetail(Value), Clips(Vec<Value>, String), Send(crate::localsend_panel::Panel) }
+enum Sec { Ask(String), Permit(String, String, Value), Tabs([TabItem; TABS.len()]), Empty(&'static str), Media, Rec, Timer(bool), Countdown, Todo, Idle, Agents(Vec<Value>, (usize, usize, usize)), Notifs(Vec<Value>, usize), NotifDetail(Value), Clips(Vec<Value>, String), Send(crate::localsend_panel::Panel) }
 
 #[derive(Default, Clone, Copy)]
 struct TabItem {
@@ -149,6 +153,8 @@ pub struct Island {
     vol: ui::Scrub,
     mix: AppMix,
     countdown: countdown::Controls,
+    /// The to-do list, the same one as the right sidebar's.
+    todo: Todo,
     /// frame_ms: 50 while the wave moves, 100 while the recording dot pulses.
     frames: Cell<u32>,
     /// The reply box under the buddy's question, whether it has the keyboard, and the question's scroll and full height.
@@ -187,7 +193,7 @@ impl Island {
             choice_scroll: Default::default(), choice_full: 0.0, choice_view: 0.0,
             notifs: Default::default(), asked: false, art: None, ly: 0.0, ly_key: String::new(), scroll: Default::default(), plain_h: 0.0,
             seek: R::new(0.0, 0.0, 1.0, 22.0), scrub: Default::default(), vol_r: R::default(), vol: Default::default(), mix: AppMix::default(), frames: Cell::new(0),
-            countdown: Default::default(), reply: ui::TextBox::new(false), reply_focus: false, ask_scroll: Default::default(), ask_full: 0.0,
+            countdown: Default::default(), todo: Todo::new(), reply: ui::TextBox::new(false), reply_focus: false, ask_scroll: Default::default(), ask_full: 0.0,
             notif_open: None, body_scroll: Default::default(), body_full: 0.0, clips: Default::default(), clip_seen: None, thumbs: vec![], tab: if std::env::var_os("ZORUI_SAMPLE").is_some() { 0 } else { 1 }, filter: None, collapsed: Vec::new(), cards: Vec::new(), picks: vec![], picks_for: String::new() } // --render (ZORUI_SAMPLE) opens on Now, where the media is
     }
 
@@ -201,7 +207,7 @@ impl Island {
 
     /// Whether a section belongs to the open tab (asks and permission prompts are handled before this).
     fn in_tab(&self, sec: &Sec) -> bool {
-        matches!((self.tab, sec), (0, Sec::Media | Sec::Rec | Sec::Idle) | (1, Sec::Agents(..)) | (2, Sec::Notifs(..) | Sec::NotifDetail(_)) | (3, Sec::Clips(..)) | (TAB_TIMERS, Sec::Timer(_) | Sec::Countdown))
+        matches!((self.tab, sec), (0, Sec::Media | Sec::Rec | Sec::Idle) | (1, Sec::Agents(..)) | (2, Sec::Notifs(..) | Sec::NotifDetail(_)) | (3, Sec::Clips(..)) | (TAB_TIMERS, Sec::Timer(_) | Sec::Countdown) | (TAB_TODO, Sec::Todo))
     }
 }
 
@@ -582,7 +588,7 @@ fn chip_w(c: &Canvas, label: &str, icon: bool) -> f32 { crate::tokens::CHIP_PAD 
 
 fn tab_layout(g: &Gfx, width: f32, running: usize, inbox: usize) -> [TabItem; TABS.len()] {
     use crate::tokens::{CHIP_ICON_GAP, SP_S};
-    let counts = [0, running, inbox, 0, 0];
+    let counts = [0, running, inbox, 0, 0, 0];
     let mut items: [TabItem; TABS.len()] = std::array::from_fn(|k| {
         let count = counts[k];
         let label_w = g.measure(TABS[k].0, txt(13.0, 500)).0.ceil() + 2.0;
@@ -598,11 +604,14 @@ fn tab_layout(g: &Gfx, width: f32, running: usize, inbox: usize) -> [TabItem; TA
             item.rect.w += icon_w;
         }
     }
-    // Fit as many labeled tabs as possible per row and distribute the remaining width as padding.
+    // Fit as many labeled tabs as possible per row and distribute the remaining width as padding. Tabs that need a second
+    // row split evenly, so the last one isn't left alone and stretched.
+    let one_row = items.iter().map(|item| item.rect.w + 3.0 * SP_S).sum::<f32>() - SP_S <= width;
+    let per_row = if one_row { items.len() } else { items.len().div_ceil(2) };
     let (mut start, mut y) = (0, 0.0);
     while start < items.len() {
         let (mut end, mut used) = (start + 1, (items[start].rect.w + 2.0 * SP_S).min(width));
-        while end < items.len() {
+        while end < items.len() && end - start < per_row {
             let next = used + SP_S + items[end].rect.w + 2.0 * SP_S;
             if next > width { break; }
             used = next;
@@ -647,6 +656,7 @@ impl Island {
             v.push((Sec::Countdown, countdown::height(width, cx.countdown.active())));
             v.extend(timer_sections(&hub::timer(), timer_done().is_some()).map(|sec| (sec, timer_height(width))));
         }
+        if self.tab == TAB_TODO && dp(cx, "todo") { v.push((Sec::Todo, self.todo.height(g, width, TODO_MAX_H))); }
         if dp(cx, "agents") {
             let list = cx.agents.clone();
             if !list.is_empty() {
@@ -1396,7 +1406,7 @@ pub fn panel_radius(cfg: &crate::conf::Config) -> f32 {
 impl View for Island {
     fn accepts_files(&self) -> bool { true }
     /// The scroll areas only take the wheel: the whole-panel one would otherwise show the hand everywhere.
-    fn hand(&self, id: u32) -> bool { !matches!(id, 0 | PANEL_SCROLL | CHOICE_SCROLL | LYRICS | ASK_Q | NOTIF_BODY | countdown::FIELD) }
+    fn hand(&self, id: u32) -> bool { !matches!(id, 0 | PANEL_SCROLL | CHOICE_SCROLL | LYRICS | ASK_Q | NOTIF_BODY | todo::LIST | countdown::FIELD) }
     fn size(&self, g: &Gfx, cx: &Ctx, _: f32) -> (f32, f32) {
         self.adapt_width(g);
         (self.width.get() + 2.0 * crate::tokens::ISLAND_SHADOW_ROOM, (Self::content_h(&self.plan(g, cx)) + 2.0 * PAD + 2.0 * crate::tokens::ISLAND_SHADOW_ROOM).min(self.max_h))
@@ -1422,7 +1432,7 @@ impl View for Island {
         let asking = |p: &(Sec, f32)| matches!(p.0, Sec::Ask(_) | Sec::Permit(..));
         if !plan.iter().any(asking) && !self.reply.text.is_empty() { self.reply.set(""); self.reply_focus = false; } // answered by voice: the box starts empty next time
         self.frames.set(if plan.iter().any(|p| matches!(p.0, Sec::Media)) && cx.media.as_ref().is_some_and(|m| m.playing) { 50 } else if plan.iter().any(|p| matches!(p.0, Sec::Rec)) { 100 }
-            else if self.countdown.editing() || ((self.reply_focus || crate::pill::active()) && plan.iter().any(asking)) { 500 } else { 0 }); // the carets blink, the mic fills while listening
+            else if self.countdown.editing() || self.todo.focus || ((self.reply_focus || crate::pill::active()) && plan.iter().any(asking)) { 500 } else { 0 }); // the carets blink, the mic fills while listening
         if plan.is_empty() {
             c.text("Nothing to show. Pick sections in Settings > Dynamic Island", R::new(x, y, self.width.get() - 2.0 * PAD, 16.0), txt(12.5, 400), cx.theme.c("onSurfaceVariant"), Align::Left);
         }
@@ -1447,6 +1457,7 @@ impl View for Island {
                     Sec::Rec => self.rec(c, cx, x, y),
                     Sec::Timer(sw) => self.timer(c, cx, x, y, *sw),
                     Sec::Countdown => self.countdown.paint(c, cx, x, y, self.width.get() - 2.0 * PAD),
+                    Sec::Todo => self.todo.paint(c, cx, R::new(x, y, self.width.get() - 2.0 * PAD, *sh)),
                     Sec::Idle => self.idle(c, cx, x, y),
                     Sec::Tabs(items) => self.tabs(c, cx, x, y, items),
                     Sec::Empty(msg) => c.text(*msg, R::new(x, y, self.width.get() - 2.0 * PAD, 16.0), txt(12.5, 400), cx.theme.c("onSurfaceVariant"), Align::Left),
@@ -1476,6 +1487,10 @@ impl View for Island {
             }
         } else {
             self.countdown.blur();
+        }
+        if self.tab == TAB_TODO && dp(cx, "todo") && self.todo.input(&ev) {
+            self.reply_focus = false;
+            return;
         }
         let id = cx.media.as_ref().map(|m| m.id.clone()).unwrap_or_default();
         match ev {
@@ -1595,8 +1610,9 @@ impl View for Island {
             Input::Wheel(LYRICS, d) => self.scroll.wheel(d, self.plain_h, LYR_H),
             Input::Wheel(ASK_Q, d) => self.ask_scroll.wheel(d, self.ask_full, lh(13.0) * ASK_MAX_LINES),
             Input::Wheel(NOTIF_BODY, d) => self.body_scroll.wheel(d, self.body_full, lh(13.0) * ASK_MAX_LINES),
+            Input::Wheel(i, d) if self.tab == TAB_TODO && (todo::CHECK..=todo::LIST).contains(&i) && self.todo.wheel(d) => {}
             Input::Wheel(_, d) => self.panel_scroll.wheel(d, self.panel_full, self.panel_view),
-            Input::Drag(ASK_BOX, x, y, Phase::Start) => { self.reply.press(x, y); self.reply_focus = true; }
+            Input::Drag(ASK_BOX, x, y, Phase::Start) => { self.reply.press(x, y); self.reply_focus = true; self.todo.focus = false; }
             Input::Focus(f) => self.reply_focus = f && self.reply_focus,
             Input::Key { vk, ctrl, shift, alt } if self.reply_focus => {
                 if self.reply.key(vk, ctrl, shift, alt) == ui::Edit::Submit { self.send_reply(cx); }
@@ -1616,6 +1632,7 @@ impl Island {
         self.tab = tab;
         self.notif_open = None;
         self.countdown.blur();
+        self.todo.focus = false;
     }
 
     /// Sends what you typed to the buddy as your answer, and closes the panel. An empty box sends nothing.
@@ -1804,6 +1821,8 @@ mod tests {
         island.tab = TAB_TIMERS;
         assert!(island.in_tab(&Sec::Timer(false)) && island.in_tab(&Sec::Timer(true)) && island.in_tab(&Sec::Countdown));
         assert!(!island.in_tab(&Sec::Media) && !island.in_tab(&Sec::Rec) && !island.in_tab(&Sec::Idle));
+        island.tab = TAB_TODO;
+        assert!(island.in_tab(&Sec::Todo) && !island.in_tab(&Sec::Countdown) && !island.in_tab(&Sec::Media));
         assert!(!island.in_tab(&Sec::Ask("Question".into())));
     }
 
@@ -1813,7 +1832,11 @@ mod tests {
         let mut cx = Ctx::new(false);
         assert_eq!(island.tab, TAB_TIMERS);
         island.input(Input::Key { vk: 9, ctrl: true, shift: false, alt: false }, &mut cx);
+        assert_eq!(island.tab, TAB_TODO);
+        island.input(Input::Key { vk: 9, ctrl: true, shift: false, alt: false }, &mut cx);
         assert_eq!(island.tab, 0);
+        island.input(Input::Key { vk: 9, ctrl: true, shift: true, alt: false }, &mut cx);
+        assert_eq!(island.tab, TAB_TODO);
         island.input(Input::Key { vk: 9, ctrl: true, shift: true, alt: false }, &mut cx);
         assert_eq!(island.tab, TAB_TIMERS);
         island.input(Input::Key { vk: 9, ctrl: false, shift: false, alt: false }, &mut cx);
@@ -1835,7 +1858,8 @@ mod tests {
             let items = tab_layout(&g, width, 12, 123);
             assert_eq!(items[1].count, 12);
             assert_eq!(items[2].count, 123);
-            assert_eq!(items[TAB_TIMERS].rect.y > 0.0, width < normal);
+            assert!(items[TAB_TIMERS].rect.y > 0.0, "badges push six tabs onto a second row");
+            if width == normal { assert_eq!(items.iter().filter(|i| i.rect.y == 0.0).count(), 3, "the rows split evenly"); }
             for (k, item) in items.iter().enumerate() {
                 let r = item.rect;
                 assert!(r.x + r.w <= width + 0.5);
@@ -1845,6 +1869,13 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_tabs_share_one_row_without_badges() {
+        unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED); }
+        let g = Gfx::new(&crate::conf::pack_dir().join(r"assets\fonts"), &std::env::temp_dir()).unwrap();
+        assert!(tab_layout(&g, crate::tokens::ISLAND_W - 2.0 * PAD, 0, 0).iter().all(|i| i.rect.y == 0.0));
     }
 
     #[test]

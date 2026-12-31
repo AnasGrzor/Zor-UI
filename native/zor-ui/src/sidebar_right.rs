@@ -4,6 +4,7 @@
 
 pub(crate) mod data;
 mod pages;
+pub(crate) mod todo;
 
 use crate::{
     app::{Action, Ctx},
@@ -88,14 +89,12 @@ pub struct SidebarRight {
     mixer_open: bool,
     tab: usize,
     cal: (i32, u32),
-    todo: ui::TextBox,
-    todo_focus: bool,
+    todo: todo::Todo,
     sw_mode: bool,
     pomo_edit: Option<pages::PomoEdit>,
     sc_main: Sc,
     sc_mixer: Sc,
     sc_notif: Sc,
-    sc_todo: Sc,
     sc_page: Sc,
     sc_laps: Sc,
     /// Slider rects of the last paint, for Drag.
@@ -114,8 +113,8 @@ impl SidebarRight {
         let today = crate::util::now();
         SidebarRight {
             area, sh: Default::default(), alive: Arc::new(AtomicBool::new(true)), cfg: None, started: false, power_open: false, armed: [false; 2], mixer_open: false,
-            tab: 0, cal: (today.wYear as i32, today.wMonth as u32), todo: ui::TextBox::new(false), todo_focus: false, sw_mode: false, pomo_edit: None,
-            sc_main: Default::default(), sc_mixer: Default::default(), sc_notif: Default::default(), sc_todo: Default::default(), sc_page: Default::default(), sc_laps: Default::default(),
+            tab: 0, cal: (today.wYear as i32, today.wMonth as u32), todo: todo::Todo::new(), sw_mode: false, pomo_edit: None,
+            sc_main: Default::default(), sc_mixer: Default::default(), sc_notif: Default::default(), sc_page: Default::default(), sc_laps: Default::default(),
             rects: vec![], dragv: None, tg: vec![], gens: HashMap::new(), render: std::env::args().nth(1).as_deref() == Some("--render"),
         }
     }
@@ -226,7 +225,6 @@ impl SidebarRight {
     }
 
     fn click(&mut self, id: u32, btn: Btn, cx: &mut Ctx) {
-        if id != 230 { self.todo_focus = false; }
         let right = btn == Btn::Right;
         match id {
             ID_SETTINGS if right => proc::run_bg(&cx.cfg, "toggles", &["-Action", "settings", "-Value", ""]),
@@ -280,7 +278,6 @@ impl SidebarRight {
     }
 
     fn drag(&mut self, id: u32, x: f32, ph: Phase, cx: &mut Ctx) {
-        if id == 230 { if ph == Phase::Start { self.todo_focus = true; } return; }
         let Some(&(_, r)) = self.rects.iter().find(|(i, _)| *i == id) else { return };
         if ph == Phase::End { self.dragv = None; return; }
         let v = (ui::slider_value(r, x) * 100.0).round();
@@ -492,7 +489,7 @@ impl Drop for SidebarRight { fn drop(&mut self) { self.alive.store(false, Orderi
 impl View for SidebarRight {
     fn size(&self, _: &Gfx, _: &Ctx, _: f32) -> (f32, f32) { self.area }
 
-    fn hand(&self, id: u32) -> bool { !matches!(id, 0 | ID_BG) }
+    fn hand(&self, id: u32) -> bool { !matches!(id, 0 | ID_BG | todo::LIST) }
 
     fn captures_esc(&self) -> bool { self.pomo_edit.is_some() }
 
@@ -502,7 +499,7 @@ impl View for SidebarRight {
     }
 
     fn frame_ms(&self) -> u32 {
-        if self.timer_ticking() { 100 } else if self.todo_focus || self.pomo_edit.is_some() { 500 } else if rec_started() > 0.0 { 1000 } else { 0 }
+        if self.timer_ticking() { 100 } else if self.todo.focus || self.pomo_edit.is_some() { 500 } else if rec_started() > 0.0 { 1000 } else { 0 }
     }
 
     fn paint(&mut self, c: &mut Canvas, cx: &Ctx) {
@@ -543,20 +540,14 @@ impl View for SidebarRight {
     fn context(&mut self, id: u32, _cx: &Ctx) -> Vec<crate::menu::Item> { self.notif_menu(id) }
 
     fn input(&mut self, ev: Input, cx: &mut Ctx) {
-        if self.pomo_edit_input(&ev, cx) { return; }
+        if self.pomo_edit_input(&ev, cx) || (self.tab == 2 && self.todo.input(&ev)) { return; }
         match ev {
             Input::Click(id, btn) => self.click(id, btn, cx),
-            Input::Drag(id, x, y, ph) => {
-                if id == 230 && ph == Phase::Start { self.todo.press(x, y); }
-                self.drag(id, x, ph, cx);
-            }
+            Input::Drag(id, x, _, ph) => self.drag(id, x, ph, cx),
             Input::Wheel(id, d) => {
                 let mixer = (ID_MIX_SLIDER..ID_MIX_SLIDER + 100).contains(&id) || (ID_MIX_MUTE..ID_MIX_MUTE + 100).contains(&id);
                 if mixer && self.mixer_open { self.sc_mixer.wheel(d); } else if !self.wheel_tab(d) { self.sc_main.wheel(d); }
             }
-            Input::Key { vk, ctrl, shift, alt } if self.todo_focus && self.tab == 2 => if self.todo.key(vk, ctrl, shift, alt) == ui::Edit::Submit { self.add_todo(); },
-            Input::Char(ch) if self.todo_focus && self.tab == 2 => { self.todo.ch(ch); }
-            Input::Focus(false) => self.todo_focus = false,
             _ => {}
         }
     }
@@ -569,7 +560,7 @@ mod output_tests {
     #[test]
     fn mixer_ids_leave_the_page_ids_alone() {
         // Page controls must not hit the mixer's arms.
-        for id in [210u32, 211, 220, 221, 231].into_iter().chain(240..252) {
+        for id in [210u32, 211, 220, 221].into_iter().chain(240..252).chain(todo::CHECK..=todo::LIST) {
             assert!(!(ID_MIX_SLIDER..ID_MIX_SLIDER + 100).contains(&id) && !(ID_MIX_MUTE..ID_MIX_MUTE + 100).contains(&id), "{id}");
         }
     }

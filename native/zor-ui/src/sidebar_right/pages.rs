@@ -12,9 +12,6 @@ use serde_json::{json, Value};
 const ID_CLEAR: u32 = 211;
 const ID_CENTER: u32 = 210;
 const ID_CAL: u32 = 220; // prev, next
-const ID_ADD: u32 = 231;
-const ID_TODO_CHK: u32 = 400;
-const ID_TODO_DEL: u32 = 500;
 const ID_DISMISS: u32 = 600;
 const ID_GROUP: u32 = 700; // a notification card's body, for its right-click menu
 const ID_MODE: u32 = 240; // pomodoro, stopwatch
@@ -123,7 +120,7 @@ fn big_btn(c: &mut Canvas, cx: &Ctx, r: R, id: u32, icon: &str) {
     c.icon(icon, r, ico(28.0, true), cx.theme.c("onPrimary"));
 }
 
-fn empty(c: &mut Canvas, cx: &Ctx, r: R, icon: &str, text: &str) {
+pub(super) fn empty(c: &mut Canvas, cx: &Ctx, r: R, icon: &str, text: &str) {
     let y = r.y + (r.h - 67.0) / 2.0;
     c.icon(icon, R::new(r.x, y, r.w, 44.0), ico(44.0, false), cx.theme.c("onSurfaceVariant"));
     c.text(text, R::new(r.x, y + 50.0, r.w, 17.0), txt(14.0, 400), cx.theme.c("onSurfaceVariant"), Align::Center);
@@ -145,7 +142,7 @@ impl SidebarRight {
         let sc = match self.tab {
             0 => &mut self.sc_notif,
             1 => &mut self.sc_page,
-            2 => &mut self.sc_todo,
+            2 => return self.todo.wheel(d),
             _ if self.sw_mode => &mut self.sc_laps,
             _ => return false,
         };
@@ -217,15 +214,6 @@ impl SidebarRight {
         true
     }
 
-    pub(super) fn add_todo(&mut self) {
-        let text = self.todo.text.trim().to_string();
-        if text.is_empty() { return; }
-        let mut t = todos();
-        t.push(json!({ "text": text, "done": false }));
-        save_todos(&t);
-        self.todo.set("");
-    }
-
     /// Right-click menu of notification group `id - ID_GROUP` (or its close button).
     pub(super) fn notif_menu(&self, id: u32) -> Vec<Item> {
         let gi = match id { i if (ID_GROUP..ID_GROUP + 100).contains(&i) => i - ID_GROUP, i if (ID_DISMISS..ID_DISMISS + 100).contains(&i) => i - ID_DISMISS, _ => return vec![] };
@@ -273,15 +261,6 @@ impl SidebarRight {
                 }
             }
             i if i == ID_CAL || i == ID_CAL + 1 => self.cal = shift_month(self.cal, if i == ID_CAL { -1 } else { 1 }),
-            ID_ADD => self.add_todo(),
-            i if (ID_TODO_CHK..ID_TODO_CHK + 100).contains(&i) => {
-                let mut t = todos();
-                if let Some(x) = t.get_mut((i - ID_TODO_CHK) as usize) { x["done"] = json!(x["done"].as_bool() != Some(true)); save_todos(&t); }
-            }
-            i if (ID_TODO_DEL..ID_TODO_DEL + 100).contains(&i) => {
-                let mut t = todos();
-                if ((i - ID_TODO_DEL) as usize) < t.len() { t.remove((i - ID_TODO_DEL) as usize); save_todos(&t); }
-            }
             ID_POMO_EDIT if self.tab == 3 && !self.sw_mode => {
                 self.pomo_edit = Some(PomoEdit::new(cfg));
                 self.sc_main.show_bottom_card();
@@ -319,7 +298,7 @@ impl SidebarRight {
             match self.tab {
                 0 => self.paint_notifs(c, cx, s, pr),
                 1 => self.paint_cal(c, cx, pr),
-                2 => self.paint_todo(c, cx, pr),
+                2 => self.todo.paint(c, cx, pr),
                 _ => self.paint_timer(c, cx, pr),
             }
         });
@@ -483,61 +462,6 @@ impl SidebarRight {
             }
         });
         self.sc_page = sc;
-    }
-
-    // -------------------------------------------------------------- to-do
-
-    fn paint_todo(&mut self, c: &mut Canvas, cx: &Ctx, pr: R) {
-        let t = &cx.theme;
-        let add = pr.y + pr.h - 40.0;
-        let list = R::new(pr.x, pr.y, pr.w, (add - 8.0 - pr.y).max(0.0));
-        let items = todos();
-        if items.is_empty() { empty(c, cx, list, "checklist", "Nothing to do"); } else {
-            let lay = |row_w: f32| {
-                let hs: Vec<f32> = items.iter().map(|x| (c.g.measure_wrapped(x["text"].as_str().unwrap_or(""), txt(13.5, 400), row_w - 98.0) + 12.0).max(44.0)).collect();
-                let content = hs.iter().sum::<f32>() + 6.0 * (hs.len() - 1) as f32;
-                (hs, content)
-            };
-            // rows give the scrollbar room only once they overflow; narrower rows wrap taller, so they still do
-            let (mut hs, mut content) = lay(list.w);
-            if content > list.h { (hs, content) = lay(list.w - crate::tokens::BAR_ROOM); }
-            let row_w = list.w - ui::bar_room(content, list.h);
-            let tw = row_w - 98.0;
-            let mut sc = std::mem::take(&mut self.sc_todo);
-            sc.region(c, cx, list, content, |c, top| {
-                let mut y = top;
-                for (i, (x, h)) in items.iter().zip(&hs).enumerate().take(100) {
-                    let ry = y;
-                    y += h + 6.0;
-                    if ry + h < list.y || ry > list.y + list.h { continue; }
-                    let done = x["done"].as_bool() == Some(true);
-                    let text = x["text"].as_str().unwrap_or("");
-                    c.rect(R::new(list.x, ry, row_w, *h), 17.0, t.c("surfaceContainer"));
-                    let ck = R::new(list.x + 12.0, ry + (h - 22.0) / 2.0, 22.0, 22.0);
-                    if done {
-                        c.circle(ck.x + 11.0, ck.y + 11.0, 11.0, t.c("primary"));
-                        c.icon("check", ck, ico(15.0, false), t.c("onPrimary"));
-                    } else {
-                        c.circle(ck.x + 11.0, ck.y + 11.0, 11.0, t.c("outline"));
-                        c.circle(ck.x + 11.0, ck.y + 11.0, 9.0, t.c("surfaceContainer"));
-                    }
-                    c.hit(R::new(ck.x - 4.0, ry, 30.0, *h), ID_TODO_CHK + i as u32);
-                    let tr = R::new(list.x + 44.0, ry + 6.0, tw, h - 12.0);
-                    let col = if done { t.c("onSurfaceVariant") } else { t.c("onSurface") };
-                    c.para(text, tr, txt(13.5, 400), col, Align::Left);
-                    // shortcut: the strike-through is drawn for one-line tasks only
-                    if done && *h <= 44.0 { let w = c.g.measure(text, txt(13.5, 400)).0.min(tw); c.line((tr.x, ry + h / 2.0), (tr.x + w, ry + h / 2.0), 1.2, col); }
-                    ui::icon_btn(c, cx, R::new(list.x + row_w - 44.0, ry + (h - 36.0) / 2.0, 36.0, 36.0), ID_TODO_DEL + i as u32, "delete", ui::IconKind::Plain, 20.0, false);
-                }
-            });
-            self.sc_todo = sc;
-        }
-        let input = R::new(pr.x, add, pr.w - 42.0, 40.0);
-        c.rect(input, 20.0, if self.todo_focus { t.c("primary") } else { t.c("outlineVariant") });
-        c.rect(R::new(input.x + 1.0, input.y + 1.0, input.w - 2.0, 38.0), 19.0, t.c("surfaceContainer"));
-        c.hit(input, 230);
-        self.todo.draw(c, cx, R::new(input.x + 14.0, input.y, input.w - 28.0, 40.0), txt(14.0, 400), "Add a task", self.todo_focus);
-        ui::icon_btn(c, cx, R::new(pr.x + pr.w - 36.0, add, 36.0, 36.0), ID_ADD, "add", ui::IconKind::Filled, 20.0, false);
     }
 
     // -------------------------------------------------------------- timer

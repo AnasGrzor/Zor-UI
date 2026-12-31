@@ -50,6 +50,7 @@ pub fn call(cfg: &Config, name: &str, args: &[&str]) -> Option<Value> {
         "preset-save" => preset_save(a(0)),
         "preset-apply-local" => preset_apply_local(cfg, a(0)),
         "preset-delete" => preset_delete(a(0)),
+        "preset-next" => preset_next(cfg),
         _ => return None,
     })
 }
@@ -207,7 +208,7 @@ pub(crate) fn secret_get(name: &str) -> String {
     }
 }
 
-fn secret_set(name: &str, value: &str) -> Value {
+pub(crate) fn secret_set(name: &str, value: &str) -> Value {
     let path = root().join("secrets.json");
     let mut data = load_json(&path, json!({}));
     if !data.is_object() { data = json!({}); }
@@ -889,12 +890,38 @@ fn place_positions(pos: &Value, left: i32, top: i32, width: i32) -> Value {
     Value::Object(m.iter().filter_map(|(id, p)| Some((id.clone(), json!({ "x": left + (p["x"].as_f64()? * k).round() as i64 as i32, "y": top + (p["y"].as_f64()? * k).round() as i64 as i32 })))).collect())
 }
 
-fn apply_settings(cfg: &Config, mapped: &Value, wallpaper: Option<&str>, mode: Option<&str>) -> Value {
-    // the preset's coordinates start at the monitor's corner, not under the bar
+/// The reverse of `place_positions`: screen positions back into a preset's coordinates.
+fn preset_positions(pos: &Value, left: i32, top: i32, width: i32) -> Value {
+    let k = 1920.0 / width.max(1) as f64;
+    let Some(m) = pos.as_object() else { return json!({}) };
+    Value::Object(m.iter().filter_map(|(id, p)| Some((id.clone(), json!({ "x": (p["x"].as_f64()? - left as f64) * k, "y": (p["y"].as_f64()? - top as f64) * k })))).collect())
+}
+
+/// The primary monitor's left, top and width, which preset card positions are measured from. The preset's coordinates
+/// start at the monitor's corner, not under the bar.
+fn primary_monitor() -> (i32, i32, i32) {
     let (mons, work) = crate::util::monitors();
-    let mon = mons.iter().find(|m| m.left <= work.left && m.top <= work.top && m.right >= work.right && m.bottom >= work.bottom).copied().unwrap_or(work);
-    save_positions(&place_positions(&mapped["positions"], mon.left, mon.top, mon.right - mon.left));
+    let m = mons.iter().find(|m| m.left <= work.left && m.top <= work.top && m.right >= work.right && m.bottom >= work.bottom).copied().unwrap_or(work);
+    (m.left, m.top, m.right - m.left)
+}
+
+/// Remembers the preset applied last, which "New look" goes on from.
+fn set_look(pid: &str) {
+    let path = root().join("state.json");
+    let mut st = load_json(&path, json!({}));
+    st["look"] = json!(pid);
+    save_json(&path, &st);
+}
+
+/// Puts a preset's card positions and settings in place.
+fn merge_preset(mapped: &Value) {
+    let (left, top, width) = primary_monitor();
+    save_positions(&place_positions(&mapped["positions"], left, top, width));
     merge_config(&mapped["config"]);
+}
+
+fn apply_settings(cfg: &Config, mapped: &Value, wallpaper: Option<&str>, mode: Option<&str>) -> Value {
+    merge_preset(mapped);
     crate::log::line(&format!("preset: config merged, switchwall {}", wallpaper.unwrap_or("(no wallpaper)")));
     let mut args: Vec<&str> = Vec::new();
     if let Some(w) = wallpaper { args.extend(["-Image", w]); }
@@ -942,6 +969,7 @@ fn preset_apply_online(cfg: &Config, name: &str) -> Value {
         saved["from"] = json!("online");
         saved["wallpaper"] = json!(wall_s.clone().unwrap_or_default());
         save_json(&root().join("presets").join(safe_id(name)).join("preset.json"), &saved);
+        set_look(&safe_id(name));
         Ok(json!({ "ok": true, "name": name, "unsupported": unsupported_from_end4(&preset), "theme": apply_settings(cfg, &mapped, wall_s.as_deref(), None) }))
     })();
     if let Err(e) = &res { crate::log::line(&format!("preset {name}: failed: {e}")); }
@@ -961,17 +989,20 @@ fn presets_local() -> Value {
     json!({ "presets": items })
 }
 
-fn preset_save(name: &str) -> Value {
+fn preset_save(name: &str) -> Value { save_look(name, &[], json!({})) }
+
+/// Saves the current look as preset `name`: the settings a saved preset always has plus the `extra` keys, and `positions`.
+fn save_look(name: &str, extra: &[&String], positions: Value) -> Value {
     let state = load_json(&root().join("state.json"), json!({}));
     let cfg = raw_config();
     let pid: String = safe_id(name).chars().take(60).collect();
     let pid = if pid.is_empty() { "preset".to_string() } else { pid };
     let keep: serde_json::Map<String, Value> = ["workspaces", "workspaceLabels", "alwaysShowNumbers", "transparency", "visualizer", "clockFormat", "tempUnit", "desktopWidgets", "desktop"]
-        .iter().filter_map(|k| cfg.get(*k).map(|v| (k.to_string(), v.clone()))).collect();
+        .into_iter().chain(extra.iter().map(|k| k.as_str())).filter_map(|k| cfg.get(k).map(|v| (k.to_string(), v.clone()))).collect();
     save_json(&root().join("presets").join(&pid).join("preset.json"), &json!({
         "name": name, "from": "local", "scheme": state.get("scheme").cloned().unwrap_or(json!("auto")),
         "mode": state.get("mode").cloned().unwrap_or(json!("dark")), "wallpaper": or(&state["image"], &json!("")),
-        "color": state["color"], "config": keep }));
+        "color": state["color"], "config": keep, "positions": positions }));
     json!({ "ok": true, "id": pid })
 }
 
@@ -979,6 +1010,7 @@ fn preset_apply_local(cfg: &Config, pid: &str) -> Value {
     crate::log::line(&format!("preset {pid}: apply local"));
     let mut p = load_json(&root().join("presets").join(safe_id(pid)).join("preset.json"), Value::Null);
     if !truthy(&p) { return err("preset not found"); }
+    set_look(&safe_id(pid));
     if restore_cached_preset_converter(&mut p) {
         crate::log::line(&format!("preset {pid}: restored the image converter from a cached community preset"));
     }
@@ -986,11 +1018,54 @@ fn preset_apply_local(cfg: &Config, pid: &str) -> Value {
     let scheme = p.get("scheme").and_then(Value::as_str).unwrap_or("auto");
     let mapped = json!({ "scheme": scheme, "config": p.get("config").cloned().unwrap_or(json!({})), "positions": p["positions"] });
     if let (None, Some(color)) = (wall, p["color"].as_str().filter(|c| !c.is_empty())) {
-        merge_config(&mapped["config"]);
+        merge_preset(&mapped);
         let mode = p.get("mode").and_then(Value::as_str).unwrap_or("dark");
         return json!({ "ok": true, "theme": run_switchwall(cfg, &["-Color", color, "-Scheme", scheme, "-Mode", mode]) });
     }
     json!({ "ok": true, "theme": apply_settings(cfg, &mapped, wall, p["mode"].as_str()) })
+}
+
+/// The preset after `last` in the list, back to the first past the end (and when `last` is gone).
+fn next_preset<'a>(ids: &[&'a str], last: &str) -> Option<&'a str> {
+    let i = ids.iter().position(|i| *i == last).map_or(0, |i| (i + 1) % ids.len());
+    ids.get(i).copied()
+}
+
+/// The settings and wallpaper `preset` applies are the ones in use.
+/// shortcut: a preset without a bar section can't tell that the bar was changed since; save every section to see that.
+fn is_current(preset: &Value, cfg: &Value, image: &Value) -> bool {
+    let wall = preset["wallpaper"].as_str().unwrap_or("");
+    preset["config"].as_object().is_some_and(|c| c.iter().all(|(k, v)| cfg[k] == *v)) && (wall.is_empty() || image == wall)
+}
+
+/// "New look": applies the saved preset after the one applied last. A look that isn't saved yet is saved first, with every
+/// setting the presets can overwrite, so clicking on comes back to it.
+fn preset_next(cfg: &Config) -> Value {
+    let list = presets_local();
+    let ids: Vec<&str> = list["presets"].as_array().into_iter().flatten().filter_map(|p| p["id"].as_str()).collect();
+    let (now, state) = (raw_config(), load_json(&root().join("state.json"), json!({})));
+    let Some(id) = next_preset(&ids, state["look"].as_str().unwrap_or("")) else {
+        crate::log::line("new look: no saved presets");
+        return err("There are no saved presets. Save one in Settings > Presets.");
+    };
+    let presets: Vec<Value> = ids.iter().map(|i| load_json(&root().join("presets").join(i).join("preset.json"), Value::Null)).collect();
+    if !presets.iter().any(|p| is_current(p, &now, &state["image"])) {
+        let keys: std::collections::BTreeSet<&String> = presets.iter().filter_map(|p| p["config"].as_object()).flat_map(|c| c.keys()).collect();
+        let t = crate::util::now();
+        let name = format!("My look {} {:02}.{:02}.{:02}", crate::util::date_fmt(&t, "yyyy-MM-dd"), t.wHour, t.wMinute, t.wSecond);
+        let (left, top, width) = primary_monitor();
+        let r = save_look(&name, &keys.into_iter().collect::<Vec<_>>(), preset_positions(&state["deskPos"], left, top, width));
+        let file = root().join("presets").join(r["id"].as_str().unwrap_or("")).join("preset.json");
+        if !file.is_file() {
+            crate::log::line(&format!("new look: could not save the current look to {}, nothing changed", file.display()));
+            return err("Your current look could not be saved, so nothing was changed.");
+        }
+        crate::log::line(&format!("new look: the current look was not saved yet, kept as preset {name}"));
+    }
+    crate::log::line(&format!("new look: {id}, one of {} saved", ids.len()));
+    let mut r = preset_apply_local(cfg, id);
+    r["name"] = ids.iter().zip(&presets).find(|(i, _)| **i == id).map_or(json!(id), |(_, p)| p.get("name").cloned().unwrap_or(json!(id)));
+    r
 }
 
 /// Older community downloads saved the converter as Image 3. User-created presets can contain a real Image 3.
@@ -1157,6 +1232,31 @@ mod tests {
         let (names, files) = preset_names(&t);
         assert_eq!(names, ["abc", "Zed"]);
         assert!(files.contains("presets/abc/preview.png"));
+    }
+
+    #[test]
+    fn new_look_goes_round_the_saved_presets() {
+        assert_eq!(next_preset(&["a", "b"], ""), Some("a"));
+        assert_eq!(next_preset(&["a", "b"], "a"), Some("b"));
+        assert_eq!(next_preset(&["a", "b"], "b"), Some("a"));
+        assert_eq!(next_preset(&["a", "b"], "deleted"), Some("a"));
+        assert_eq!(next_preset(&[], "a"), None);
+    }
+
+    #[test]
+    fn a_changed_setting_or_wallpaper_is_an_unsaved_look() {
+        let p = json!({ "wallpaper": "w.png", "config": { "bar": { "style": "hug" } } });
+        let cfg = |style: &str| json!({ "bar": { "style": style }, "other": 1 });
+        assert!(is_current(&p, &cfg("hug"), &json!("w.png")));
+        assert!(!is_current(&p, &cfg("float"), &json!("w.png")) && !is_current(&p, &cfg("hug"), &json!("mine.png")));
+    }
+
+    #[test]
+    fn a_saved_look_puts_its_cards_back_where_they_were() {
+        let at = json!({ "clock": { "x": -1500, "y": 77 }, "notes": { "x": 40, "y": 903 } });
+        for (left, top, width) in [(0, 0, 1920), (-2560, 30, 2560), (0, 0, 1366)] {
+            assert_eq!(place_positions(&preset_positions(&at, left, top, width), left, top, width), at);
+        }
     }
 
     #[test]

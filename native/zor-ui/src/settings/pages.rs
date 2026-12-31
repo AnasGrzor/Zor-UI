@@ -555,6 +555,24 @@ impl Settings {
             self.pick(p, "island.rightClick", opts(&ISLAND_ACTIONS), "Right-click", "", "right_click", 190.0);
             self.pick(p, "island.scroll", opts(&[("volume", "Volume"), ("track", "Previous / next song"), ("none", "Nothing")]), "Scroll", "", "swipe_vertical", 190.0);
         });
+        // a switch, an id and a sign-in: nothing here changes a look, so there is no preview
+        p.h2("headset_mic", "Discord call", "");
+        p.card(|p| {
+            self.sw(p, "discordCall.enabled", "Show my Discord call", "Who is in the call and who is speaking, with mute, deafen and leave. In the island panel, on Now", "headset_mic");
+            if !self.gb(p.cx, "discordCall.enabled") { return; }
+            use crate::discord_call as call;
+            self.text_ph(p, "discordCall.appId", "Application ID", "From General Information at discord.com/developers/applications", "tag", "17 to 20 digits");
+            let (status, on) = (call::status(), call::signed_in());
+            let (icon, label, arg) = if on { ("logout", "Sign out", "out") } else { ("login", "Connect", "in") };
+            let w = chip_w(p.c, label, true) + 12.0;
+            if let Some(r) = p.row_sub(44.0, "info", &status, w) {
+                p.left(r, "info", "Discord", &status, w);
+                p.chip_right(r, Some(icon), label, Act::Do("discord-call", arg.into()));
+            }
+            if !on {
+                p.note(&format!("In your application on the Discord developer site: 1. OAuth2: add {} under Redirects and turn on Public Client. 2. App Testers: add your own account and accept the invite. Then press Connect here and Authorize in Discord.", call::REDIRECT), 12.0);
+            }
+        });
         p.h2("expand_content", "Panel", "");
         p.card(|p| {
             self.slider(p, "island.panelRadius", "Panel corner radius", px(2.0, 32.0, 1.0), "rounded_corner");
@@ -569,8 +587,9 @@ impl Settings {
             }
             self.sw(p, "island.panel.media", "Now playing", "Cover, progress and controls", "music_note");
             self.sw(p, "island.panel.lyrics", "Lyrics", "Under the song, when lyrics are on (Now playing, above)", "lyrics");
-            self.sw(p, "island.panel.recording", "Screen recording", "Time and a stop button", "screen_record");
+            self.sw(p, "island.panel.recording", "Screen recording", "A button that starts and stops it, and the time", "screen_record");
             self.sw(p, "island.panel.timer", "Timer and stopwatch", "Pause, resume and reset", "timer");
+            self.sw(p, "island.panel.todo", "To-do list", "The same tasks as the right sidebar", "checklist");
             self.sw(p, "island.panel.clock", "Clock and weather", "When nothing else is going on", "schedule");
             self.sw(p, "island.panel.agents", "AI agents", "What each needs, and its usage limits", "smart_toy");
             self.sw(p, "island.panel.notifications", "Notifications", "The latest ones, with Clear all", "notifications");

@@ -5,7 +5,7 @@ mod converter;
 pub(crate) mod daily;
 pub(crate) mod mac;
 mod np;
-mod small;
+pub(crate) mod small;
 
 use crate::{
     app::{Action, App, Ctx},

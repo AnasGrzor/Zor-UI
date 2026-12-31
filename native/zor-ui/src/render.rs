@@ -139,6 +139,9 @@ pub fn run(args: &[String]) {
     if part == "coastal" && std::env::var_os("ZORUI_RENDER_COASTAL_LAYER").is_some() {
         crate::desk::coastal::probe_layer(&g, &cx);
     }
+    // a stand-in for Discord's pipe (discord_call.rs): the picture then shows its call
+    #[cfg(debug_assertions)]
+    if std::env::var_os("ZORUI_DISCORD_PIPE").is_some() { crate::discord_call::sync(&cx.cfg); std::thread::sleep(std::time::Duration::from_millis(1500)); }
     // Preview the drag target without moving the user's pointer or starting a transfer.
     if std::env::var_os("ZORUI_RENDER_DROP").is_some() { crate::localsend::set_drag_hover(true); }
     // settings pages that load from the network draw spinners without sample data

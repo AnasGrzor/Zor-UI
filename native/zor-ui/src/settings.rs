@@ -1266,6 +1266,7 @@ impl Settings {
                 // a cleared Discord token stops the bot
                 crate::messaging::sync();
             }),
+            "discord-call" => crate::discord_call::act(if arg == "out" { crate::discord_call::Act::SignOut } else { crate::discord_call::Act::Connect }),
             // a new pairing code for the Discord bot; the card shows it until it is used or runs out
             "discord-pair" => { crate::messaging::pairing::new_code(std::time::Instant::now()); }
             // the account stops reaching the buddy from its next message

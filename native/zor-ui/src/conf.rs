@@ -37,6 +37,7 @@ fn defaults() -> Value {
             "clipboardPeek": true,
             "panel": { "media": true, "lyrics": true, "recording": true, "timer": true, "todo": true, "clock": true, "agents": true, "notifications": true, "notifCount": 3, "clipboard": true, "clipCount": 3 }
         },
+        "discordCall": { "enabled": false, "appId": "" },
         "desktop": { "widgets": ["clock", "weather", "week", "greet", "media"], "clock": "cookie", "dailyClock": "badge", "coastalClock": "raised", "clockVertical": false, "snap": true, "snapLines": true,
             "coastalOptions": {
                 "wallpaperStyle": "", "clockLayout": "", "widgetStyle": "", "barStyle": "", "dockStyle": "",

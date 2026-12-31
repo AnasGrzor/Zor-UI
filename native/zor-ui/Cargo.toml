@@ -23,7 +23,7 @@ material-colors = { version = "0.5", default-features = false, features = ["quan
 systray-util = "0.2"
 # sends the `tracing` events of libraries (systray-util logs why an icon was skipped) to zorui.log
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
-tokio = { version = "1", default-features = false, features = ["rt", "macros", "sync"] }
+tokio = { version = "1", default-features = false, features = ["rt", "macros", "sync", "net", "io-util", "time"] }
 windows-core = "0.58"
 tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
 # writes the creator's picture (tiny-skia's own encoder wants png 0.17); already in the tree through systray-util -> image

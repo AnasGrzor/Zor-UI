@@ -555,6 +555,24 @@ impl Settings {
             self.pick(p, "island.rightClick", opts(&ISLAND_ACTIONS), "Right-click", "", "right_click", 190.0);
             self.pick(p, "island.scroll", opts(&[("volume", "Volume"), ("track", "Previous / next song"), ("none", "Nothing")]), "Scroll", "", "swipe_vertical", 190.0);
         });
+        // a switch, an id and a sign-in: nothing here changes a look, so there is no preview
+        p.h2("headset_mic", "Discord call", "");
+        p.card(|p| {
+            self.sw(p, "discordCall.enabled", "Show my Discord call", "Who is in the call and who is speaking, with mute, deafen and leave. In the island panel, on Now", "headset_mic");
+            if !self.gb(p.cx, "discordCall.enabled") { return; }
+            use crate::discord_call as call;
+            self.text_ph(p, "discordCall.appId", "Application ID", "From General Information at discord.com/developers/applications", "tag", "17 to 20 digits");
+            let (status, on) = (call::status(), call::signed_in());
+            let (icon, label, arg) = if on { ("logout", "Sign out", "out") } else { ("login", "Connect", "in") };
+            let w = chip_w(p.c, label, true) + 12.0;
+            if let Some(r) = p.row_sub(44.0, "info", &status, w) {
+                p.left(r, "info", "Discord", &status, w);
+                p.chip_right(r, Some(icon), label, Act::Do("discord-call", arg.into()));
+            }
+            if !on {
+                p.note(&format!("In your application on the Discord developer site: 1. OAuth2: add {} under Redirects and turn on Public Client. 2. App Testers: add your own account and accept the invite. Then press Connect here and Authorize in Discord.", call::REDIRECT), 12.0);
+            }
+        });
         p.h2("expand_content", "Panel", "");
         p.card(|p| {
             self.slider(p, "island.panelRadius", "Panel corner radius", px(2.0, 32.0, 1.0), "rounded_corner");

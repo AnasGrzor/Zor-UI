@@ -319,6 +319,7 @@ impl App {
         crate::agent::jobs::start();
         // the chat bots (Discord, when built with the feature and enabled in Settings), on their own threads
         crate::messaging::sync();
+        crate::discord_call::sync(&app.cx.cfg);
         dock::sync(&mut app);
         frame::sync(&mut app);
         guides::sync(&mut app);
@@ -454,6 +455,7 @@ impl App {
                 self.cx.cfg = cfg;
                 // a switch in Settings turns a chat bot on or off here, without a restart
                 crate::messaging::sync();
+                crate::discord_call::sync(&self.cx.cfg);
                 self.g.set_font(self.cx.cfg.str("font.family"), self.cx.cfg.get("font.size").as_f64().unwrap_or(1.0) as f32,
                     self.cx.cfg.get("font.weight").as_i64().unwrap_or(0) as i32);
                 let m = self.cx.cfg.get("workspacesMain").as_u64().unwrap_or(5) as u32;

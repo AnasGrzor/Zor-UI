@@ -208,7 +208,7 @@ pub(crate) fn secret_get(name: &str) -> String {
     }
 }
 
-fn secret_set(name: &str, value: &str) -> Value {
+pub(crate) fn secret_set(name: &str, value: &str) -> Value {
     let path = root().join("secrets.json");
     let mut data = load_json(&path, json!({}));
     if !data.is_object() { data = json!({}); }

@@ -16,13 +16,15 @@ mod translate;
 use crate::{
     app::{Action, Ctx},
     conf::Config,
-    gfx::{alpha, Canvas, Gfx, R},
-    proc, ui,
+    gfx::{alpha, Canvas, Gfx, Pixmap, R},
+    macos, proc, ui,
     win::{Input, View},
 };
 use serde_json::{json, Value};
 
 const TABS: [(&str, &str, &str); 5] = [("home", "home", "Home"), ("ai", "neurology", "AI"), ("translate", "translate", "Translate"), ("anime", "photo_library", "Anime"), ("football", "sports_soccer", "Football")];
+/// Space around the panel in the desktop look.
+const EDGE: f32 = 6.0;
 const TAB0: u32 = 1; // hit ids 1..=5
 const PIN: u32 = 10;
 const PAGE_UP: u32 = 0x21;
@@ -45,6 +47,9 @@ trait Tab {
 
 pub struct SidebarLeft {
     area: (f32, f32),
+    /// The macOS look (the coastal menu bar is on): glass, the system font and the system colors.
+    mac: bool,
+    glass: macos::Glass,
     tab: usize,
     started: bool,
     pinned: bool,
@@ -67,9 +72,24 @@ impl SidebarLeft {
     /// `area`: the CSS-px size the popup placement gives the view (popup::area).
     pub fn new(area: (f32, f32)) -> SidebarLeft {
         SidebarLeft {
-            area, tab: 0, started: false, pinned: false, hover: 0,
+            area, mac: false, glass: Default::default(), tab: 0, started: false, pinned: false, hover: 0,
             home: Default::default(), ai: ai::Ai::new(), tr: translate::Translate::new(), an: anime::Anime::new(), fb: football::Football::new(),
         }
+    }
+
+    /// Draws in the macOS look. The window grows by the room the glass needs for its shadow, so the content keeps its width.
+    pub fn with_mac(mut self, on: bool) -> Self {
+        self.mac = on;
+        if on { self.area.0 += macos::SHADOW + macos::EDGE_GAP - 2.0 * EDGE; }
+        crate::log::line(&format!("sidebar left: panel in the {} look", if on { "macOS" } else { "desktop" }));
+        self
+    }
+
+    /// The panel inside the window.
+    fn panel(&self) -> R {
+        let (w, h) = self.area;
+        if self.mac { R::new(macos::EDGE_GAP, macos::EDGE_GAP, w - macos::SHADOW - macos::EDGE_GAP, h - 2.0 * macos::EDGE_GAP) }
+        else { R::new(EDGE, EDGE, w - 2.0 * EDGE, h - 2.0 * EDGE) }
     }
 
     fn cur(&mut self) -> &mut dyn Tab {
@@ -101,24 +121,14 @@ impl View for SidebarLeft {
     fn context(&mut self, id: u32, cx: &Ctx) -> Vec<crate::menu::Item> { self.cur().context(id, cx) }
     fn captures_esc(&self) -> bool { self.cur_ref().captures_esc() }
 
+    fn wants_behind(&self) -> bool { self.mac }
+    fn behind(&mut self, screen: Option<Pixmap>) { if let Some(p) = screen { self.glass.set(p); } }
+
     fn paint(&mut self, c: &mut Canvas, cx: &Ctx) {
-        if !self.started {
-            self.started = true;
-            let name = std::env::var("ZORUI_RENDER_TAB").ok().or_else(|| cx.state.v["leftTab"].as_str().map(String::from)).unwrap_or_default();
-            self.tab = TABS.iter().position(|t| t.0 == name).unwrap_or(0);
-            self.cur().show(cx);
-        }
-        let panel = R::new(6.0, 6.0, c.w - 12.0, c.h - 12.0);
-        ui::panel(c, cx, panel, 30.0);
-        let (x, y, w) = (panel.x + 12.0, panel.y + 12.0, panel.w - 24.0);
-        // the tab row: only the open tab shows its label
-        let items: Vec<(&str, &str)> = TABS.iter().enumerate().map(|(i, t)| (t.1, if i == self.tab { t.2 } else { "" })).collect();
-        ui::tabs(c, cx, R::new(x, y, w - 42.0, 46.0), TAB0, &items, self.tab);
-        let pin = R::new(x + w - 36.0, y + 5.0, 36.0, 36.0);
-        let kind = if self.pinned { ui::IconKind::Tonal } else { ui::IconKind::Plain };
-        ui::icon_btn(c, cx, pin, PIN, "keep", kind, 24.0, self.pinned);
-        let body = R::new(x, y + 56.0, w, panel.y + panel.h - 12.0 - (y + 56.0));
-        self.cur().paint(c, cx, body);
+        if !self.mac { return self.paint_panel(c, cx); }
+        let was = crate::conf::set_preview(Some(macos::palette(macos::look(cx))));
+        macos::with_font(c, |c| self.paint_panel(c, cx));
+        crate::conf::set_preview(was);
     }
 
     fn input(&mut self, ev: Input, cx: &mut Ctx) {
@@ -138,6 +148,28 @@ impl View for SidebarLeft {
         }
         let hover = self.hover;
         self.cur().input(&ev, cx, hover);
+    }
+}
+
+impl SidebarLeft {
+    fn paint_panel(&mut self, c: &mut Canvas, cx: &Ctx) {
+        if !self.started {
+            self.started = true;
+            let name = std::env::var("ZORUI_RENDER_TAB").ok().or_else(|| cx.state.v["leftTab"].as_str().map(String::from)).unwrap_or_default();
+            self.tab = TABS.iter().position(|t| t.0 == name).unwrap_or(0);
+            self.cur().show(cx);
+        }
+        let panel = self.panel();
+        if self.mac { self.glass.paint(c, macos::look(cx), &[(panel, macos::SIDEBAR_RADIUS)]); } else { ui::panel(c, cx, panel, 30.0); }
+        let (x, y, w) = (panel.x + 12.0, panel.y + 12.0, panel.w - 24.0);
+        // the tab row: only the open tab shows its label
+        let items: Vec<(&str, &str)> = TABS.iter().enumerate().map(|(i, t)| (t.1, if i == self.tab { t.2 } else { "" })).collect();
+        ui::tabs(c, cx, R::new(x, y, w - 42.0, 46.0), TAB0, &items, self.tab, self.mac.then(|| macos::segment(macos::look(cx))));
+        let pin = R::new(x + w - 36.0, y + 5.0, 36.0, 36.0);
+        let kind = if self.pinned { ui::IconKind::Tonal } else { ui::IconKind::Plain };
+        ui::icon_btn(c, cx, pin, PIN, "keep", kind, 24.0, self.pinned);
+        let body = R::new(x, y + 56.0, w, panel.y + panel.h - 12.0 - (y + 56.0));
+        self.cur().paint(c, cx, body);
     }
 }
 
@@ -177,6 +209,45 @@ fn err_box(c: &mut Canvas, cx: &Ctx, r: R, msg: &str) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_macos_look_keeps_every_tab_in_the_glass() {
+        unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED); }
+        let g = Gfx::new(&crate::conf::pack_dir().join(r"assets\fonts"), &std::env::temp_dir()).unwrap();
+        let mut cx = Ctx::new(false);
+        cx.cfg = Config::parse(r#"{"desktop":{"coastal":true}}"#);
+        assert!(!SidebarLeft::new((480.0, 900.0)).wants_behind());
+        let mut s = SidebarLeft::new((480.0, 900.0)).with_mac(true);
+        s.started = true; // no loads: the tabs draw what they have
+        let (w, h) = s.size(&g, &cx, 1.0);
+        let p = s.panel();
+        assert_eq!((p.x, p.w), (macos::EDGE_GAP, 468.0), "at the screen's edge and as wide as the desktop look");
+        let mut screen = Pixmap::new(w as u32, h as u32).unwrap();
+        screen.fill(tiny_skia::Color::from_rgba8(200, 60, 20, 255));
+        s.behind(Some(screen));
+        let mut px = vec![0u8; (w as u32 * h as u32 * 4) as usize];
+        for tab in 0..TABS.len() {
+            s.tab = tab;
+            let mut c = Canvas::new(&g, &mut px, w as u32, h as u32, 1.0, 0).unwrap();
+            s.paint(&mut c, &cx);
+            for (id, x) in [(TAB0, p.x), (PIN, p.x + p.w)] { assert!(c.hits.iter().any(|h| h.1 == id && (h.0.x - x).abs() < 60.0), "tab {tab}: {id} is in the panel's top row"); }
+            assert!(c.hits.iter().all(|h| h.0.x >= p.x), "tab {tab}");
+        }
+        let i = ((h as u32 / 2 * w as u32 + p.x as u32 + 5) * 4) as usize;
+        assert!(px[i] != px[i + 2], "the glass shows the colour behind it: {:?}", &px[i..i + 4]);
+        assert_eq!(cx.theme.c("primary"), crate::conf::Theme::parse("").c("primary"), "the system palette ends with the paint");
+    }
+
+    #[test]
+    fn a_rings_track_differs_from_its_value_in_the_macos_palette() {
+        let cx = Ctx::new(false);
+        for look in [macos::LIGHT, macos::DARK] {
+            let was = crate::conf::set_preview(Some(macos::palette(look)));
+            assert_ne!(ui::tonal(&cx).0, cx.theme.c("primary"));
+            crate::conf::set_preview(was);
+        }
+        assert_eq!(ui::tonal(&cx).0, cx.theme.c("secondaryContainer"), "the desktop look keeps its own");
+    }
 
     #[test]
     fn tab_cycling() {

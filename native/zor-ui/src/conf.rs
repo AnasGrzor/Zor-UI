@@ -111,7 +111,7 @@ impl Config {
 }
 
 /// base.css :root fallback palette, used until theme.json is readable.
-const FALLBACK: &[(&str, Color)] = &[
+pub(crate) const FALLBACK: &[(&str, Color)] = &[
     ("background", 0xFF161217), ("onBackground", 0xFFEAE0E7), ("surface", 0xFF161217),
     ("surfaceContainerLowest", 0xFF110D12), ("surfaceContainerLow", 0xFF1F1A1F), ("surfaceContainer", 0xFF231E23),
     ("surfaceContainerHigh", 0xFF2D282E), ("surfaceContainerHighest", 0xFF383339), ("onSurface", 0xFFEAE0E7),

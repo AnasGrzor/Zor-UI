@@ -153,7 +153,9 @@ impl Tab for Translate {
 
         // pickers
         self.picker(c, cx, srcr, SRC, &self.src, self.menu == Some(0));
-        ui::icon_btn(c, cx, R::new(r.x + pw + 6.0, r.y + 3.0, 36.0, 36.0), SWAP, "swap_horiz", IconKind::Tonal, 24.0, false);
+        let swap = R::new(r.x + pw + 6.0, r.y + 3.0, 36.0, 36.0);
+        c.circle(swap.x + 18.0, swap.y + 18.0, 18.0, ui::tonal(cx).0);
+        ui::icon_btn(c, cx, swap, SWAP, "swap_horiz", IconKind::Plain, 24.0, false);
         self.picker(c, cx, tgtr, TGT, &self.tgt, self.menu == Some(1));
 
         // open picker list, on top
@@ -163,6 +165,7 @@ impl Tab for Translate {
             let content = rows.len() as f32 * ROW;
             let mr = R::new(anchor.x, anchor.y + 46.0, anchor.w, (content + 12.0).min(r.h - 56.0).min(9.0 * ROW + 12.0));
             c.shadow(4.0, 16.0, 0.35, |c, col| if let Some(col) = col { c.rect(mr, 17.0, col) });
+            c.rect(mr, 17.0, t.c("background")); // the macOS look's menu colour is see-through, so something solid goes under it
             c.rect(mr, 17.0, t.c("surfaceContainerHigh"));
             let inner = R::new(mr.x + 6.0, mr.y + 6.0, mr.w - 12.0, mr.h - 12.0);
             c.hit(mr, 399);

@@ -34,6 +34,7 @@ pub fn dots(c: &mut Canvas, cx: &Ctx, x: f32, y: f32) {
 /// `.field`: bordered input surface.
 pub fn field(c: &mut Canvas, cx: &Ctx, r: R, focus: bool) {
     let edge = if focus { cx.theme.c("primary") } else { cx.theme.c("outlineVariant") };
-    c.rect(r, 17.0, edge);
-    c.rect(R::new(r.x + 1.0, r.y + 1.0, r.w - 2.0, r.h - 2.0), 16.0, cx.theme.c("surfaceContainer"));
+    // a fill and an outline, not two stacked fills: the macOS look's colours are see-through
+    c.rect(r, 17.0, cx.theme.c("surfaceContainer"));
+    c.outline(r, 17.0, 1.0, edge);
 }

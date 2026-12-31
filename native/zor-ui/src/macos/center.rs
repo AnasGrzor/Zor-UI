@@ -39,6 +39,9 @@ fn rows(all: &[Notif], open: &[String]) -> Vec<Row> {
     }).collect()
 }
 
+/// App icons by app name and pixel size; None when the app has none.
+pub type Icons = HashMap<(String, u32), Option<Pixmap>>;
+
 pub struct Center {
     area: (f32, f32),
     sh: Sh,
@@ -47,7 +50,7 @@ pub struct Center {
     /// The first card shown (the wheel moves it).
     first: usize,
     shown: Vec<Row>,
-    icons: HashMap<(String, u32), Option<Pixmap>>,
+    icons: Icons,
     glass: Glass,
     _lit: Lit,
 }
@@ -58,25 +61,25 @@ fn sample() -> Vec<Notif> {
     vec![n("1", "Discord", "Design team", "The new build is ready to try whenever you are.", 2.0), n("2", "Discord", "Design team", "Uploading now", 6.0), n("3", "Calendar", "Standup", "Starts in 10 minutes", 11.0)]
 }
 
+/// The icon of the app that sent a notification, or its first letter on grey.
+pub fn icon(c: &mut Canvas, icons: &mut Icons, app: &str, r: R) {
+    let px = (r.w * c.scale).round() as u32;
+    let g = c.g;
+    match icons.entry((app.to_string(), px)).or_insert_with(|| crate::dock::app_icon(g, app, px)) {
+        Some(p) => c.image(p, r, 1.0),
+        None => {
+            c.gradient_rect(r, r.w * 0.24, 0xFFA1A1A9, 0xFF6C6C74, false);
+            let f = font(c.g, r.w * 0.5, 600);
+            c.text(&app.chars().next().unwrap_or('?').to_uppercase().to_string(), r, f, 0xFFFFFFFF, Align::Center);
+        }
+    }
+}
+
 impl Center {
     pub fn new(area: (f32, f32)) -> Center {
         let c = Center { area, sh: Default::default(), alive: None, open: vec![], first: 0, shown: vec![], icons: HashMap::new(), glass: Glass::default(), _lit: Lit::new(menubar::CLOCK) };
         if std::env::var_os("ZORUI_SAMPLE").is_some() { let mut s = lock(&c.sh); s.notifs = sample(); s.loaded = true; }
         c
-    }
-
-    fn icon(&mut self, c: &mut Canvas, app: &str, r: R) {
-        let px = (r.w * c.scale).round() as u32;
-        let g = c.g;
-        let img = self.icons.entry((app.to_string(), px)).or_insert_with(|| crate::dock::app_icon(g, app, px)).clone();
-        match img {
-            Some(p) => c.image(&p, r, 1.0),
-            None => {
-                c.gradient_rect(r, r.w * 0.24, 0xFFA1A1A9, 0xFF6C6C74, false);
-                let f = font(c.g, r.w * 0.5, 600);
-                c.text(&app.chars().next().unwrap_or('?').to_uppercase().to_string(), r, f, 0xFFFFFFFF, Align::Center);
-            }
-        }
     }
 
     fn dismiss(&mut self, row: usize, cx: &Ctx) {
@@ -147,7 +150,7 @@ impl View for Center {
             for (i, r) in cards.iter().enumerate().take(self.shown.len()) {
                 let over = c.hit(*r, CARD + i as u32) || c.hover == DISMISS + i as u32;
                 let (n, more) = (self.shown[i].n.clone(), self.shown[i].more);
-                self.icon(c, &n.app, R::new(r.x + PAD, r.y + (r.h - ICON) / 2.0, ICON, ICON));
+                icon(c, &mut self.icons, &n.app, R::new(r.x + PAD, r.y + (r.h - ICON) / 2.0, ICON, ICON));
                 let tx = r.x + PAD + ICON + 10.0;
                 let tw = r.x + r.w - PAD - tx;
                 let (title, body, small) = (font(c.g, 13.0, 600), font(c.g, 12.0, 400), font(c.g, 11.0, 400));

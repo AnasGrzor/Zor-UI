@@ -4,7 +4,7 @@ use super::{data::*, SidebarRight, ID_TAB};
 use crate::{
     app::Ctx,
     gfx::{alpha, ico, txt, Align, Canvas, Font, Gfx, R},
-    hub, menu::Item, proc, ui,
+    hub, macos, menu::Item, proc, ui,
     win::{Input, Phase},
 };
 use serde_json::{json, Value};
@@ -74,8 +74,9 @@ impl PomoEdit {
             let field = R::new(r.x + r.w - field_w, y, field_w, POMO_ROW_H);
             let focused = self.focus == i;
             c.text(label, R::new(r.x, y, r.w - field_w - POMO_ROW_GAP, POMO_ROW_H), font, t.c("onSurface"), Align::Left);
-            c.rect(field, 12.0, t.c(if focused { "primary" } else { "outlineVariant" }));
-            c.rect(R::new(field.x + 1.0, y + 1.0, field.w - 2.0, field.h - 2.0), 11.0, t.c("surfaceContainer"));
+            // a fill and an outline, not two stacked fills: the macOS look's colours are see-through
+            c.rect(field, 12.0, t.c("surfaceContainer"));
+            c.outline(field, 12.0, 1.0, t.c(if focused { "primary" } else { "outlineVariant" }));
             c.hit(field, ID_POMO_FIELD + i as u32);
             self.fields[i].draw(c, cx, R::new(field.x + 12.0, y, field.w - 24.0, field.h), font, "", focused);
         }
@@ -114,9 +115,9 @@ fn lines_h(g: &Gfx, s: &str, f: Font, w: f32, line: f32, max: usize) -> f32 {
 }
 
 /// A filled round-rect button with an icon (the timer's 56 px play button).
-fn big_btn(c: &mut Canvas, cx: &Ctx, r: R, id: u32, icon: &str) {
-    c.rect(r, 23.0, cx.theme.c("primary"));
-    if c.hit(r, id) { c.rect(r, 23.0, alpha(cx.theme.c("onPrimary"), 0.08)); }
+fn big_btn(c: &mut Canvas, cx: &Ctx, r: R, radius: f32, id: u32, icon: &str) {
+    c.rect(r, radius, cx.theme.c("primary"));
+    if c.hit(r, id) { c.rect(r, radius, alpha(cx.theme.c("onPrimary"), 0.08)); }
     c.icon(icon, r, ico(28.0, true), cx.theme.c("onPrimary"));
 }
 
@@ -322,13 +323,15 @@ impl SidebarRight {
         });
         let free = (avail - content.iter().sum::<f32>()) / 4.0;
         let mut x = r.x + 8.0;
+        // one segmented control; the chosen segment stands out of its track
+        if self.mac { c.rect(R::new(r.x + 6.0, r.y + 6.0, r.w - 12.0, 40.0), 20.0, t.c("surfaceContainer")); }
         for (i, (icon, label)) in tabs.iter().enumerate() {
             let w = content[i] + free;
             let b = R::new(x, r.y + 8.0, w.max(0.0), 36.0);
             x += b.w + 4.0;
             let on = i == self.tab;
-            let fg = if on { t.c("onSecondaryContainer") } else { t.c("onSurfaceVariant") };
-            if on { c.rect(b, 18.0, t.c("secondaryContainer")); }
+            let fg = t.c(if !on { "onSurfaceVariant" } else if self.mac { "onSurface" } else { "onSecondaryContainer" });
+            if on { c.rect(b, 18.0, if !self.mac { t.c("secondaryContainer") } else { macos::segment(macos::look(cx)) }); }
             c.hit(b, ID_TAB + i as u32);
             let mut tx = b.x + (b.w - content[i]) / 2.0;
             if show_icons {
@@ -402,9 +405,11 @@ impl SidebarRight {
                 if gy + gh < list.y || gy > list.y + list.h { continue; }
                 let card = R::new(list.x, gy, card_w, *gh);
                 c.rect(card, 17.0, t.c("surfaceContainer"));
-                let letter = g.app.chars().next().map(|ch| ch.to_string()).unwrap_or_default();
-                c.circle(card.x + 21.0, gy + 20.0, 11.0, t.c("secondaryContainer"));
-                c.text(&letter, R::new(card.x + 10.0, gy + 9.0, 22.0, 22.0), txt(11.0, 600), t.c("onSecondaryContainer"), Align::Center);
+                if self.mac { macos::center::icon(c, &mut self.icons, &g.app, R::new(card.x + 10.0, gy + 9.0, 22.0, 22.0)); } else {
+                    let letter = g.app.chars().next().map(|ch| ch.to_string()).unwrap_or_default();
+                    c.circle(card.x + 21.0, gy + 20.0, 11.0, t.c("secondaryContainer"));
+                    c.text(&letter, R::new(card.x + 10.0, gy + 9.0, 22.0, 22.0), txt(11.0, 600), t.c("onSecondaryContainer"), Align::Center);
+                }
                 c.text(&g.app, R::new(card.x + 38.0, gy + 8.0, card.w - 38.0 - 40.0, 24.0), txt(12.0, 400), t.c("onSurfaceVariant"), Align::Left);
                 let (top, bot) = (card.y.max(list.y), (card.y + card.h).min(list.y + list.h));
                 c.hit(R::new(card.x, top, card.w, bot - top), ID_GROUP + gi as u32);
@@ -443,8 +448,10 @@ impl SidebarRight {
         let w = pr.w - ui::bar_room(content, pr.h);
         sc.region(c, cx, pr, content, |c, top| {
             let cr = R::new(pr.x, top + 2.0, 28.0 + c.g.measure(&month, txt(13.0, 500)).0.ceil(), 32.0);
-            c.rect(cr, 16.0, t.c("secondaryContainer"));
-            c.text(&month, R::new(cr.x + 14.0, cr.y, cr.w - 28.0, 32.0), txt(13.0, 500), t.c("onSecondaryContainer"), Align::Left);
+            if self.mac { c.text(&month, R::new(cr.x + crate::tokens::SP_S, cr.y, w - 88.0, 32.0), txt(15.0, 600), t.c("onSurface"), Align::Left); } else {
+                c.rect(cr, 16.0, t.c("secondaryContainer"));
+                c.text(&month, R::new(cr.x + 14.0, cr.y, cr.w - 28.0, 32.0), txt(13.0, 500), t.c("onSecondaryContainer"), Align::Left);
+            }
             ui::icon_btn(c, cx, R::new(pr.x + w - 72.0, top, 36.0, 36.0), ID_CAL, "chevron_left", ui::IconKind::Plain, 20.0, false);
             ui::icon_btn(c, cx, R::new(pr.x + w - 36.0, top, 36.0, 36.0), ID_CAL + 1, "chevron_right", ui::IconKind::Plain, 20.0, false);
             let colw = (w - 12.0) / 7.0;
@@ -456,7 +463,7 @@ impl SidebarRight {
                 let (col, row) = ((i % 7) as f32, (i / 7) as f32);
                 let (x, y) = (pr.x + col * (colw + 2.0), gy + 28.4 + row * 36.0);
                 let r = R::new(x + (colw - 34.0) / 2.0, y, 34.0, 34.0);
-                if cell.today { c.circle(r.x + 17.0, r.y + 17.0, 17.0, t.c("primary")); }
+                if cell.today { c.circle(r.x + 17.0, r.y + 17.0, 17.0, t.c(if self.mac { "error" } else { "primary" })); } // Calendar marks today in red
                 let (col, wt) = if cell.today { (t.c("onPrimary"), 600) } else if cell.out { (alpha(t.c("outline"), 0.6), 400) } else { (t.c("onSurface"), 400) };
                 c.text(&cell.d.to_string(), r, txt(13.0, wt), col, Align::Center);
             }
@@ -471,7 +478,12 @@ impl SidebarRight {
         let st = hub::timer();
         let now = hub::now_ms();
         let mid = pr.x + pr.w / 2.0;
-        let sw = self.sw_mode;
+        let (sw, mac) = (self.sw_mode, self.mac);
+        // grey beside the blue play button in the macOS look, not three blue ones
+        let side = |c: &mut Canvas, r: R, id: u32, icon: &str| {
+            if mac { c.rect(r, r.h / 2.0, t.c("surfaceContainerHighest")); }
+            ui::icon_btn(c, cx, r, id, icon, if mac { ui::IconKind::Plain } else { ui::IconKind::Tonal }, 20.0, false);
+        };
         let modes = |c: &mut Canvas, y: f32| {
             let (a, b) = (chip_w(c.g, "Pomodoro") - 24.0, chip_w(c.g, "Stopwatch") - 24.0);
             let x = mid - (a + b + POMO_ROW_GAP) / 2.0;
@@ -480,11 +492,11 @@ impl SidebarRight {
         };
         let ctl = |c: &mut Canvas, y: f32, run: bool, lap: bool| {
             let x = mid - 72.0;
-            ui::icon_btn(c, cx, R::new(x, y + 10.0, 36.0, 36.0), ID_T, "replay", ui::IconKind::Tonal, 20.0, false);
-            big_btn(c, cx, R::new(x + 44.0, y, 56.0, 56.0), ID_T + 1, if run { "pause" } else { "play_arrow" });
+            side(c, R::new(x, y + 10.0, 36.0, 36.0), ID_T, "replay");
+            big_btn(c, cx, R::new(x + 44.0, y, 56.0, 56.0), if mac { 28.0 } else { 23.0 }, ID_T + 1, if run { "pause" } else { "play_arrow" });
             let r = R::new(x + 108.0, y + 10.0, 36.0, 36.0);
-            if sw && !lap { c.rect(r, 18.0, alpha(t.c("secondaryContainer"), 0.4)); c.icon("flag", r, ico(20.0, false), alpha(t.c("onSecondaryContainer"), 0.4)); }
-            else { ui::icon_btn(c, cx, r, ID_T + 2, if sw { "flag" } else { "skip_next" }, ui::IconKind::Tonal, 20.0, false); }
+            if sw && !lap { c.rect(r, 18.0, if mac { t.c("surfaceContainer") } else { alpha(t.c("secondaryContainer"), 0.4) }); c.icon("flag", r, ico(20.0, false), alpha(t.c("onSecondaryContainer"), 0.4)); }
+            else { side(c, r, ID_T + 2, if sw { "flag" } else { "skip_next" }); }
         };
         if !sw {
             modes(c, pr.y + 6.0);

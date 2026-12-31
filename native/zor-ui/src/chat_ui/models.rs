@@ -63,13 +63,12 @@ impl ModelMenu {
 
     /// The chip at (x, y), at most `max_w` wide, showing `name`. Returns its rectangle.
     pub fn chip(c: &mut Canvas, cx: &Ctx, x: f32, y: f32, max_w: f32, name: &str) -> R {
-        let t = &cx.theme;
         let nw = c.g.measure(name, txt(13.0, 400)).0.ceil();
         let cw = (CHIP_X + 18.0 + 6.0 + nw + 6.0 + 18.0 + CHIP_X).min(max_w);
         let chip = R::new(x, y, cw, CHIP_H);
-        c.rect(chip, CHIP_H / 2.0, t.c("secondaryContainer"));
-        if c.hit(chip, CHIP) { c.rect(chip, CHIP_H / 2.0, alpha(t.c("onSecondaryContainer"), crate::tokens::HOVER_A)); }
-        let fg = t.c("onSecondaryContainer");
+        let (bg, fg) = ui::tonal(cx);
+        c.rect(chip, CHIP_H / 2.0, bg);
+        if c.hit(chip, CHIP) { c.rect(chip, CHIP_H / 2.0, alpha(fg, crate::tokens::HOVER_A)); }
         c.icon("neurology", R::new(chip.x + CHIP_X, chip.y, 18.0, CHIP_H), ico(18.0, false), fg);
         c.text(name, R::new(chip.x + CHIP_X + 24.0, chip.y, cw - 2.0 * (CHIP_X + 24.0), CHIP_H), txt(13.0, 400), fg, Align::Left);
         c.icon("expand_more", R::new(chip.x + cw - CHIP_X - 18.0, chip.y, 18.0, CHIP_H), ico(18.0, false), fg);
@@ -84,6 +83,7 @@ impl ModelMenu {
         let content: f32 = if groups.is_empty() { 40.0 } else { groups.iter().map(|g| HEAD_H + g.1.len() as f32 * ROW_H).sum() };
         let mr = R::new(at.x, at.y, at.w, (content + 2.0 * MENU_PAD).min(max_h));
         c.shadow(6.0, 24.0, 0.35, |c, col| if let Some(col) = col { c.rect(mr, MENU_R, col) });
+        c.rect(mr, MENU_R, t.c("background")); // the macOS look's menu colour is see-through, so something solid goes under it
         c.rect(mr, MENU_R, t.c("surfaceContainerHigh"));
         c.hit(mr, MENU);
         let inner = R::new(mr.x + MENU_PAD, mr.y + MENU_PAD, mr.w - 2.0 * MENU_PAD, mr.h - 2.0 * MENU_PAD);
@@ -108,8 +108,8 @@ impl ModelMenu {
                         let sel = m.id == cur;
                         if sel { c.rect(b, 17.0, t.c("secondaryContainer")); }
                         if c.hit(b, ROW0 + i as u32) && !sel { c.rect(b, 17.0, alpha(t.c("onSurface"), crate::tokens::HOVER_A)); }
-                        c.text(&m.name, R::new(b.x + 12.0, b.y + 6.0, b.w - 24.0, 18.0), txt(13.5, 400), t.c("onSurface"), Align::Left);
-                        c.text(&m.id, R::new(b.x + 12.0, b.y + 25.0, b.w - 24.0, 14.0), txt(11.0, 400), t.c("onSurfaceVariant"), Align::Left);
+                        c.text(&m.name, R::new(b.x + 12.0, b.y + 6.0, b.w - 24.0, 18.0), txt(13.5, 400), t.c(if sel { "onSecondaryContainer" } else { "onSurface" }), Align::Left);
+                        c.text(&m.id, R::new(b.x + 12.0, b.y + 25.0, b.w - 24.0, 14.0), txt(11.0, 400), if sel { alpha(t.c("onSecondaryContainer"), 0.75) } else { t.c("onSurfaceVariant") }, Align::Left);
                     }
                     y += ROW_H;
                 }

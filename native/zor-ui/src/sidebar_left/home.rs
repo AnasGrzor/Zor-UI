@@ -6,7 +6,7 @@ use crate::{
     app::Ctx,
     bar::pretty_app,
     gfx::{alpha, ico, txt, Align, Canvas, R},
-    lyrics::{self, Lyr, Lyrics, Track}, media::{self, Media},
+    lyrics::{self, Lyr, Lyrics, Track}, macos, media::{self, Media},
     ui,
     win::{Input, Phase},
 };
@@ -18,6 +18,8 @@ const NEXT: u32 = 103;
 const SEEK: u32 = 104;
 const CHIP0: u32 = 120;
 const RES_H: f32 = 100.0;
+/// Height of the seek track in the macOS look.
+const MAC_SEEK_H: f32 = 6.0;
 
 #[derive(Default)]
 pub struct Home {
@@ -184,8 +186,8 @@ impl Tab for Home {
         c.clip_round(art, 23.0, |c| match &img {
             Some(p) => c.image(p, art, 1.0),
             None => {
-                c.rect(art, 0.0, t.c("primaryContainer"));
-                c.icon("music_note", art, ico(72.0, true), alpha(t.c("onPrimaryContainer"), 0.6)); // shortcut: flat fill instead of the 135deg gradient
+                c.rect(art, 0.0, t.c(if macos::on(&cx.cfg) { "surfaceContainer" } else { "primaryContainer" }));
+                c.icon("music_note", art, ico(72.0, true), alpha(t.c(if macos::on(&cx.cfg) { "onSurface" } else { "onPrimaryContainer" }), 0.6)); // shortcut: flat fill instead of the 135deg gradient
             }
         });
         y += s + 12.0;
@@ -210,7 +212,13 @@ impl Tab for Home {
         if m.duration > 0.0 { c.text(&fmt_time(m.duration), R::new(x + w - lw, y, lw, 16.0), txt(12.0, 400), muted, Align::Right); }
         let bar = R::new(x + lw + 10.0, y - 3.0, w - 2.0 * lw - 20.0, 22.0);
         let p = if m.duration > 0.0 { (pos / m.duration).clamp(0.0, 1.0) as f32 } else { 0.0 };
-        ui::wave(c, bar, SEEK, p, m.playing, t.c("primary"));
+        let mac = macos::on(&cx.cfg);
+        let bar = if mac {
+            let track = R::new(bar.x, bar.y + (bar.h - MAC_SEEK_H) / 2.0, bar.w, MAC_SEEK_H);
+            macos::slider(c, track, p, macos::look(cx));
+            c.hit(bar, SEEK);
+            track
+        } else { ui::wave(c, bar, SEEK, p, m.playing, t.c("primary")); bar };
         self.bar = Some(bar);
         y += 16.0 + 12.0;
 
@@ -220,13 +228,18 @@ impl Tab for Home {
             let b = R::new(x, y, bw, 56.0);
             let (bg, fg) = if main { (t.c("primary"), t.c("onPrimary")) } else { (t.c("surfaceContainerHigh"), t.c("onSurface")) };
             let over = on && c.hit(b, id);
+            if mac {
+                // bare glyphs, as in Control Center
+                if over { c.rect(b, b.h / 2.0, t.c("surfaceContainer")); }
+                return c.icon(icon, b, ico(if main { 42.0 } else { 30.0 }, true), alpha(t.c("onSurface"), if on { 1.0 } else { 0.3 }));
+            }
             c.rect(b, if main { 30.0 } else { 23.0 }, if over && !main { t.c("surfaceContainerHighest") } else { bg });
             if over && main { c.rect(b, 30.0, alpha(t.c("onPrimary"), 0.08)); }
             c.icon(icon, b, ico(26.0, true), if on { fg } else { alpha(fg, 0.4) });
         };
-        btn(c, x, u, PREV, "skip_previous", true, false); // without the app's previous it restarts the track
+        btn(c, x, u, PREV, if mac { "fast_rewind" } else { "skip_previous" }, true, false); // without the app's previous it restarts the track
         btn(c, x + u + 8.0, u * 1.6, PLAY, if m.playing { "pause" } else { "play_arrow" }, true, true);
-        btn(c, x + u * 2.6 + 16.0, u, NEXT, "skip_next", m.can_next, false);
+        btn(c, x + u * 2.6 + 16.0, u, NEXT, if mac { "fast_forward" } else { "skip_next" }, m.can_next, false);
         y += 56.0 + 12.0;
 
         // session chips, centred per row

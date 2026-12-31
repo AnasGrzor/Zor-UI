@@ -87,12 +87,8 @@ impl ControlCenter {
         let v = self.drag.filter(|d| d.0 == id).map(|d| d.1).or(value.map(|v| v / 100.0)).unwrap_or(0.0).clamp(0.0, 1.0);
         c.icon(icons[0], R::new(r.x + PAD, t.y - 7.0, 20.0, 20.0), ico(15.0, true), look.dim);
         c.icon(icons[1], R::new(r.x + r.w - PAD - 20.0, t.y - 7.0, 20.0, 20.0), ico(17.0, true), look.dim);
-        c.rect(t, 3.0, look.line);
-        if value.is_none() && self.drag.is_none() { return; }
-        c.rect(R::new(t.x, t.y, (t.w * v).max(6.0), t.h), 3.0, look.accent);
-        let knob = R::new(t.x + v * (t.w - 22.0), t.y - 5.0, 22.0, 16.0);
-        c.rect(R::new(knob.x, knob.y + 1.0, knob.w, knob.h), 8.0, 0x33000000);
-        c.rect(knob, 8.0, 0xFFFFFFFF);
+        if value.is_none() && self.drag.is_none() { return c.rect(t, 3.0, look.line); }
+        super::slider(c, t, v, look);
         c.hit(R::new(t.x - 6.0, t.y - 12.0, t.w + 12.0, 30.0), id);
     }
 

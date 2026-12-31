@@ -46,6 +46,8 @@ macro_rules! b {
     };
 }
 
+const SPOTLIGHT: &str = "spotlight";
+
 /// Every key you can change in Settings. Mod+1…0 (workspaces) are fixed and added by `resolve`.
 pub const BINDS: &[Bind] = &[
     b!("sidebar-left", "Shell", "Left sidebar: home, AI, translator, anime, football", ["{m}+A"], Zor, "open sidebar-left"),
@@ -53,6 +55,7 @@ pub const BINDS: &[Bind] = &[
     b!("settings", "Shell", "Settings", ["{m}+I"], Zor, "open settings"),
     b!("keybinds", "Shell", "This keybinds list", ["{m}+/"], Zor, "open keybinds"),
     b!("overview", "Shell", "Overview", ["{o}"], Zor, "open overview"),
+    b!(SPOTLIGHT, "Shell", "Spotlight: apps, files, sums and the web (with the macOS menu bar)", ["Alt+Space"], Zor, "open spotlight"),
     b!("wallpaper", "Shell", "Pick a wallpaper and regenerate colors", ["{m}+Ctrl+T"], Script, "switchwall"),
     b!("darkmode", "Shell", "Dark / light", ["{m}+Ctrl+D"], Script, "switchwall -ToggleMode"),
     b!("restart", "Shell", "Restart the bar and reload GlazeWM", ["{m}+Ctrl+R"], Zor, "restart"),
@@ -140,7 +143,9 @@ pub fn resolve(cfg: &Config) -> Vec<(u32, u32, Do)> {
     let mut out: Vec<(u32, u32, Do)> = vec![];
     let mut add = |k: &str, d: Do| if let Some((mods, vk)) = parse(k) { if !out.iter().any(|o| o.0 == mods && o.1 == vk) { out.push((mods, vk, d)); } };
     let finder = crate::macos::finder::on(cfg);
-    for b in BINDS { for k in keys_of(cfg, b) { add(&k, if finder && b.id == "files" { Do::Zor("finder new".into()) } else { (b.act)() }); } }
+    // Spotlight is part of the macOS desktop; without it Alt+Space stays with Flow Launcher
+    let spotlight = crate::macos::on(cfg);
+    for b in BINDS.iter().filter(|b| spotlight || b.id != SPOTLIGHT) { for k in keys_of(cfg, b) { add(&k, if finder && b.id == "files" { Do::Zor("finder new".into()) } else { (b.act)() }); } }
     if finder { add("Win+E", Do::Zor("finder new".into())); }
     for n in 1..=10 {
         let key = n % 10;
@@ -526,6 +531,16 @@ mod tests {
         assert!(!resolve(&cfg("{}")).iter().any(|c| c.0 == TAP), "the Start menu stays without the macOS bar");
         assert!(!resolve(&cfg(r#"{"desktop":{"coastal":true,"coastalOptions":{"apps":false}}}"#)).iter().any(|c| c.0 == TAP));
     }
+
+    #[test]
+    fn alt_space_is_spotlight_on_the_macos_desktop_and_flow_launcher_elsewhere() {
+        let act = |json: &str, k: &str| { let k = parse(k).unwrap(); resolve(&cfg(json)).into_iter().find(|c| (c.0, c.1) == k).map(|c| c.2) };
+        let open = Some(Do::Zor("open spotlight".into()));
+        for m in ["alt", "lwin"] { assert_eq!(act(&format!(r#"{{"modKey":"{m}","desktop":{{"coastal":true}}}}"#), "Alt+Space"), open); }
+        assert_eq!(act("{}", "Alt+Space"), None);
+        let own = r#"{"desktop":{"coastal":true},"keybinds":{"spotlight":["Ctrl+Space"]}}"#;
+        assert_eq!((act(own, "Ctrl+Space"), act(own, "Alt+Space")), (open, None));
+    }
     const I: u32 = b'I' as u32;
 
     #[test]
@@ -588,7 +603,7 @@ mod tests {
                 assert!(!seen.contains(&p), "{m}: {k} is bound twice");
                 seen.push(p);
             } }
-            assert_eq!(resolve(&c).len(), seen.len() + 20, "plus the workspace keys");
+            assert_eq!(resolve(&c).len(), seen.len() + 20 - 1, "plus the workspace keys, without Spotlight's");
         }
         let ids: Vec<_> = BINDS.iter().map(|b| b.id).collect();
         assert!(ids.iter().enumerate().all(|(i, a)| !ids[..i].contains(a)), "ids are unique");

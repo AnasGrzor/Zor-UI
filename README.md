@@ -326,7 +326,7 @@ Every key below can be changed in Settings > Keybinds: click a key, press the ne
 | `Mod+I` | Settings (colors, presets gallery, buddies, API keys, options) |
 | `Mod+/` | Keybinds cheatsheet (also Settings > Keybinds) |
 | ``Alt+` `` (or `Win+Tab`) | Overview |
-| `Alt+Space` | Launcher (Flow Launcher) |
+| `Alt+Space` | Spotlight with the macOS menu bar, otherwise Flow Launcher |
 | `Mod+Ctrl+T` | Pick a wallpaper (image or video) and regenerate colors |
 | `Mod+Ctrl+D` | Toggle dark / light |
 | `Mod+Ctrl+R` | Restart the bar and reload GlazeWM |

@@ -60,7 +60,7 @@ fn category(name: &str, id: &str) -> &'static str {
 }
 
 /// Uninstallers, web links and manuals that installers leave in the Start menu.
-fn junk(name: &str, id: &str) -> bool {
+pub(super) fn junk(name: &str, id: &str) -> bool {
     let (n, i) = (name.to_lowercase(), id.to_lowercase());
     n.is_empty() || n.starts_with("uninstall") || n.starts_with("ms-resource:") || i.starts_with("http") || [".url", ".chm", ".txt", ".html", ".htm", ".pdf", ".rtf"].iter().any(|e| i.ends_with(e))
         || ["release notes", "documentation", "readme", "read me", "website", "user guide", "user manual"].iter().any(|w| n.contains(w))

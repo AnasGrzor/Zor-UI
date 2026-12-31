@@ -104,7 +104,7 @@ pub fn file_icon(path: &str, px: u32) -> Option<Pixmap> {
     item_icon(&item, px)
 }
 
-fn item_icon(item: &IShellItem, px: u32) -> Option<Pixmap> {
+fn shell_icon(item: &IShellItem, px: u32) -> Option<Pixmap> {
     let f: IShellItemImageFactory = item.cast().ok()?;
     let bmp = unsafe { f.GetImage(SIZE { cx: px as i32, cy: px as i32 }, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK) }.ok()?;
     let raw = bitmap_raw(bmp);
@@ -114,20 +114,49 @@ fn item_icon(item: &IShellItem, px: u32) -> Option<Pixmap> {
     Pixmap::from_vec(fit(&v, w as usize, h as usize, px as usize), IntSize::from_wh(px, px)?)
 }
 
-/// A program's icon at `BIG` px. Windows centres an icon that has no large picture in an empty frame, so that one is
-/// taken at its own size and enlarged.
-pub const BIG: u32 = 256;
-pub fn big_icon(path: &str) -> Option<Pixmap> {
-    let icon = file_icon(path, BIG)?;
-    let edge = |p: usize| { let (x, y) = (p as u32 % BIG, p as u32 / BIG); x.min(y).min(BIG - 1 - x).min(BIG - 1 - y) };
-    let margin = icon.pixels().iter().enumerate().filter(|(_, p)| p.alpha() > 8).map(|(i, _)| edge(i)).min()?;
-    if margin < BIG / 4 { return Some(icon); }
-    let small = file_icon(path, BIG - 2 * margin)?;
-    let mut out = Pixmap::new(BIG, BIG)?;
-    let k = BIG as f32 / small.width() as f32;
+/// The empty space around an icon, in pixels. The faint outline Windows draws around a small icon (alpha up to 77)
+/// counts as empty.
+pub fn margin(icon: &Pixmap) -> u32 {
+    let (w, h) = (icon.width(), icon.height());
+    let edge = |i: u32| { let (x, y) = (i % w, i / w); x.min(y).min(w - 1 - x).min(h - 1 - y) };
+    icon.pixels().iter().enumerate().filter(|(_, p)| p.alpha() > 128).map(|(i, _)| edge(i as u32)).min().unwrap_or(0)
+}
+
+/// The `margin` of an icon that Windows centred in a larger frame because it has no large picture. None: it fills its size.
+pub fn framed(icon: &Pixmap) -> Option<u32> { Some(margin(icon)).filter(|&m| m > 0 && m >= icon.width() / 4) }
+
+/// An icon at `px`. One that Windows framed is taken at its own size and enlarged.
+fn item_icon(item: &IShellItem, px: u32) -> Option<Pixmap> {
+    let icon = shell_icon(item, px)?;
+    let Some(margin) = framed(&icon) else { return Some(icon) };
+    // still framed at that size: the space belongs to the icon
+    let Some(small) = shell_icon(item, px - 2 * margin).filter(|s| framed(s).is_none()) else { return Some(icon) };
+    let mut out = Pixmap::new(px, px)?;
+    let k = px as f32 / small.width() as f32;
     let paint = tiny_skia::PixmapPaint { quality: tiny_skia::FilterQuality::Bicubic, ..Default::default() };
     out.draw_pixmap(0, 0, small.as_ref(), &paint, tiny_skia::Transform::from_scale(k, k), None);
     Some(out)
+}
+
+/// The Start-menu name of the app behind an exe: Unreal games run as "Game-Win64-Shipping.exe".
+fn app_of(exe: &str) -> String {
+    let stem = std::path::Path::new(exe).file_stem().unwrap_or_default().to_string_lossy().to_lowercase();
+    stem.strip_suffix("-win64-shipping").unwrap_or(&stem).to_string()
+}
+
+/// A program's icon at `BIG` px. A program without a large picture takes the one of its Start-menu entry.
+pub const BIG: u32 = 256;
+pub fn big_icon(path: &str) -> Option<Pixmap> {
+    com();
+    let item: IShellItem = unsafe { SHCreateItemFromParsingName(&HSTRING::from(path), None) }.ok()?;
+    if shell_icon(&item, BIG).is_some_and(|i| framed(&i).is_some()) {
+        let app = app_of(path);
+        let entry = installed().into_iter().find(|(name, _)| name.to_lowercase() == app);
+        let icon = entry.and_then(|(_, id)| shell_icon(&apps_item(&id)?, BIG)).filter(|i| framed(i).is_none());
+        log::line(&format!("icons: {path} has only a small icon, {}", if icon.is_some() { "using its Start-menu one" } else { "enlarging it" }));
+        if icon.is_some() { return icon; }
+    }
+    item_icon(&item, BIG)
 }
 
 /// The picture Explorer shows for a file's contents (an image, a video, a PDF), at most `px` on its longer side.
@@ -437,5 +466,26 @@ mod tests {
         let mut done = vec![100, 50, 20, 128];
         premultiply(&mut done);
         assert_eq!(done, [100, 50, 20, 128], "already premultiplied stays");
+    }
+
+    #[test]
+    fn a_small_icon_in_a_faint_frame_is_found() {
+        let mut img = Pixmap::new(256, 256).unwrap();
+        let mut rect = |x: f32, side: f32, alpha: u8| {
+            let mut p = tiny_skia::Paint::default();
+            p.set_color_rgba8(255, 70, 84, alpha);
+            img.fill_rect(tiny_skia::Rect::from_xywh(x, x, side, side).unwrap(), &p, Default::default(), None);
+        };
+        rect(0.0, 256.0, 77); // the outline Windows draws around it
+        rect(106.0, 44.0, 255);
+        assert_eq!(framed(&img), Some(106));
+        img.fill(tiny_skia::Color::WHITE);
+        assert_eq!(framed(&img), None);
+    }
+
+    #[test]
+    fn an_unreal_game_goes_by_its_start_menu_name() {
+        assert_eq!(app_of(r"C:\Riot Games\VALORANT\live\ShooterGame\Binaries\Win64\VALORANT-Win64-Shipping.exe"), "valorant");
+        assert_eq!(app_of(r"C:\Tools\Notes.exe"), "notes");
     }
 }

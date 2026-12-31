@@ -119,7 +119,7 @@ pub(super) fn throw_away(paths: &[std::path::PathBuf]) {
 /// The picture already fills a rounded square, so it needs no plate behind it.
 pub fn fills_square(img: &Pixmap) -> bool {
     let (w, h) = (img.width() as f32, img.height() as f32);
-    [(0.06, 0.5), (0.94, 0.5), (0.5, 0.06), (0.5, 0.94), (0.14, 0.14), (0.86, 0.14), (0.14, 0.86), (0.86, 0.86)].into_iter()
+    [(0.08, 0.5), (0.92, 0.5), (0.5, 0.08), (0.5, 0.92), (0.14, 0.14), (0.86, 0.14), (0.14, 0.86), (0.86, 0.86)].into_iter()
         .all(|(x, y)| img.pixel((x * w) as u32, (y * h) as u32).is_some_and(|p| p.alpha() > 200))
 }
 
@@ -129,13 +129,20 @@ fn white(img: &Pixmap) -> bool {
     all > 0 && light * 10 > all * 9
 }
 
+/// In the Dock an icon stands on the shelf in its own shape. Only a white one keeps its dark plate, or a light shelf would hide it.
+fn plated(img: &Pixmap) -> bool { !fills_square(img) && white(img) }
+
 /// The sizes `shape` needs for a tile `px` across: the icon alone, and the smaller one that stands on a plate.
 pub fn art_px(px: u32) -> (u32, u32) { let art = px as f32 * ART; (art.round() as u32, (art * PLATE).round() as u32) }
 
 /// An icon in the macOS shape at `r`: clipped when it fills a square, else `inner` on a white plate (a dark one under a white icon).
 fn shape(c: &mut Canvas, r: R, img: &Pixmap, inner: Option<&Pixmap>) {
     let (art, radius) = (r.w, r.w * 0.235);
-    let Some(small) = inner else { return c.clip_round(r, radius, |c| c.image(img, r, 1.0)) };
+    let Some(small) = inner else {
+        // the picture's own empty edge falls outside the tile
+        let m = shellapp::margin(img) as f32 / img.width() as f32;
+        return c.clip_round(r, radius, |c| c.image_centered(img, r.x + r.w / 2.0, r.y + r.h / 2.0, 1.0 / (1.0 - 2.0 * m), 1.0));
+    };
     let side = art * PLATE;
     c.rect(R::new(r.x, r.y + art / ART * 0.012, r.w, r.h), radius, 0x33000000);
     if white(small) { c.gradient_rect(r, radius, 0xFF48494E, 0xFF1E1F22, false) } else { c.gradient_rect(r, radius, 0xFFFFFFFF, 0xFFE6E8EC, false) };
@@ -171,8 +178,9 @@ fn tile(g: &Gfx, app: &str, px: u32) -> Option<Pixmap> {
         let full = app_icon(g, app, art.round() as u32);
         match full {
             Some(img) => {
-                let inner = if fills_square(&img) { None } else { app_icon(g, app, art_px(px).1) };
-                if inner.is_some() || fills_square(&img) { shape(&mut c, r, &img, inner.as_ref()); }
+                if fills_square(&img) { shape(&mut c, r, &img, None); }
+                else if let Some(small) = plated(&img).then(|| app_icon(g, app, art_px(px).1)).flatten() { shape(&mut c, r, &img, Some(&small)); }
+                else { c.image(&img, r, 1.0); }
             }
             None => paint_coastal_tile(&mut c, &key, (mid, mid), art, 1.0),
         }
@@ -568,5 +576,32 @@ mod tests {
         img.data_mut()[(6 * 40 + 6) * 4 + 3] = 0;
         img.data_mut()[(5 * 40 + 5) * 4 + 3] = 0;
         assert!(!fills_square(&img));
+    }
+
+    #[test]
+    fn a_square_icon_with_an_empty_edge_fills_its_tile() {
+        unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED); }
+        let g = Gfx::new(&crate::conf::pack_dir().join(r"assets\fonts"), &std::env::temp_dir()).unwrap();
+        let mut img = Pixmap::new(92, 92).unwrap();
+        let mut red = tiny_skia::Paint::default();
+        red.set_color_rgba8(84, 70, 255, 255);
+        img.fill_rect(tiny_skia::Rect::from_xywh(5.0, 5.0, 82.0, 82.0).unwrap(), &red, Default::default(), None);
+        assert!(fills_square(&img), "it needs no plate");
+        let out = app_tile(&g, None, Some(&img), None, 100).unwrap();
+        for (x, y) in [(5, 50), (94, 50), (50, 5), (50, 94)] { assert!(out.pixel(x, y).unwrap().alpha() > 200, "empty at {x},{y}"); }
+        assert_eq!(out.pixel(5, 5).unwrap().alpha(), 0, "the corner is rounded");
+    }
+
+    #[test]
+    fn only_a_white_icon_gets_a_plate_in_the_dock() {
+        let round = |r, g, b| {
+            let mut img = Pixmap::new(100, 100).unwrap();
+            let mut p = tiny_skia::Paint::default();
+            p.set_color_rgba8(r, g, b, 255);
+            img.fill_path(&tiny_skia::PathBuilder::from_circle(50.0, 50.0, 48.0).unwrap(), &p, Default::default(), Default::default(), None);
+            img
+        };
+        assert!(!plated(&round(88, 101, 242)), "a coloured icon has no background");
+        assert!(plated(&round(255, 255, 255)));
     }
 }

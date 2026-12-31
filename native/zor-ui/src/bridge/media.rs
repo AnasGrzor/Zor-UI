@@ -327,7 +327,9 @@ fn record(cfg: &Config, action: &str) -> Value {
             use std::os::windows::process::CommandExt;
             c.creation_flags(0x0000_0008 | 0x0000_0200 | NO_WINDOW);   // detached, own group: outlives the widget
         }
-        let p = match c.spawn() { Ok(p) => p, Err(e) => return json!({ "error": format!("ffmpeg failed to start: {e}") }) };
+        let p = match c.spawn() { Ok(p) => p,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return json!({ "error": "ffmpeg is not installed. Run: winget install Gyan.FFmpeg, then restart Zor UI" }),
+            Err(e) => return json!({ "error": format!("ffmpeg failed to start: {e}") }) };
         let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
         let mut st = json!({ "pid": p.id(), "file": dest.to_string_lossy(), "started": started });
         if audio {

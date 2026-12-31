@@ -208,17 +208,7 @@ impl SidebarRight {
             "osk" => proc::run_bg(&cx.cfg, "toggles", &["-Action", "osk"]),
             "gamemode" => proc::run_bg(&cx.cfg, "toggles", &["-Action", "gamemode"]), // manual game-mode toggle
             "power" => self.exec(id, |cfg, sh| { let p = parse_plan(&proc::run(cfg, "toggles", &["-Action", "powerplan", "-Value", "next"])); if p.is_some() { lock(sh).plan = p; } }),
-            "record" => {
-                let recording = rec_started() > 0.0;
-                self.exec(id, move |cfg, _| {
-                    if recording { proc::bridge(cfg, "record", &["stop"]); hub::set("zor-ui.rec", None); return; }
-                    let r = proc::bridge(cfg, "record", &["start"]);
-                    if r["recording"].as_bool() == Some(true) {
-                        hub::set("zor-ui.rec", Some(((r["started"].as_f64().unwrap_or(0.0) * 1000.0).round() as i64).to_string()));
-                        crate::app::post(Box::new(Self::close));
-                    }
-                });
-            }
+            "record" => self.exec(id, |cfg, _| if proc::toggle_recording(cfg) == Ok(true) { crate::app::post(Box::new(Self::close)); }),
             "colorpick" | "screentranslate" => { Self::close(cx); proc::run_bg(&cx.cfg, "toggles", &["-Action", id]); }
             _ => {}
         }

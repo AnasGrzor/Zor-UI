@@ -23,7 +23,8 @@ const PREV: u32 = 1;
 const PLAY: u32 = 2;
 const NEXT: u32 = 3;
 const SEEK: u32 = 4;
-const REC_STOP: u32 = 5;
+/// Starts the screen recorder, or stops it while it runs.
+const REC: u32 = 5;
 const TIMER_A: u32 = 6;
 const TIMER_B: u32 = 7;
 const STOPWATCH_A: u32 = 45;
@@ -112,7 +113,7 @@ const SESSION: u32 = 280;
 /// permission); the answer finds its session itself.
 /// Notifs carries the rows shown and how many more the notifCount setting hides.
 /// Tabs(agents running or waiting, notifications) is the tab row; Empty is the note for a tab with nothing in it.
-enum Sec { Ask(String), Permit(String, String, Value), Tabs([TabItem; TABS.len()]), Empty(&'static str), Media, Rec, Timer(bool), Countdown, Todo, Idle, Agents(Vec<Value>, (usize, usize, usize)), Notifs(Vec<Value>, usize), NotifDetail(Value), Clips(Vec<Value>, String), Send(crate::localsend_panel::Panel) }
+enum Sec { Ask(String), Permit(String, String, Value), Tabs([TabItem; TABS.len()]), Empty(&'static str), Media, Rec, Timer(bool), Countdown, Todo, Idle, Quick, Agents(Vec<Value>, (usize, usize, usize)), Notifs(Vec<Value>, usize), NotifDetail(Value), Clips(Vec<Value>, String), Send(crate::localsend_panel::Panel) }
 
 #[derive(Default, Clone, Copy)]
 struct TabItem {
@@ -207,7 +208,7 @@ impl Island {
 
     /// Whether a section belongs to the open tab (asks and permission prompts are handled before this).
     fn in_tab(&self, sec: &Sec) -> bool {
-        matches!((self.tab, sec), (0, Sec::Media | Sec::Rec | Sec::Idle) | (1, Sec::Agents(..)) | (2, Sec::Notifs(..) | Sec::NotifDetail(_)) | (3, Sec::Clips(..)) | (TAB_TIMERS, Sec::Timer(_) | Sec::Countdown) | (TAB_TODO, Sec::Todo))
+        matches!((self.tab, sec), (0, Sec::Media | Sec::Rec | Sec::Idle | Sec::Quick) | (1, Sec::Agents(..)) | (2, Sec::Notifs(..) | Sec::NotifDetail(_)) | (3, Sec::Clips(..)) | (TAB_TIMERS, Sec::Timer(_) | Sec::Countdown) | (TAB_TODO, Sec::Todo))
     }
 }
 
@@ -389,6 +390,15 @@ pub fn ago(now: f64, t: f64) -> String {
 fn dp(cx: &Ctx, k: &str) -> bool { cx.cfg.get(&format!("island.panel.{k}")).as_bool() != Some(false) }
 fn lh(size: f32) -> f32 { size * ui::LH }
 fn s(v: &Value, k: &str) -> String { v[k].as_str().unwrap_or("").to_string() }
+
+/// The screen recorder is running.
+fn recording() -> bool { hub::get("zor-ui.rec").and_then(|r| r.parse::<f64>().ok()).is_some_and(|r| r > 0.0) }
+
+/// Shows `text` in the island for a few seconds, from any thread.
+fn banner(text: String) {
+    app::post(Box::new(move |cx| cx.notif = Some(app::Notif { app: "Zor UI".into(), text, until: hub::now_ms() + BANNER_MS, open: String::new() })));
+}
+const BANNER_MS: f64 = 6000.0;
 
 /// Sessions an agent lists before "+N more".
 const AGENT_SESSIONS: usize = 5;
@@ -649,8 +659,9 @@ impl Island {
         let ly = Self::lyrics_h(cx);
         let vol = if self.vol_level(cx).is_some() { crate::tokens::ISLAND_VOL_GAP + VOL_H } else { 0.0 };
         if dp(cx, "media") && m.is_some() { v.push((Sec::Media, 92.0 + 22.0 + 60.0 + vol + 20.0 + if ly > 0.0 { crate::tokens::ISLAND_GAP + ly } else { 0.0 })); }
-        if dp(cx, "recording") && hub::get("zor-ui.rec").and_then(|r| r.parse::<f64>().ok()).is_some_and(|r| r > 0.0) { v.push((Sec::Rec, 44.0)); }
+        if dp(cx, "recording") && recording() { v.push((Sec::Rec, 44.0)); }
         if dp(cx, "clock") && v.is_empty() { v.push((Sec::Idle, 72.0)); }
+        if dp(cx, "recording") { v.push((Sec::Quick, crate::tokens::CHIP_H)); }
         let width = self.width.get() - 2.0 * PAD;
         if self.tab == TAB_TIMERS && dp(cx, "timer") {
             v.push((Sec::Countdown, countdown::height(width, cx.countdown.active())));
@@ -985,13 +996,18 @@ impl Island {
     }
 
     fn rec(&mut self, c: &mut Canvas, cx: &Ctx, x: f32, y: f32) {
-        let (t, w) = (&cx.theme, self.width.get() - 2.0 * PAD);
+        let t = &cx.theme;
         let since = hub::get("zor-ui.rec").and_then(|r| r.parse::<f64>().ok()).unwrap_or(0.0);
         let pulse = 0.25 + 0.75 * (0.5 + 0.5 * (hub::now_ms() / 900.0 * std::f64::consts::PI).cos()) as f32;
         c.circle(x + 5.0, y + 28.0, 5.0, alpha(t.c("error"), pulse));
         c.text(&hub::clock((hub::now_ms() - since) / 1000.0), R::new(x + 18.0, y, 220.0, 44.0), txt(44.0, 500), t.c("error"), Align::Left);
-        let l = "Stop and show";
-        ui::chip(c, cx, x + w - chip_w(c, l, true), y + 8.0, REC_STOP, Some("stop_circle"), l, false);
+    }
+
+    /// The buttons at the foot of the Now tab.
+    fn quick(&self, c: &mut Canvas, cx: &Ctx, x: f32, y: f32) {
+        let on = recording();
+        let (icon, label) = if on { ("stop_circle", "Stop and show") } else { ("screen_record", "Record screen") };
+        ui::chip(c, cx, x, y, REC, Some(icon), label, on);
     }
 
     fn timer(&self, c: &mut Canvas, cx: &Ctx, x: f32, y: f32, sw: bool) {
@@ -1459,6 +1475,7 @@ impl View for Island {
                     Sec::Countdown => self.countdown.paint(c, cx, x, y, self.width.get() - 2.0 * PAD),
                     Sec::Todo => self.todo.paint(c, cx, R::new(x, y, self.width.get() - 2.0 * PAD, *sh)),
                     Sec::Idle => self.idle(c, cx, x, y),
+                    Sec::Quick => self.quick(c, cx, x, y),
                     Sec::Tabs(items) => self.tabs(c, cx, x, y, items),
                     Sec::Empty(msg) => c.text(*msg, R::new(x, y, self.width.get() - 2.0 * PAD, 16.0), txt(12.5, 400), cx.theme.c("onSurfaceVariant"), Align::Left),
                     Sec::Agents(l, counts) => self.agents(c, cx, x, y, l, *counts),
@@ -1521,10 +1538,9 @@ impl View for Island {
                 PREV => media::control_of(&id, "previous"),
                 PLAY => media::control_of(&id, "togglePlayPause"),
                 NEXT => media::control_of(&id, "next"),
-                REC_STOP => {
-                    hub::set("zor-ui.rec", None);
+                REC => {
                     let cfg = Config(cx.cfg.0.clone());
-                    std::thread::spawn(move || { crate::proc::bridge(&cfg, "record", &["stop"]); });
+                    std::thread::spawn(move || if let Err(e) = crate::proc::toggle_recording(&cfg) { banner(format!("Screen recording didn't start: {e}")); });
                     cx.actions.push(Action::Close("island-panel".into()));
                 }
                 TIMER_A if timers => timer_act(cx, if timer_done().is_some() { "next" } else { "toggle" }, false),
@@ -1808,7 +1824,7 @@ mod tests {
     fn each_tab_shows_its_own_sections_and_asks_stay_out_of_the_tabs() {
         let mut island = Island::new((0.0, 0.0));
         island.tab = 0;
-        assert!(island.in_tab(&Sec::Media) && island.in_tab(&Sec::Rec) && island.in_tab(&Sec::Idle));
+        assert!(island.in_tab(&Sec::Media) && island.in_tab(&Sec::Rec) && island.in_tab(&Sec::Idle) && island.in_tab(&Sec::Quick));
         assert!(!island.in_tab(&Sec::Timer(false)) && !island.in_tab(&Sec::Timer(true)) && !island.in_tab(&Sec::Countdown));
         assert!(!island.in_tab(&Sec::Agents(vec![], (0, 0, 0))));
         island.tab = 1;

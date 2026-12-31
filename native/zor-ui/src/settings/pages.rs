@@ -569,7 +569,7 @@ impl Settings {
             }
             self.sw(p, "island.panel.media", "Now playing", "Cover, progress and controls", "music_note");
             self.sw(p, "island.panel.lyrics", "Lyrics", "Under the song, when lyrics are on (Now playing, above)", "lyrics");
-            self.sw(p, "island.panel.recording", "Screen recording", "Time and a stop button", "screen_record");
+            self.sw(p, "island.panel.recording", "Screen recording", "A button that starts and stops it, and the time", "screen_record");
             self.sw(p, "island.panel.timer", "Timer and stopwatch", "Pause, resume and reset", "timer");
             self.sw(p, "island.panel.todo", "To-do list", "The same tasks as the right sidebar", "checklist");
             self.sw(p, "island.panel.clock", "Clock and weather", "When nothing else is going on", "schedule");

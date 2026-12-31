@@ -27,6 +27,27 @@ pub fn bridge(cfg: &Config, name: &str, args: &[&str]) -> Value {
     crate::bridge::call(cfg, name, args).unwrap_or(Value::Null)
 }
 
+/// Starts the screen recorder, or stops it while it runs. The answer is whether it records now, or why it didn't start.
+/// Stopping joins the sound to the video, so this can take seconds: call it off the UI thread.
+pub fn toggle_recording(cfg: &Config) -> Result<bool, String> {
+    use crate::hub;
+    if hub::get("zor-ui.rec").is_some() {
+        hub::set("zor-ui.rec", None); // first, so the recording pill goes away at once
+        let r = bridge(cfg, "record", &["stop"]);
+        crate::log::line(&format!("screen recording: stopped, saved {}", r["file"].as_str().unwrap_or("nothing (it had already ended)")));
+        return Ok(false);
+    }
+    let r = bridge(cfg, "record", &["start"]);
+    if r["recording"] != true {
+        let why = r["error"].as_str().unwrap_or("the recorder gave no reason").to_string();
+        crate::log::line(&format!("screen recording: did not start, {why}"));
+        return Err(why);
+    }
+    hub::set("zor-ui.rec", Some(((r["started"].as_f64().unwrap_or(0.0) * 1000.0).round() as i64).to_string()));
+    crate::log::line(&format!("screen recording: started, sound {}, to {}", cfg.str("record.audio"), r["file"].as_str().unwrap_or("")));
+    Ok(true)
+}
+
 /// A running bridge stream; dropping it asks the command to stop.
 pub struct Stream(Arc<AtomicBool>);
 impl Drop for Stream {

@@ -100,7 +100,7 @@ sitting on the bar. Press the keys below to open the rest.
 | `alt+n` | Right sidebar: toggles, sliders, notifications, calendar, to-do, timer |
 | `alt+i` | Settings |
 | `` alt+` `` (`win+tab` with `-Mod win`) | Overview |
-| `alt+space` | Flow Launcher |
+| `alt+space` | Spotlight with the macOS menu bar, otherwise Flow Launcher |
 | `alt+ctrl+t` | Pick a wallpaper and regenerate the colors |
 | `alt+ctrl+d` | Toggle dark and light mode |
 | `alt+ctrl+r` | Restart the shell and reload GlazeWM |

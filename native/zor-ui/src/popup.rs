@@ -33,7 +33,7 @@ pub fn make(name: &str, area: (f32, f32), timer_active: bool) -> Option<Box<dyn 
     Some(match name {
         // island.version picks the panel: "new" is the activity model in island.rs, "current" the committed one in island_legacy.rs
         "island-panel" if crate::conf::Config::load().str("island.version") == "current" => Box::new(crate::island_legacy::Island::new(area)),
-        "island-panel" => Box::new(Island::new(area).with_timer(timer_active)),
+        "island-panel" => Box::new(Island::new(area).with_timer(timer_active).with_mac(macos::on(&crate::conf::Config::load()))),
         "tray-flyout" => Box::new(crate::tray_flyout::TrayFlyout::default()),
         "overview" => Box::new(Overview::new(area)),
         "sidebar-left" => Box::new(SidebarLeft::new(area).with_mac(macos::on(&crate::conf::Config::load()))),

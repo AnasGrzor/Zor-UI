@@ -451,7 +451,7 @@ impl App {
                 crate::log::line("config.json isn't valid JSON; keeping the last good settings");
             } else {
                 let cfg = Config::parse(&t);
-                if cfg.get("island") != self.cx.cfg.get("island") {
+                if cfg.get("island") != self.cx.cfg.get("island") || bar::island_side(&cfg) != bar::island_side(&self.cx.cfg) {
                     crate::log::line(&format!("island: settings reloaded (shape {}, placement {}, idle {})",
                         cfg.str("island.shape"), bar::island_side(&cfg).as_deref().unwrap_or("hidden"), cfg.str("island.idle")));
                 }
@@ -766,7 +766,9 @@ impl App {
         if macos::finder::named(name) { let step = (24.0 * s) as i32 * (self.pops.iter().filter(|p| macos::finder::named(&p.name)).count() % 6) as i32; (x, y) = (x + step, y + step); }
         w.move_to(x, y);
         if w.view.wants_behind() {
-            w.view.behind(macos::behind(x, y, px));
+            // the island grows with its tab, so its picture reaches down to the screen's edge
+            let size = if name == "island-panel" { (px.0, rect.bottom - y) } else { px };
+            w.view.behind(macos::behind(x, y, size));
             w.update(&self.g, &self.cx, true);
         }
         if name == "island-panel" {

@@ -487,8 +487,8 @@ impl Settings {
         p.card(|p| {
             self.sw(p, "island.visible", "Show Dynamic Island", "", "pill");
             if !self.gb(p.cx, "island.visible") { return; }
-            p.note(if mac { "The macOS menu bar has no Island. Agents that need you show as a bell there. Set Horizontal bar to Standard in Coastal desktop to bring the Island back." }
-                else { "Choose the Island position in Bar & desktop > Bar layout." }, 12.0);
+            if mac { self.sw(p, "desktop.coastalOptions.island", "Show in the macOS menu bar", "When off, agents, recordings, timers and songs show as menu bar icons", "toolbar"); }
+            else { p.note("Choose the Island position in Bar & desktop > Bar layout.", 12.0); }
             self.seg(p, "island.shape", &[("pill", "Pill"), ("soft", "Rounded"), ("square", "Square")], "Shape", "rounded_corner");
             self.color(p, "island.tint", "Idle and media tint", "Reset to follow the desktop colors", "palette");
             self.slider(p, "island.opacity", "Background opacity", Sl { min: 0.0, max: 1.0, step: 0.05, fmt: Fmt::Pct }, "opacity");
@@ -580,10 +580,12 @@ impl Settings {
             if let Some(r) = p.row(82.0) {
                 let cx = self.island_preview_context(p.cx);
                 let card = R::new(r.x + 12.0, r.y + 12.0, (r.w - 24.0).min(288.0), 56.0);
-                ui::panel_surface(p.c, cx, card, crate::island::panel_radius(&cx.cfg));
+                let radius = crate::island::panel_radius(&cx.cfg);
+                // the real glass needs a picture of the screen behind it, so the macOS look shows its solid colour
+                if crate::macos::on(&cx.cfg) { p.c.rect(card, radius, crate::macos::look(cx).solid); } else { ui::panel_surface(p.c, cx, card, radius); }
                 p.c.icon("music_note", R::new(card.x + 12.0, card.y, 28.0, card.h), ico(19.0, true), p.col("primary"));
                 let sample = cx.media.as_ref().map_or("", |media| media.title.as_str());
-                p.c.text(sample, R::new(card.x + 48.0, card.y, card.w - 60.0, card.h), txt(14.0, 550), p.col("onSurface"), Align::Left);
+                p.c.text(sample, R::new(card.x + 48.0, card.y, card.w - 60.0, card.h), txt(14.0, 550), if crate::macos::on(&cx.cfg) { crate::macos::look(cx).ink } else { p.col("onSurface") }, Align::Left);
             }
             self.sw(p, "island.panel.media", "Now playing", "Cover, progress and controls", "music_note");
             self.sw(p, "island.panel.lyrics", "Lyrics", "Under the song, when lyrics are on (Now playing, above)", "lyrics");
@@ -1383,9 +1385,14 @@ impl Settings {
             self.slider(p, "desktop.coastalOptions.barOpacity", "Menu bar opacity", fraction(0.0, 0.9), "opacity");
             self.color(p, "desktop.coastalOptions.barTint", "Menu bar tint", "Visible when opacity is above zero", "palette");
             self.sw(p, "desktop.coastalOptions.tray", "App icons", "Icons of background apps, in one tone", "more_horiz");
-            p.note("The menu bar shows the front app's own menus. The Island, workspaces and other bar modules belong to the Standard bar.", 12.0);
+            if self.gb(p.cx, "island.visible") {
+                self.sw(p, "desktop.coastalOptions.island", "Dynamic Island", "In the middle of the menu bar. When off, agents, recordings, timers and songs show as icons", "pill");
+            } else {
+                p.note("The Dynamic Island is off. Turn on Show Dynamic Island on its own page to use it here.", 12.0);
+            }
+            p.note("The menu bar shows the front app's own menus. Workspaces and other bar modules belong to the Standard bar.", 12.0);
             p.lead_label("Menu bar preview");
-            let cfg = self.coastal_preview_config(p.cx, &["barHeight", "barOpacity", "barTint", "tray", "wallDay", "wallNight"]);
+            let cfg = self.coastal_preview_config(p.cx, &["barHeight", "barOpacity", "barTint", "tray", "island", "wallDay", "wallNight"]);
             let height = crate::macos::menubar::height(&cfg);
             if let Some(r) = p.row(height + MENU_PREVIEW_ROOM) {
                 let night = coastal::night(p.cx);

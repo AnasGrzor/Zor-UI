@@ -6,7 +6,7 @@ use crate::{
     app::{self, Action, Ctx},
     conf::Config, countdown, discord_call,
     gfx::{alpha, ico, txt, Align, Canvas, Color, Gfx, Pixmap, R},
-    hub, lyrics::{self, Lyr, Lyrics, Track}, media, mixer_app::AppMix, sidebar_right::todo::{self, Todo}, ui, util, weather,
+    hub, macos, lyrics::{self, Lyr, Lyrics, Track}, media, mixer_app::AppMix, sidebar_right::todo::{self, Todo}, ui, util, weather,
     win::{Btn, Input, Phase, View},
 };
 use serde_json::{json, Value};
@@ -49,6 +49,8 @@ const LYRICS: u32 = 9;
 const VOL: u32 = 19;
 /// The volume slider's height (ui::slider is a pill: its radius is half this). Its gap is `tokens::ISLAND_VOL_GAP`.
 const VOL_H: f32 = 34.0;
+/// The speaker at each end of the macOS volume slider.
+const VOL_ICON: f32 = 20.0;
 /// Most lines the buddy's question shows before it scrolls.
 const ASK_MAX_LINES: f32 = 8.0;
 const ALLOW: u32 = 10;
@@ -85,22 +87,26 @@ const CLIP_CHARS: usize = 80;
 
 /// Tab hits are TAB + index. Check them before the notification rows.
 const TAB: u32 = 200;
-const TABS_H: f32 = 30.0;
+const TABS_H: f32 = 6.0 + TAB_ICON + TAB_LABEL_H + 6.0;
+/// A tab is its icon with a small label under it, so all seven fit on one row.
+const TAB_ICON: f32 = 20.0;
+const TAB_LABEL_H: f32 = 16.0;
+/// Room a label keeps in its cell: the highlight's 2 px inset, then SP_XS to the text, on both sides.
+const TAB_LABEL_ROOM: f32 = 2.0 * (2.0 + crate::tokens::SP_XS);
 const TAB_TIMERS: usize = 4;
 const TAB_TODO: usize = 5;
+const TAB_FILES: usize = 6;
 /// Most height the To-do tab gives its tasks before they scroll.
 const TODO_MAX_H: f32 = 320.0;
-const TABS: [(&str, &str, &str); 6] = [
-    ("Now", "music_note", "Nothing playing or recording"),
+const TABS: [(&str, &str, &str); 7] = [
+    ("Now", "music_note", "Nothing playing"),
     ("Agents", "smart_toy", "No agents running"),
     ("Inbox", "notifications", "No notifications"),
-    ("Clipboard", "content_paste", "Clipboard history is off in Settings"),
+    ("Clips", "content_paste", "Clipboard history is off in Settings"),
     ("Timers", "timer", "Timers are off in Settings"),
     ("To-do", "checklist", "The to-do list is off in Settings"),
+    ("Files", "folder", "Drop files on the island to send them to your phone"),
 ];
-const TIMER_READOUT_H: f32 = 44.0;
-/// Below this width, give the time and the buttons their own rows.
-const TIMER_INLINE_W: f32 = 360.0;
 /// AI agents spacing: from the usage bars to the first session, between session cards, between agents, and inside a card.
 const SESS_LEAD: f32 = crate::tokens::ISLAND_SESS_LEAD;
 const SESS_GAP: f32 = crate::tokens::ITEM_GAP;
@@ -126,18 +132,8 @@ const SESSION: u32 = 280;
 /// Ask: the buddy's question. Permit: what Claude Code wants to do, and the plan or questions it asks (Null for a plain
 /// permission); the answer finds its session itself.
 /// Notifs carries the rows shown and how many more the notifCount setting hides.
-/// Tabs(agents running or waiting, notifications) is the tab row; Empty is the note for a tab with nothing in it.
-enum Sec { Ask(String), Permit(String, String, Value), Tabs([TabItem; TABS.len()]), Empty(&'static str), Call(Arc<discord_call::Call>), Media, Rec, Timer(bool), Countdown, Todo, Idle, Quick, Agents(Vec<Value>, (usize, usize, usize)), Notifs(Vec<Value>, usize), NotifDetail(Value), Clips(Vec<Value>, String), Send(crate::localsend_panel::Panel) }
-
-#[derive(Default, Clone, Copy)]
-struct TabItem {
-    rect: R,
-    pad: f32,
-    label_w: f32,
-    badge_w: f32,
-    count: usize,
-    show_icon: bool,
-}
+/// Quick is the Record and New look buttons, above the tabs. Tabs(the count on each tab) is the tab row; Empty is the note for a tab with nothing in it.
+enum Sec { Ask(String), Permit(String, String, Value), Tabs([usize; TABS.len()]), Empty(&'static str), Call(Arc<discord_call::Call>), Media, Timer(bool), Countdown, Todo, Idle, Quick, Agents(Vec<Value>, (usize, usize, usize)), Notifs(Vec<Value>, usize), NotifDetail(Value), Clips(Vec<Value>, String), Send(crate::localsend_panel::Panel) }
 
 const PANEL_SCROLL: u32 = 400;
 const CHOICE_SCROLL: u32 = 401;
@@ -170,7 +166,7 @@ pub struct Island {
     countdown: countdown::Controls,
     /// The to-do list, the same one as the right sidebar's.
     todo: Todo,
-    /// frame_ms: 50 while the wave moves, 100 while the recording dot pulses.
+    /// frame_ms: 50 while the wave moves, 500 while a caret blinks.
     frames: Cell<u32>,
     /// The reply box under the buddy's question, whether it has the keyboard, and the question's scroll and full height.
     reply: ui::TextBox,
@@ -198,6 +194,12 @@ pub struct Island {
     /// The options picked per question of the waiting question, and the session they were picked for (a new one clears them).
     picks: Vec<Vec<usize>>,
     picks_for: String,
+    /// The macOS look (the coastal menu bar is on): glass, the system font and the system colors.
+    mac: bool,
+    /// What was behind the panel when it opened, down to the screen's edge, and the glass made from the part it covers.
+    back: Option<Pixmap>,
+    glass: macos::Glass,
+    glass_px: (i32, i32),
 }
 
 impl Island {
@@ -211,20 +213,30 @@ impl Island {
             notifs: Default::default(), asked: false, art: None, ly: 0.0, ly_key: String::new(), scroll: Default::default(), plain_h: 0.0,
             seek: R::new(0.0, 0.0, 1.0, 22.0), scrub: Default::default(), vol_r: R::default(), vol: Default::default(), mix: AppMix::default(), frames: Cell::new(0),
             countdown: Default::default(), todo: Todo::new(), reply: ui::TextBox::new(false), reply_focus: false, ask_scroll: Default::default(), ask_full: 0.0,
-            notif_open: None, body_scroll: Default::default(), body_full: 0.0, clips: Default::default(), clip_seen: None, thumbs: vec![], faces: HashMap::new(), tab: if std::env::var_os("ZORUI_SAMPLE").is_some() || discord_call::active() { 0 } else { 1 }, filter: None, collapsed: Vec::new(), cards: Vec::new(), picks: vec![], picks_for: String::new() } // --render (ZORUI_SAMPLE) and a Discord call open on Now
+            notif_open: None, body_scroll: Default::default(), body_full: 0.0, clips: Default::default(), clip_seen: None, thumbs: vec![], faces: HashMap::new(), tab: if crate::localsend::active() { TAB_FILES } else if std::env::var_os("ZORUI_SAMPLE").is_some() || discord_call::active() { 0 } else { 1 }, filter: None, collapsed: Vec::new(), cards: Vec::new(), picks: vec![], picks_for: String::new(), mac: false, back: None, glass: Default::default(), glass_px: (0, 0) } // --render (ZORUI_SAMPLE) and a Discord call open on Now, a phone to pick or a transfer on Files
     }
 
     pub fn with_timer(mut self, active: bool) -> Self {
-        if active {
+        if active && self.tab != TAB_FILES {
             self.tab = TAB_TIMERS;
             crate::log::line("island opened on Timers for an active countdown");
         }
         self
     }
 
+    pub fn with_mac(mut self, on: bool) -> Self {
+        self.mac = on;
+        if on { self.max_width = (self.max_width + 2.0 * crate::tokens::ISLAND_SHADOW_ROOM - 2.0 * macos::SHADOW).max(1.0); }
+        crate::log::line(&format!("island: panel in the {} look", if on { "macOS" } else { "desktop" }));
+        self
+    }
+
+    /// Room around the panel for its shadow: at the sides and below, and above.
+    fn room(&self) -> (f32, f32) { if self.mac { (macos::SHADOW, macos::EDGE_GAP) } else { (crate::tokens::ISLAND_SHADOW_ROOM, crate::tokens::ISLAND_SHADOW_ROOM) } }
+
     /// Whether a section belongs to the open tab (asks and permission prompts are handled before this).
     fn in_tab(&self, sec: &Sec) -> bool {
-        matches!((self.tab, sec), (0, Sec::Call(_) | Sec::Media | Sec::Rec | Sec::Idle | Sec::Quick) | (1, Sec::Agents(..)) | (2, Sec::Notifs(..) | Sec::NotifDetail(_)) | (3, Sec::Clips(..)) | (TAB_TIMERS, Sec::Timer(_) | Sec::Countdown) | (TAB_TODO, Sec::Todo))
+        matches!((self.tab, sec), (0, Sec::Call(_) | Sec::Media | Sec::Idle) | (1, Sec::Agents(..)) | (2, Sec::Notifs(..) | Sec::NotifDetail(_)) | (3, Sec::Clips(..)) | (TAB_TIMERS, Sec::Timer(_) | Sec::Countdown) | (TAB_TODO, Sec::Todo) | (TAB_FILES, Sec::Send(_)))
     }
 }
 
@@ -408,7 +420,9 @@ fn lh(size: f32) -> f32 { size * ui::LH }
 fn s(v: &Value, k: &str) -> String { v[k].as_str().unwrap_or("").to_string() }
 
 /// The screen recorder is running.
-fn recording() -> bool { hub::get("zor-ui.rec").and_then(|r| r.parse::<f64>().ok()).is_some_and(|r| r > 0.0) }
+fn recording() -> bool { rec_since().is_some() }
+/// When the running screen recording started, in ms.
+fn rec_since() -> Option<f64> { hub::get("zor-ui.rec").and_then(|r| r.parse::<f64>().ok()).filter(|r| *r > 0.0) }
 
 /// A look is being applied: another click waits for it to finish.
 static LOOK_BUSY: AtomicBool = AtomicBool::new(false);
@@ -445,7 +459,8 @@ const AGENT_SESSIONS: usize = 5;
 
 /// Height of the AI agents section: its title, then each agent's block. Matches what agents() draws.
 fn agents_h(list: &[Value], collapsed: &[String]) -> f32 {
-    AGENTS_HEAD + CHIPS_ROW + CHIPS_TO_AGENTS + list.iter().map(|a| agent_h(a, is_open(a, collapsed))).sum::<f32>()
+    let last = if list.is_empty() { 0.0 } else { AGENT_GAP }; // the gap goes between agents, not under the last one
+    AGENTS_HEAD + CHIPS_ROW + CHIPS_TO_AGENTS + list.iter().map(|a| agent_h(a, is_open(a, collapsed))).sum::<f32>() - last
 }
 
 /// The chevron shows only when a tap reveals a session card: the filtered list has one for this agent.
@@ -574,6 +589,13 @@ pub(crate) fn usage_rects(g: &Gfx, x: f32, y: f32, width: f32, label: &str, perc
 
 fn phase_name(p: &str) -> &'static str { match p { "short" => "Short break", "long" => "Long break", _ => "Focus" } }
 
+/// "Focus 2 of 4": which focus session this is before the long break. A break only has its name.
+fn focus_title(phase: &str, cycle: i64, cycles: i64) -> String {
+    if phase != "focus" { return phase_name(phase).into(); }
+    let cycles = cycles.max(1);
+    format!("Focus {} of {cycles}", cycle.rem_euclid(cycles) + 1)
+}
+
 /// timer.pomo.toggle: pause with the time left, or run until now + left.
 fn pomo_toggle(t: &mut Value, left: f64, now: f64) {
     if t["running"].as_bool() == Some(true) { t["left"] = json!(left); t["running"] = json!(false); }
@@ -610,13 +632,8 @@ fn timer_sections(t: &Value, done: bool) -> impl Iterator<Item = Sec> {
     focus.then_some(Sec::Timer(false)).into_iter().chain(stopwatch.then_some(Sec::Timer(true)))
 }
 
-fn timer_height(width: f32) -> f32 {
-    crate::tokens::ISLAND_HEAD_H + TIMER_READOUT_H
-        + if width < TIMER_INLINE_W { crate::tokens::CHIP_H + 2.0 * CHIPS_PAD } else { 0.0 }
-}
-
 /// `st` plus `secs` (calendar arithmetic through FILETIME, like util::add_days).
-fn add_secs(st: &SYSTEMTIME, secs: i64) -> SYSTEMTIME {
+pub fn add_secs(st: &SYSTEMTIME, secs: i64) -> SYSTEMTIME {
     unsafe {
         let mut ft = FILETIME::default();
         let _ = SystemTimeToFileTime(st, &mut ft);
@@ -630,8 +647,26 @@ fn add_secs(st: &SYSTEMTIME, secs: i64) -> SYSTEMTIME {
 /// Height of the notifications list: its title, the rows, and the "+N more" chip when the list is cut short.
 fn notifs_h(list: &[Value], more: usize) -> f32 {
     if list.is_empty() { return crate::tokens::ISLAND_HEAD_H + lh(12.5); }
-    let rows: f32 = list.iter().map(|x| crate::tokens::ISLAND_GAP + 2.0 * crate::tokens::SP_S + lh(13.0) * if s(x, "body").is_empty() { 1.0 } else { 2.0 }).sum();
+    let rows: f32 = list.iter().map(|x| crate::tokens::ISLAND_GAP + 2.0 * CARD_PAD + lh(13.0) * if s(x, "body").is_empty() { 1.0 } else { 2.0 }).sum();
     22.0 + rows + if more > 0 { crate::tokens::ISLAND_GAP + crate::tokens::CHIP_H } else { 0.0 }
+}
+
+/// A section's title: small and grey after its icon, or bold on its own in the macOS look.
+pub fn heading(c: &mut Canvas, cx: &Ctx, r: R, icon: &str, title: &str) {
+    if macos::on(&cx.cfg) { return c.text(title, r, txt(13.0, 600), cx.theme.c("onSurface"), Align::Left); }
+    let ink = cx.theme.c("onSurfaceVariant");
+    c.icon(icon, R::new(r.x, r.y + (r.h - 16.0) / 2.0, 16.0, 16.0), ico(16.0, false), ink);
+    c.text(title, R::new(r.x + crate::tokens::ISLAND_TITLE_X, r.y, r.w - crate::tokens::ISLAND_TITLE_X, r.h), txt(12.0, 500), ink, Align::Left);
+}
+
+/// The label, fill and text colour of an agent's state.
+fn state_pill(cx: &Ctx, state: &str) -> (&'static str, Color, Color) {
+    let t = &cx.theme;
+    match state {
+        "waiting" => ("Needs you", t.c("tertiaryContainer"), t.c("onTertiaryContainer")),
+        "working" => ("Working", t.c("secondaryContainer"), t.c("onSecondaryContainer")),
+        _ => ("Idle", t.c("surfaceContainerHigh"), t.c("onSurface")),
+    }
 }
 
 fn chip_w(c: &Canvas, label: &str, icon: bool) -> f32 { crate::tokens::CHIP_PAD + if icon { crate::tokens::CHIP_ICON + crate::tokens::CHIP_ICON_GAP } else { 0.0 } + c.g.measure(label, txt(13.0, 400)).0.ceil() + crate::tokens::CHIP_PAD }
@@ -653,50 +688,17 @@ fn call_h(n: usize, w: f32) -> f32 {
     CALL_HEAD + crate::tokens::SP_S + rows * (FACE_ROW + crate::tokens::SP_S) - crate::tokens::SP_S + crate::tokens::SP_M + crate::tokens::CHIP_H
 }
 
-fn tab_layout(g: &Gfx, width: f32, running: usize, inbox: usize) -> [TabItem; TABS.len()] {
-    use crate::tokens::{CHIP_ICON_GAP, SP_S};
-    let counts = [0, running, inbox, 0, 0, 0];
-    let mut items: [TabItem; TABS.len()] = std::array::from_fn(|k| {
-        let count = counts[k];
-        let label_w = g.measure(TABS[k].0, txt(13.0, 500)).0.ceil() + 2.0;
-        let badge_w = if count > 0 { g.measure(&count.to_string(), txt(11.0, 500)).0.ceil() + 10.0 } else { 0.0 };
-        let w = label_w + if count > 0 { CHIP_ICON_GAP + badge_w } else { 0.0 };
-        TabItem { rect: R::new(0.0, 0.0, w, TABS_H), label_w, badge_w, count, ..Default::default() }
-    });
-    let icon_w = 16.0 + CHIP_ICON_GAP;
-    let full = items.iter().map(|item| item.rect.w + icon_w + 2.0 * SP_S).sum::<f32>() + (items.len() - 1) as f32 * SP_S;
-    if full <= width {
-        for item in &mut items {
-            item.show_icon = true;
-            item.rect.w += icon_w;
-        }
-    }
-    // Fit as many labeled tabs as possible per row and distribute the remaining width as padding. Tabs that need a second
-    // row split evenly, so the last one isn't left alone and stretched.
-    let one_row = items.iter().map(|item| item.rect.w + 3.0 * SP_S).sum::<f32>() - SP_S <= width;
-    let per_row = if one_row { items.len() } else { items.len().div_ceil(2) };
-    let (mut start, mut y) = (0, 0.0);
-    while start < items.len() {
-        let (mut end, mut used) = (start + 1, (items[start].rect.w + 2.0 * SP_S).min(width));
-        while end < items.len() && end - start < per_row {
-            let next = used + SP_S + items[end].rect.w + 2.0 * SP_S;
-            if next > width { break; }
-            used = next;
-            end += 1;
-        }
-        let extra = (width - used) / (end - start) as f32;
-        let mut x = 0.0;
-        for item in &mut items[start..end] {
-            let w = (item.rect.w + 2.0 * SP_S + extra).min(width);
-            item.pad = ((w - item.rect.w) / 2.0).max(0.0);
-            item.rect = R::new(x, y, w, TABS_H);
-            x += item.rect.w + SP_S;
-        }
-        start = end;
-        y += TABS_H + SP_S;
-    }
-    items
+/// Tab `k`'s cell: the six share the row evenly.
+fn tab_rect(width: f32, k: usize) -> R {
+    let w = width / TABS.len() as f32;
+    R::new(k as f32 * w, 0.0, w, TABS_H)
 }
+
+/// The count on a tab. Past 99 it stops growing, so it stays inside its cell.
+fn badge_text(n: usize) -> String { if n > 99 { "99+".into() } else { n.to_string() } }
+
+/// Space under a section: the buttons and the tab row sit close to what they control, the rest get a divider.
+fn gap_after(sec: &Sec) -> f32 { if matches!(sec, Sec::Quick | Sec::Tabs(_)) { crate::tokens::SP_M } else { SEP } }
 
 impl Island {
     fn adapt_width(&self, g: &Gfx) {
@@ -720,13 +722,11 @@ impl Island {
         let ly = Self::lyrics_h(cx);
         let vol = if self.vol_level(cx).is_some() { crate::tokens::ISLAND_VOL_GAP + VOL_H } else { 0.0 };
         if dp(cx, "media") && m.is_some() { v.push((Sec::Media, 92.0 + 22.0 + 60.0 + vol + 20.0 + if ly > 0.0 { crate::tokens::ISLAND_GAP + ly } else { 0.0 })); }
-        if dp(cx, "recording") && recording() { v.push((Sec::Rec, 44.0)); }
         if dp(cx, "clock") && v.is_empty() { v.push((Sec::Idle, 72.0)); }
-        v.push((Sec::Quick, crate::tokens::CHIP_H));
         let width = self.width.get() - 2.0 * PAD;
         if self.tab == TAB_TIMERS && dp(cx, "timer") {
-            v.push((Sec::Countdown, countdown::height(width, cx.countdown.active())));
-            v.extend(timer_sections(&hub::timer(), timer_done().is_some()).map(|sec| (sec, timer_height(width))));
+            v.push((Sec::Countdown, countdown::height(cx.countdown.active())));
+            v.extend(timer_sections(&hub::timer(), timer_done().is_some()).map(|sec| (sec, countdown::FACE_H)));
         }
         if self.tab == TAB_TODO && dp(cx, "todo") { v.push((Sec::Todo, self.todo.height(g, width, TODO_MAX_H))); }
         if dp(cx, "agents") {
@@ -771,22 +771,24 @@ impl Island {
             };
             v.push((Sec::Clips(items, note), h));
         }
-        // the asks stay on top; under them, the tab row and only the open tab's sections
+        let send = crate::localsend_panel::Panel::new(cx);
+        let height = send.height(g, width);
+        v.push((Sec::Send(send), height));
+        // the asks stay on top; under them the buttons every tab shows, the tab row and only the open tab's sections
         let (mut out, rest): (Vec<_>, Vec<_>) = v.into_iter().partition(|p| matches!(p.0, Sec::Ask(_) | Sec::Permit(..)));
         let running: usize = hub::get_json("zor-ui.agents").as_array().map_or(0, |l| l.iter()
             .map(|a| (a["waiting"].as_u64().unwrap_or(0) + a["working"].as_u64().unwrap_or(0)) as usize).sum());
         let inbox = self.notifs.lock().map(|n| n.len()).unwrap_or(0);
-        let tabs = tab_layout(g, width, running, inbox);
-        out.push((Sec::Tabs(tabs), tabs[TABS.len() - 1].rect.y + TABS_H));
-        let shown: Vec<(Sec, f32)> = rest.into_iter().filter(|p| self.in_tab(&p.0)).collect();
+        out.push((Sec::Quick, crate::tokens::CHIP_H));
+        out.push((Sec::Tabs([0, running, inbox, 0, 0, 0, 0]), TABS_H));
+        // files held over the panel show where they go, under any tab
+        let dragging = crate::localsend::drag_hover();
+        let shown: Vec<(Sec, f32)> = rest.into_iter().filter(|p| self.in_tab(&p.0) || dragging && matches!(p.0, Sec::Send(_))).collect();
         if shown.is_empty() {
             out.push((Sec::Empty(TABS[self.tab].2), 16.0));
         } else {
             out.extend(shown);
         }
-        let send = crate::localsend_panel::Panel::new(cx);
-        let height = send.height(g, self.width.get() - 2.0 * PAD);
-        out.push((Sec::Send(send), height));
         out
     }
 
@@ -803,7 +805,7 @@ impl Island {
 
     fn content_h(plan: &[(Sec, f32)]) -> f32 {
         if plan.is_empty() { return 16.0; }
-        plan.iter().map(|p| p.1).sum::<f32>() + SEP * (plan.len() - 1) as f32
+        plan.iter().map(|p| p.1).sum::<f32>() + plan[..plan.len() - 1].iter().map(|p| gap_after(&p.0)).sum::<f32>()
     }
 
     fn art(&mut self, g: &Gfx, m: &media::Media, px: u32) -> Option<Pixmap> {
@@ -819,11 +821,12 @@ impl Island {
         let (t, Some(m)) = (&cx.theme, cx.media.as_ref()) else { return };
         let (w, pos) = (self.width.get() - 2.0 * PAD, self.scrub.get().filter(|_| m.duration > 0.0).map_or(m.now(), |v| v as f64 * m.duration));
         let art = R::new(x, y, 92.0, 92.0);
-        c.rect(art, crate::tokens::ISLAND_ART_R, t.c("secondaryContainer"));
+        c.rect(art, crate::tokens::ISLAND_ART_R, t.c(if self.mac { "surfaceContainer" } else { "secondaryContainer" }));
         match self.art(c.g, m, (92.0 * c.scale).round() as u32) {
             Some(p) => c.clip_round(art, crate::tokens::ISLAND_ART_R, |c| c.image(&p, art, 1.0)),
-            None => c.icon("music_note", art, ico(36.0, true), t.c("onSecondaryContainer")),
+            None => c.icon("music_note", art, ico(36.0, true), t.c(if self.mac { "onSurfaceVariant" } else { "onSecondaryContainer" })),
         }
+        let look = self.mac.then(|| macos::look(cx));
         let ty = y + (92.0 - lh(17.0) - lh(13.0)) / 2.0;
         c.text(&m.title, R::new(x + 106.0, ty, w - 106.0, lh(17.0)), txt(17.0, 500), t.c("onSurface"), Align::Left);
         c.text(&m.artist, R::new(x + 106.0, ty + lh(17.0), w - 106.0, lh(13.0)), txt(13.0, 400), t.c("onSurfaceVariant"), Align::Left);
@@ -835,23 +838,42 @@ impl Island {
         c.text(&ps, R::new(x, sy, pw + 2.0, 22.0), small, t.c("onSurfaceVariant"), Align::Left);
         c.text(&ds, R::new(x + w - dw - 2.0, sy, dw + 2.0, 22.0), small, t.c("onSurfaceVariant"), Align::Right);
         self.seek = R::new(x + pw + crate::tokens::ISLAND_GAP, sy, (w - pw - dw - 2.0 * crate::tokens::ISLAND_GAP).max(10.0), 22.0);
-        ui::wave(c, self.seek, SEEK, if m.duration > 0.0 { (pos / m.duration) as f32 } else { 0.0 }, m.playing, t.c("primary"));
+        let played = if m.duration > 0.0 { (pos / m.duration).clamp(0.0, 1.0) as f32 } else { 0.0 };
+        if let Some(look) = look {
+            let bar = R::new(self.seek.x, sy + 8.0, self.seek.w, 6.0);
+            c.rect(bar, 3.0, look.line);
+            if played > 0.0 { c.rect(R::new(bar.x, bar.y, (bar.w * played).max(6.0), 6.0), 3.0, look.ink); }
+            c.hit(self.seek, SEEK);
+        } else { ui::wave(c, self.seek, SEEK, played, m.playing, t.c("primary")); }
         // controls
         let cy = y + 134.0;
         let cx0 = x + (w - 168.0) / 2.0;
-        ui::icon_btn(c, cx, R::new(cx0, cy + 8.0, crate::tokens::TRANSPORT_BTN, crate::tokens::TRANSPORT_BTN), PREV, "skip_previous", ui::IconKind::Plain, 26.0, true);
+        ui::icon_btn(c, cx, R::new(cx0, cy + 8.0, crate::tokens::TRANSPORT_BTN, crate::tokens::TRANSPORT_BTN), PREV, if self.mac { "fast_rewind" } else { "skip_previous" }, ui::IconKind::Plain, 26.0, true);
         let big = R::new(cx0 + 54.0, cy, 60.0, 60.0);
-        c.rect(big, crate::tokens::ISLAND_ART_R, ui::accent(cx));
-        if c.hit(big, PLAY) { c.rect(big, crate::tokens::ISLAND_ART_R, alpha(t.c("onPrimary"), crate::tokens::HOVER_A)); }
-        c.icon(if m.playing { "pause" } else { "play_arrow" }, big, ico(30.0, true), t.c("onPrimary"));
-        ui::icon_btn(c, cx, R::new(cx0 + 124.0, cy + 8.0, crate::tokens::TRANSPORT_BTN, crate::tokens::TRANSPORT_BTN), NEXT, "skip_next", ui::IconKind::Plain, 26.0, true);
+        let sign = if m.playing { "pause" } else { "play_arrow" };
+        if self.mac { ui::icon_btn(c, cx, big, PLAY, sign, ui::IconKind::Plain, 42.0, true); } else {
+            c.rect(big, crate::tokens::ISLAND_ART_R, ui::accent(cx));
+            if c.hit(big, PLAY) { c.rect(big, crate::tokens::ISLAND_ART_R, alpha(t.c("onPrimary"), crate::tokens::HOVER_A)); }
+            c.icon(sign, big, ico(30.0, true), t.c("onPrimary"));
+        }
+        ui::icon_btn(c, cx, R::new(cx0 + 124.0, cy + 8.0, crate::tokens::TRANSPORT_BTN, crate::tokens::TRANSPORT_BTN), NEXT, if self.mac { "fast_forward" } else { "skip_next" }, ui::IconKind::Plain, 26.0, true);
         // volume of the playing app (master when it isn't in the mixer), under the controls
         self.mix.poll(cx);
         if let Some((level, muted)) = self.vol_level(cx) {
             self.vol_r = R::new(x, cy + 60.0 + crate::tokens::ISLAND_VOL_GAP, w, VOL_H);
             let frac = self.vol.get().unwrap_or(if muted { 0.0 } else { level / 100.0 }).clamp(0.0, 1.0);
-            let label = format!("{}%", (frac * 100.0).round());
-            ui::slider(c, cx, self.vol_r, VOL, Some(if muted { "volume_off" } else { "volume_up" }), frac, &label);
+            if let Some(look) = look {
+                let row = self.vol_r;
+                c.icon(if muted { "volume_off" } else { "volume_mute" }, R::new(x, row.y, VOL_ICON, row.h), ico(17.0, true), look.dim);
+                c.icon("volume_up", R::new(x + w - VOL_ICON, row.y, VOL_ICON, row.h), ico(17.0, true), look.dim);
+                let side = VOL_ICON + crate::tokens::SP_S;
+                self.vol_r = R::new(x + side, row.y + (row.h - 6.0) / 2.0, w - 2.0 * side, 6.0);
+                macos::slider(c, self.vol_r, frac, look);
+                c.hit(R::new(self.vol_r.x, row.y, self.vol_r.w, row.h), VOL);
+            } else {
+                let label = format!("{}%", (frac * 100.0).round());
+                ui::slider(c, cx, self.vol_r, VOL, Some(if muted { "volume_off" } else { "volume_up" }), frac, &label);
+            }
         }
         if lyr > 0.0 { self.lyrics(c, cx, R::new(x, cy + lyrics_top(self.vol_level(cx).is_some()), w, lyr), m, pos); }
     }
@@ -1056,23 +1078,19 @@ impl Island {
         cx.actions.push(Action::Close("island-panel".into()));
     }
 
-    fn rec(&mut self, c: &mut Canvas, cx: &Ctx, x: f32, y: f32) {
+    /// Record and New look, above the tabs so every tab shows them. While recording, the first one stops it and counts.
+    fn quick(&self, c: &mut Canvas, cx: &Ctx, x: f32, y: f32) {
         let t = &cx.theme;
-        let since = hub::get("zor-ui.rec").and_then(|r| r.parse::<f64>().ok()).unwrap_or(0.0);
-        let pulse = 0.25 + 0.75 * (0.5 + 0.5 * (hub::now_ms() / 900.0 * std::f64::consts::PI).cos()) as f32;
-        c.circle(x + 5.0, y + 28.0, 5.0, alpha(t.c("error"), pulse));
-        c.text(&hub::clock((hub::now_ms() - since) / 1000.0), R::new(x + 18.0, y, 220.0, 44.0), txt(44.0, 500), t.c("error"), Align::Left);
-    }
-
-    /// The buttons at the foot of the Now tab.
-    fn quick(&self, c: &mut Canvas, cx: &Ctx, mut x: f32, y: f32) {
-        if dp(cx, "recording") {
-            let on = recording();
-            let (icon, label) = if on { ("stop_circle", "Stop and show") } else { ("screen_record", "Record screen") };
-            x += ui::chip(c, cx, x, y, REC, Some(icon), label, on).w + crate::tokens::SP_S;
-        }
+        let plain = (t.c(crate::tokens::CONTROL_SURFACE), t.c("onSurface"));
         let busy = LOOK_BUSY.load(Ordering::Relaxed);
-        ui::chip(c, cx, x, y, LOOK, Some("style"), if busy { "Changing look…" } else { "New look" }, busy);
+        let mut items = vec![(LOOK, "style", if busy { "Changing look…".to_string() } else { "New look".into() }, plain)];
+        if dp(cx, "recording") {
+            items.insert(0, match rec_since() {
+                Some(at) => (REC, "stop_circle", format!("Stop  {}", hub::clock((hub::now_ms() - at) / 1000.0)), (alpha(t.c("error"), 0.2), t.c("error"))),
+                None => (REC, "screen_record", "Record screen".into(), plain),
+            });
+        }
+        self.buttons(c, cx, x, y, items);
     }
 
     /// A row of equal buttons across the panel: hit id, icon, label, (fill, ink).
@@ -1098,9 +1116,7 @@ impl Island {
         let refused = !call.note.is_empty();
         let count = if refused { call.note.clone() } else { format!("{} in call", call.people.len()) };
         let cw = (c.g.measure(&count, txt(12.0, 400)).0.ceil() + 2.0).min(w * 0.6);
-        let lead = crate::tokens::ISLAND_TITLE_X;
-        c.icon("headset_mic", R::new(x, y + (CALL_HEAD - 16.0) / 2.0, 16.0, 16.0), ico(16.0, false), t.c("onSurfaceVariant"));
-        c.text(&call.name, R::new(x + lead, y, w - lead - cw - crate::tokens::SP_S, CALL_HEAD), txt(12.0, 500), t.c("onSurfaceVariant"), Align::Left);
+        heading(c, cx, R::new(x, y, w - cw - crate::tokens::SP_S, CALL_HEAD), "headset_mic", &call.name);
         c.text(&count, R::new(x + w - cw, y, cw, CALL_HEAD), txt(12.0, 400), t.c(if refused { "error" } else { "onSurfaceVariant" }), Align::Right);
         let top = y + CALL_HEAD + crate::tokens::SP_S;
         let (cols, shown, more) = call_grid(call.people.len(), w);
@@ -1147,35 +1163,32 @@ impl Island {
     }
 
     fn timer(&self, c: &mut Canvas, cx: &Ctx, x: f32, y: f32, sw: bool) {
-        let (t, w) = (&cx.theme, self.width.get() - 2.0 * PAD);
+        let r = R::new(x, y, self.width.get() - 2.0 * PAD, countdown::FACE_H);
         let tm = hub::timer();
-        let done = if sw { None } else { timer_done() };
         let running = if sw { tm["sw"]["running"] == true } else { tm["running"] == true };
-        let phase = tm["phase"].as_str().unwrap_or("focus");
-        let title = match done.as_deref() {
-            Some("focus") => "Focus done: break time",
-            Some(_) => "Break over: focus time",
-            None if sw => "Stopwatch",
-            None => phase_name(phase),
-        };
-        c.icon(if sw { "timer_play" } else { "timer" }, R::new(x, y, 16.0, 16.0), ico(16.0, false), t.c("onSurfaceVariant"));
-        c.text(title, R::new(x + crate::tokens::ISLAND_TITLE_X, y, w - crate::tokens::ISLAND_TITLE_X, 16.0), txt(12.0, 500), t.c("onSurfaceVariant"), Align::Left);
-        let y = y + crate::tokens::ISLAND_HEAD_H;
-        let secs = if sw { hub::sw_elapsed(&tm) } else { hub::left(&tm, &cx.cfg) };
-        let stacked = w < TIMER_INLINE_W;
-        let action_y = y + if stacked { TIMER_READOUT_H + CHIPS_PAD } else { (TIMER_READOUT_H - crate::tokens::CHIP_H) / 2.0 };
-        let (primary, reset) = if sw { (STOPWATCH_A, STOPWATCH_B) } else { (TIMER_A, TIMER_B) };
-        let readout_w = if stacked { w } else { w - chip_w(c, "Resume", true) - chip_w(c, "Reset", true) - 2.0 * crate::tokens::SP_S };
-        c.text(&hub::clock(secs), R::new(x, y, readout_w, TIMER_READOUT_H), txt(36.0, 500), t.c("onSurface"), Align::Left);
-        if done.is_some() {
-            let l = format!("Start {}", phase_name(phase).to_lowercase());
-            ui::chip(c, cx, x + w - chip_w(c, &l, true), action_y, primary, Some("play_arrow"), &l, false);
-        } else {
-            let (la, lb) = (if running { "Pause" } else { "Resume" }, "Reset");
-            let (wa, wb) = (chip_w(c, la, true), chip_w(c, lb, true));
-            ui::chip(c, cx, x + w - wa - crate::tokens::SP_S - wb, action_y, primary, Some(if running { "pause" } else { "play_arrow" }), la, false);
-            ui::chip(c, cx, x + w - wb, action_y, reset, Some("replay"), lb, false);
+        let play = if running { "pause" } else { "play_arrow" };
+        if sw {
+            let secs = hub::sw_elapsed(&tm);
+            // the ring goes round once a minute, like a second hand
+            let f = countdown::Face { icon: "timer_play", title: if running { "Stopwatch" } else { "Stopwatch paused" }, time: &hub::clock(secs), note: "", left: (secs.floor() % 60.0 / 60.0) as f32, live: running };
+            countdown::face(c, cx, r, &f, &[(STOPWATCH_B, "replay"), (STOPWATCH_A, play)], None);
+            return;
         }
+        let phase = tm["phase"].as_str().unwrap_or("focus");
+        let icon = if phase == "focus" { "center_focus_strong" } else { "coffee" };
+        let (left, whole) = (hub::left(&tm, &cx.cfg), hub::minutes(&cx.cfg, phase) * 60.0);
+        let time = hub::clock(left);
+        if let Some(done) = timer_done() {
+            let title = if done == "focus" { "Focus done" } else { "Break over" };
+            let note = format!("Next: {}", phase_name(phase).to_lowercase());
+            let f = countdown::Face { icon, title, time: &time, note: &note, left: 1.0, live: true };
+            countdown::face(c, cx, r, &f, &[(TIMER_A, "play_arrow")], None);
+            return;
+        }
+        let title = focus_title(phase, tm["cycle"].as_i64().unwrap_or(0), cx.cfg.get("timer.cycles").as_i64().unwrap_or(4));
+        let note = if running { countdown::ends_at(cx, left) } else { "Paused".into() };
+        let f = countdown::Face { icon, title: &title, time: &time, note: &note, left: (left / whole.max(1.0)) as f32, live: running };
+        countdown::face(c, cx, r, &f, &[(TIMER_B, "replay"), (TIMER_A, play)], None);
     }
 
     fn idle(&mut self, c: &mut Canvas, cx: &Ctx, x: f32, y: f32) {
@@ -1195,8 +1208,7 @@ impl Island {
 
     fn agents(&mut self, c: &mut Canvas, cx: &Ctx, x: f32, y: f32, list: &[Value], counts: (usize, usize, usize)) {
         let (t, w) = (&cx.theme, self.width.get() - 2.0 * PAD);
-        c.icon("smart_toy", R::new(x, y, 16.0, 16.0), ico(16.0, false), t.c("onSurfaceVariant"));
-        c.text("AI agents", R::new(x + crate::tokens::ISLAND_TITLE_X, y, w - crate::tokens::ISLAND_TITLE_X, 16.0), txt(12.0, 500), t.c("onSurfaceVariant"), Align::Left);
+        heading(c, cx, R::new(x, y, w, 16.0), "smart_toy", "AI agents");
         if list.iter().any(|a| a["state"] == "waiting") {
             let tw = c.g.measure("Dismiss", txt(12.0, 500)).0.ceil();
             let b = R::new(x + w - (crate::tokens::ISLAND_BTN_PAD + 16.0 + crate::tokens::SP_XS + tw + crate::tokens::ISLAND_BTN_PAD), y - 3.0, crate::tokens::ISLAND_BTN_PAD + 16.0 + crate::tokens::SP_XS + tw + crate::tokens::ISLAND_BTN_PAD, 22.0);
@@ -1218,11 +1230,7 @@ impl Island {
             if has_chevron(a) {
                 if c.hit(head, AGENT_TOGGLE + k) { c.rect(head, crate::tokens::ISLAND_PILL_R, alpha(t.c("onSurface"), 0.06)); }
             }
-            let (pill, bg, fg) = match state.as_str() {
-                "waiting" => ("Needs you", t.c("tertiaryContainer"), t.c("onTertiaryContainer")),
-                "working" => ("Working", t.c("secondaryContainer"), t.c("onSecondaryContainer")),
-                _ => ("Idle", t.c("surfaceContainerHigh"), t.c("onSurface")),
-            };
+            let (pill, bg, fg) = state_pill(cx, &state);
             let pw = c.g.measure(pill, txt(11.0, 400)).0.ceil() + 2.0 * crate::tokens::SP_S;
             let lw = c.g.measure(&label, txt(13.0, 500)).0.ceil() + 2.0;
             // the name starts at the left edge, then the model; the chevron follows the model
@@ -1276,27 +1284,32 @@ impl Island {
         }
     }
 
-    fn tabs(&self, c: &mut Canvas, cx: &Ctx, x: f32, y: f32, items: &[TabItem; TABS.len()]) {
-        let t = &cx.theme;
-        let icon_gap = crate::tokens::CHIP_ICON_GAP;
-        for (k, &TabItem { rect, pad, label_w, badge_w, count, show_icon }) in items.iter().enumerate() {
+    fn tabs(&self, c: &mut Canvas, cx: &Ctx, x: f32, y: f32, counts: &[usize; TABS.len()]) {
+        let (t, w) = (&cx.theme, self.width.get() - 2.0 * PAD);
+        let radius = crate::tokens::CARD_R;
+        if self.mac { c.rect(R::new(x, y, w, TABS_H), radius, t.c("surfaceContainer")); } // one segmented control; the chosen segment stands out of its track
+        // a panel too narrow for every label shows the icons alone
+        let font = txt(10.5, 500);
+        let labeled = TABS.iter().all(|tab| c.g.measure(tab.0, font).0 <= tab_rect(w, 0).w - TAB_LABEL_ROOM);
+        for (k, &count) in counts.iter().enumerate() {
             let (label, icon, _) = TABS[k];
-            let r = R::new(x + rect.x, y + rect.y, rect.w, rect.h);
+            let cell = tab_rect(w, k);
+            let r = R::new(x + cell.x, y, cell.w, cell.h);
             let hover = c.hit(r, TAB + k as u32);
             let on = self.tab == k;
-            if on { c.rect(r, TABS_H / 2.0, t.c("secondaryContainer")); }
-            else if hover { c.rect(r, TABS_H / 2.0, alpha(t.c("onSurface"), 0.08)); }
-            let fg = if on { t.c("onSecondaryContainer") } else { t.c("onSurfaceVariant") };
-            let mut sx = r.x + pad;
-            if show_icon {
-                c.icon(icon, R::new(sx, r.y + (TABS_H - 16.0) / 2.0, 16.0, 16.0), ico(16.0, false), fg);
-                sx += 16.0 + icon_gap;
-            }
-            c.text(label, R::new(sx, r.y, label_w, TABS_H), txt(13.0, 500), fg, Align::Left);
+            let seg = R::new(r.x + 2.0, r.y + 2.0, r.w - 4.0, r.h - 4.0);
+            if on { c.rect(seg, radius - 2.0, if !self.mac { t.c("secondaryContainer") } else if macos::look(cx).dark { 0x47FFFFFF } else { 0xFFFFFFFF }); }
+            else if hover { c.rect(seg, radius - 2.0, alpha(t.c("onSurface"), crate::tokens::HOVER_A)); }
+            let fg = t.c(if !on { "onSurfaceVariant" } else if self.mac { "onSurface" } else { "onSecondaryContainer" });
+            let top = r.y + if labeled { 6.0 } else { (TABS_H - TAB_ICON) / 2.0 };
+            c.icon(icon, R::new(r.x, top, r.w, TAB_ICON), ico(TAB_ICON, on), fg);
+            if labeled { c.text(label, R::new(seg.x, top + TAB_ICON, seg.w, TAB_LABEL_H), font, fg, Align::Center); }
             if count > 0 {
-                let b = R::new(sx + label_w + icon_gap, r.y + (TABS_H - 16.0) / 2.0, badge_w, 16.0);
+                let n = badge_text(count);
+                let bw = (c.g.measure(&n, txt(10.0, 600)).0.ceil() + 8.0).max(16.0);
+                let b = R::new((r.x + r.w / 2.0 + 5.0).min(seg.x + seg.w - bw), r.y + 4.0, bw, 16.0);
                 c.rect(b, crate::tokens::ISLAND_BADGE_R, t.c("primary"));
-                c.text(&count.to_string(), b, txt(11.0, 500), t.c("onPrimary"), Align::Center);
+                c.text(&n, b, txt(10.0, 600), t.c("onPrimary"), Align::Center);
             }
         }
     }
@@ -1345,11 +1358,7 @@ impl Island {
     fn session_body(&self, c: &mut Canvas, cx: &Ctx, x: f32, y: f32, w: f32, sess: &Value, now: f64) -> f32 {
         let t = &cx.theme;
         let state = s(sess, "state");
-        let (pill, bg, fg) = match state.as_str() {
-            "waiting" => ("Needs you", t.c("tertiaryContainer"), t.c("onTertiaryContainer")),
-            "working" => ("Working", t.c("secondaryContainer"), t.c("onSecondaryContainer")),
-            _ => ("Idle", t.c("surfaceContainerHigh"), t.c("onSurface")),
-        };
+        let (pill, bg, fg) = state_pill(cx, &state);
         // the folder's name, or the session id when the agent sent no folder
         let folder = Some(s(sess, "cwd")).filter(|p| !p.is_empty()).map_or(s(sess, "id"), |p| {
             p.rsplit(['/', '\\']).find(|x| !x.is_empty()).unwrap_or("").to_string()
@@ -1395,8 +1404,7 @@ impl Island {
     fn notifs(&mut self, c: &mut Canvas, cx: &Ctx, x: f32, y: f32, list: &[Value], more: usize) {
         let (t, w) = (&cx.theme, self.width.get() - 2.0 * PAD);
         let hh = if list.is_empty() { 16.0 } else { 22.0 };
-        c.icon("notifications", R::new(x, y + (hh - 16.0) / 2.0, 16.0, 16.0), ico(16.0, false), t.c("onSurfaceVariant"));
-        c.text("Notifications", R::new(x + crate::tokens::ISLAND_TITLE_X, y, w - crate::tokens::ISLAND_TITLE_X, hh), txt(12.0, 500), t.c("onSurfaceVariant"), Align::Left);
+        heading(c, cx, R::new(x, y, w, hh), "notifications", "Notifications");
         if !list.is_empty() {
             let tw = c.g.measure("Clear all", txt(12.0, 500)).0.ceil();
             let b = R::new(x + w - (crate::tokens::ISLAND_BTN_PAD + 16.0 + crate::tokens::SP_XS + tw + crate::tokens::ISLAND_BTN_PAD), y, crate::tokens::ISLAND_BTN_PAD + 16.0 + crate::tokens::SP_XS + tw + crate::tokens::ISLAND_BTN_PAD, 22.0);
@@ -1409,16 +1417,16 @@ impl Island {
         let now = hub::now_ms() / 1000.0;
         for (i, n) in list.iter().enumerate() {
             let body = s(n, "body");
-            let h = 2.0 * crate::tokens::SP_S + lh(13.0) * if body.is_empty() { 1.0 } else { 2.0 };
+            let h = 2.0 * CARD_PAD + lh(13.0) * if body.is_empty() { 1.0 } else { 2.0 };
             let r = R::new(x, y, w, h);
             let over = c.hit(r, NOTIF + i as u32);
             c.rect(r, crate::tokens::CARD_R, t.c(if over { "surfaceContainer" } else { "surfaceContainerLow" }));
             let ago = ago(now, n["time"].as_f64().unwrap_or(now));
             let aw = c.g.measure(&ago, txt(11.0, 400)).0.ceil();
-            c.text(&ago, R::new(r.x + w - crate::tokens::ISLAND_ROW_PAD - aw - 2.0, r.y + crate::tokens::SP_S, aw + 4.0, lh(11.0)), txt(11.0, 400), t.c("onSurfaceVariant"), Align::Right);
-            let tw = w - 2.0 * crate::tokens::ISLAND_ROW_PAD - aw - crate::tokens::ISLAND_GAP;
-            c.text(&format!("{} · {}", s(n, "app"), s(n, "title")), R::new(r.x + crate::tokens::ISLAND_ROW_PAD, r.y + crate::tokens::SP_S, tw, lh(13.0)), txt(13.0, 500), t.c("onSurface"), Align::Left);
-            if !body.is_empty() { c.text(&body, R::new(r.x + crate::tokens::ISLAND_ROW_PAD, r.y + crate::tokens::SP_S + lh(13.0), tw, lh(13.0)), txt(13.0, 400), t.c("onSurfaceVariant"), Align::Left); }
+            c.text(&ago, R::new(r.x + w - CARD_PAD - aw - 2.0, r.y + CARD_PAD, aw + 4.0, lh(11.0)), txt(11.0, 400), t.c("onSurfaceVariant"), Align::Right);
+            let tw = w - 2.0 * CARD_PAD - aw - crate::tokens::ISLAND_GAP;
+            c.text(&format!("{} · {}", s(n, "app"), s(n, "title")), R::new(r.x + CARD_PAD, r.y + CARD_PAD, tw, lh(13.0)), txt(13.0, 500), t.c("onSurface"), Align::Left);
+            if !body.is_empty() { c.text(&body, R::new(r.x + CARD_PAD, r.y + CARD_PAD + lh(13.0), tw, lh(13.0)), txt(13.0, 400), t.c("onSurfaceVariant"), Align::Left); }
             y += h + crate::tokens::ISLAND_GAP;
         }
         // the rest live in the right sidebar's Notifications tab
@@ -1479,8 +1487,7 @@ impl Island {
     fn clips_sec(&mut self, c: &mut Canvas, cx: &Ctx, x: f32, y: f32, list: &[Value], note: &str) {
         let (t, w) = (&cx.theme, self.width.get() - 2.0 * PAD);
         let hh = if list.is_empty() { 16.0 } else { 22.0 };
-        c.icon("content_paste", R::new(x, y + (hh - 16.0) / 2.0, 16.0, 16.0), ico(16.0, false), t.c("onSurfaceVariant"));
-        c.text("Clipboard", R::new(x + crate::tokens::ISLAND_TITLE_X, y, w - crate::tokens::ISLAND_TITLE_X, hh), txt(12.0, 500), t.c("onSurfaceVariant"), Align::Left);
+        heading(c, cx, R::new(x, y, w, hh), "content_paste", "Clipboard");
         let mut y = y + hh + crate::tokens::ISLAND_GAP;
         if list.is_empty() {
             let nh = c.g.measure_wrapped(note, txt(12.5, 400), w);
@@ -1508,7 +1515,10 @@ impl Island {
                 c.text("Image", R::new(tx, r.y + CARD_PAD, tw, lh(13.0)), txt(13.0, 500), t.c("onSurface"), Align::Left);
             } else {
                 c.icon("notes", bx, ico(24.0, false), t.c("onSurfaceVariant"));
-                c.para(&clip_text(&s(it, "text")), R::new(tx, r.y + CARD_PAD, tw, clip_text_h()), txt(13.0, 400), t.c("onSurface"), Align::Left);
+                let text = clip_text(&s(it, "text"));
+                let th = c.g.measure_wrapped(&text, txt(13.0, 400), tw).min(clip_text_h()); // one line sits level with its icon
+                let tr = R::new(tx, r.y + (h - th) / 2.0, tw, th);
+                c.clip_round(tr, 0.0, |c| c.para(&text, tr, txt(13.0, 400), t.c("onSurface"), Align::Left)); // a narrow panel wraps it past two lines
             }
             y += h + crate::tokens::ISLAND_GAP;
         }
@@ -1527,6 +1537,7 @@ impl Island {
     fn fetch_clips(&mut self, cx: &Ctx) {
         if self.clip_seen == Some(cx.clip_seq) || !dp(cx, "clipboard") { return; }
         self.clip_seen = Some(cx.clip_seq);
+        if let Some((_, clips)) = sample_rows() { self.clips = Arc::new(Mutex::new(Some(clips))); return; }
         let slot = self.clips.clone();
         std::thread::spawn(move || {
             let r = read_clips();
@@ -1538,6 +1549,7 @@ impl Island {
     fn fetch_notifs(&mut self, cx: &Ctx) {
         if self.asked || !dp(cx, "notifications") { return; }
         self.asked = true;
+        if let Some((notifs, _)) = sample_rows() { self.notifs = Arc::new(Mutex::new(notifs)); return; }
         let (cfg, slot) = (Config(cx.cfg.0.clone()), self.notifs.clone());
         std::thread::spawn(move || {
             let r = crate::proc::bridge(&cfg, "notifications", &[]);
@@ -1545,6 +1557,21 @@ impl Island {
             app::post(Box::new(|_| {})); // repaint
         });
     }
+}
+
+/// `--render` (ZORUI_SAMPLE) draws made-up notifications and clips, so a picture never holds the user's own.
+fn sample_rows() -> Option<(Vec<Value>, Value)> {
+    std::env::var_os("ZORUI_SAMPLE")?;
+    let at = |mins: f64| hub::now_ms() / 1000.0 - mins * 60.0;
+    Some((vec![
+        json!({ "app": "Discord", "title": "Design team", "body": "The new build is ready to try whenever you are.", "time": at(2.0) }),
+        json!({ "app": "Calendar", "title": "Standup", "body": "", "time": at(11.0) }),
+        json!({ "app": "Mail", "title": "A subject line long enough to be cut before the time", "body": "Hello", "time": at(95.0) }),
+        json!({ "app": "Mail", "title": "Hidden by the count", "body": "", "time": at(96.0) }),
+    ], json!({ "items": [
+        { "text": "cargo test --bin zorui", "time": at(1.0) },
+        { "text": "A longer clip that wraps onto its second line and then gets cut off there by the row", "time": at(47.0) },
+    ] })))
 }
 
 pub fn paint_panel(c: &mut Canvas, cx: &Ctx, r: R) {
@@ -1560,72 +1587,27 @@ impl View for Island {
     /// The scroll areas only take the wheel: the whole-panel one would otherwise show the hand everywhere.
     fn hand(&self, id: u32) -> bool { !matches!(id, 0 | PANEL_SCROLL | CHOICE_SCROLL | LYRICS | ASK_Q | NOTIF_BODY | todo::LIST | countdown::FIELD) }
     fn size(&self, g: &Gfx, cx: &Ctx, _: f32) -> (f32, f32) {
-        self.adapt_width(g);
-        (self.width.get() + 2.0 * crate::tokens::ISLAND_SHADOW_ROOM, (Self::content_h(&self.plan(g, cx)) + 2.0 * PAD + 2.0 * crate::tokens::ISLAND_SHADOW_ROOM).min(self.max_h))
+        let mut size = (0.0, 0.0);
+        let (side, above) = self.room();
+        let mut fit = || {
+            self.adapt_width(g);
+            size = (self.width.get() + 2.0 * side, (Self::content_h(&self.plan(g, cx)) + 2.0 * PAD + above + side).min(self.max_h));
+        };
+        if self.mac { macos::measure(g, fit) } else { fit() }
+        size
     }
+    fn wants_behind(&self) -> bool { self.mac }
+    fn behind(&mut self, screen: Option<Pixmap>) { self.back = screen; self.glass_px = (0, 0); }
     fn key(&self, _: &Ctx) -> String { format!("{} {}", (hub::now_ms() / 1000.0) as u64, discord_call::rev()) }
     fn frame_ms(&self) -> u32 {
         self.frames.get()
     }
 
     fn paint(&mut self, c: &mut Canvas, cx: &Ctx) {
-        self.adapt_width(c.g);
-        self.take_banner_notif();
-        self.fetch_notifs(cx);
-        self.fetch_clips(cx);
-        // A new prompt resets selection and scroll, including within the same session.
-        let sess = crate::bridge::permit::pending().map(|p| format!("{}:{}:{}", p.1, p.2, p.3)).unwrap_or_default();
-        if sess != self.picks_for { self.picks.clear(); self.picks_for = sess; self.choice_scroll = Default::default(); self.panel_scroll = Default::default(); }
-        let plan = self.plan(c.g, cx);
-        let (h, x) = ((Self::content_h(&plan) + 2.0 * PAD).min(self.max_h - 24.0), crate::tokens::ISLAND_SHADOW_ROOM + PAD);
-        paint_panel(c, cx, R::new(crate::tokens::ISLAND_SHADOW_ROOM, crate::tokens::ISLAND_SHADOW_ROOM, self.width.get(), h));
-        let lyr = Self::lyrics_h(cx);
-        let mut y = crate::tokens::ISLAND_SHADOW_ROOM + PAD;
-        let asking = |p: &(Sec, f32)| matches!(p.0, Sec::Ask(_) | Sec::Permit(..));
-        if !plan.iter().any(asking) && !self.reply.text.is_empty() { self.reply.set(""); self.reply_focus = false; } // answered by voice: the box starts empty next time
-        self.frames.set(if plan.iter().any(|p| matches!(p.0, Sec::Media)) && cx.media.as_ref().is_some_and(|m| m.playing) { 50 } else if plan.iter().any(|p| matches!(p.0, Sec::Rec)) { 100 }
-            else if self.countdown.editing() || self.todo.focus || ((self.reply_focus || crate::pill::active()) && plan.iter().any(asking)) { 500 } else { 0 }); // the carets blink, the mic fills while listening
-        if plan.is_empty() {
-            c.text("Nothing to show. Pick sections in Settings > Dynamic Island", R::new(x, y, self.width.get() - 2.0 * PAD, 16.0), txt(12.5, 400), cx.theme.c("onSurfaceVariant"), Align::Left);
-        }
-        self.panel_full = Self::content_h(&plan);
-        self.panel_view = (h - 2.0 * PAD).max(1.0);
-        // the viewport reaches into the right padding (up to the 1 px border) so the scrollbar sits there, clear of the sections
-        let viewport = R::new(x, y, self.width.get() - PAD - 1.0, self.panel_view);
-        c.hit(viewport, PANEL_SCROLL);
-        let mut scroll = std::mem::take(&mut self.panel_scroll);
-        let hit_start = c.hits.len();
-        scroll.region(c, cx, viewport, self.panel_full, |c, top| {
-            y = top;
-            for (i, (sec, sh)) in plan.iter().enumerate() {
-                if i > 0 {
-                    c.rect(R::new(x, y - SEP / 2.0, self.width.get() - 2.0 * PAD, 1.0), 0.0, alpha(cx.theme.c("outlineVariant"), 0.4));
-                }
-                match sec {
-                    Sec::Ask(q) => self.ask(c, cx, x, y, q, None),
-                    Sec::Permit(head, q, choice) if choice.is_null() => self.ask(c, cx, x, y, q, Some(head.as_str())),
-                    Sec::Permit(head, _, choice) => self.permit_choice(c, cx, x, y, head, choice),
-                    Sec::Call(call) => self.call(c, cx, x, y, call),
-                    Sec::Media => self.now_playing(c, cx, x, y, lyr),
-                    Sec::Rec => self.rec(c, cx, x, y),
-                    Sec::Timer(sw) => self.timer(c, cx, x, y, *sw),
-                    Sec::Countdown => self.countdown.paint(c, cx, x, y, self.width.get() - 2.0 * PAD),
-                    Sec::Todo => self.todo.paint(c, cx, R::new(x, y, self.width.get() - 2.0 * PAD, *sh)),
-                    Sec::Idle => self.idle(c, cx, x, y),
-                    Sec::Quick => self.quick(c, cx, x, y),
-                    Sec::Tabs(items) => self.tabs(c, cx, x, y, items),
-                    Sec::Empty(msg) => c.text(*msg, R::new(x, y, self.width.get() - 2.0 * PAD, 16.0), txt(12.5, 400), cx.theme.c("onSurfaceVariant"), Align::Left),
-                    Sec::Agents(l, counts) => self.agents(c, cx, x, y, l, *counts),
-                    Sec::Notifs(l, more) => self.notifs(c, cx, x, y, l, *more),
-                    Sec::NotifDetail(n) => self.notif_detail(c, cx, x, y, n),
-                    Sec::Clips(l, note) => self.clips_sec(c, cx, x, y, l, note),
-                    Sec::Send(send) => send.paint(c, cx, x, y, self.width.get() - 2.0 * PAD),
-                }
-                y += sh + SEP;
-            }
-        });
-        clip_hits(c, hit_start, viewport);
-        self.panel_scroll = scroll;
+        if !self.mac { return self.paint_sections(c, cx); }
+        let was = crate::conf::set_preview(Some(macos::palette(macos::look(cx))));
+        macos::with_font(c, |c| self.paint_sections(c, cx));
+        crate::conf::set_preview(was);
     }
 
     fn input(&mut self, ev: Input, cx: &mut Ctx) {
@@ -1648,7 +1630,7 @@ impl View for Island {
         }
         let id = cx.media.as_ref().map(|m| m.id.clone()).unwrap_or_default();
         match ev {
-            Input::Files(_, paths) => crate::localsend::drop_files(paths, cx),
+            Input::Files(_, paths) => { self.select_tab(TAB_FILES); crate::localsend::drop_files(paths, cx) }
             Input::Click(i, Btn::Left) => match i {
                 SEND_REFRESH => crate::localsend::refresh(),
                 i if (SEND_PHONE..SEND_PHONE + SEND_PHONE_MAX as u32).contains(&i) => crate::localsend::choose((i - SEND_PHONE) as usize, cx),
@@ -1781,6 +1763,77 @@ impl View for Island {
 }
 
 impl Island {
+    fn paint_sections(&mut self, c: &mut Canvas, cx: &Ctx) {
+        self.adapt_width(c.g);
+        self.take_banner_notif();
+        self.fetch_notifs(cx);
+        self.fetch_clips(cx);
+        // A new prompt resets selection and scroll, including within the same session.
+        let sess = crate::bridge::permit::pending().map(|p| format!("{}:{}:{}", p.1, p.2, p.3)).unwrap_or_default();
+        if sess != self.picks_for { self.picks.clear(); self.picks_for = sess; self.choice_scroll = Default::default(); self.panel_scroll = Default::default(); }
+        let plan = self.plan(c.g, cx);
+        let (side, above) = self.room();
+        let (h, x) = ((Self::content_h(&plan) + 2.0 * PAD).min(self.max_h - above - side), side + PAD);
+        let panel = R::new(side, above, self.width.get(), h);
+        if self.mac { self.paint_glass(c, cx, panel) } else { paint_panel(c, cx, panel) }
+        let lyr = Self::lyrics_h(cx);
+        let mut y = above + PAD;
+        let asking = |p: &(Sec, f32)| matches!(p.0, Sec::Ask(_) | Sec::Permit(..));
+        if !plan.iter().any(asking) && !self.reply.text.is_empty() { self.reply.set(""); self.reply_focus = false; } // answered by voice: the box starts empty next time
+        self.frames.set(if plan.iter().any(|p| matches!(p.0, Sec::Media)) && cx.media.as_ref().is_some_and(|m| m.playing) { 50 }
+            else if self.countdown.editing() || self.todo.focus || ((self.reply_focus || crate::pill::active()) && plan.iter().any(asking)) { 500 } else { 0 }); // the carets blink, the mic fills while listening
+        if plan.is_empty() {
+            c.text("Nothing to show. Pick sections in Settings > Dynamic Island", R::new(x, y, self.width.get() - 2.0 * PAD, 16.0), txt(12.5, 400), cx.theme.c("onSurfaceVariant"), Align::Left);
+        }
+        self.panel_full = Self::content_h(&plan);
+        self.panel_view = (h - 2.0 * PAD).max(1.0);
+        // the viewport reaches into the right padding (up to the 1 px border) so the scrollbar sits there, clear of the sections
+        let viewport = R::new(x, y, self.width.get() - PAD - 1.0, self.panel_view);
+        c.hit(viewport, PANEL_SCROLL);
+        let mut scroll = std::mem::take(&mut self.panel_scroll);
+        let hit_start = c.hits.len();
+        scroll.region(c, cx, viewport, self.panel_full, |c, top| {
+            y = top;
+            for (i, (sec, sh)) in plan.iter().enumerate() {
+                if i > 0 && gap_after(&plan[i - 1].0) == SEP {
+                    c.rect(R::new(x, y - SEP / 2.0, self.width.get() - 2.0 * PAD, 1.0), 0.0, alpha(cx.theme.c("outlineVariant"), 0.4));
+                }
+                match sec {
+                    Sec::Ask(q) => self.ask(c, cx, x, y, q, None),
+                    Sec::Permit(head, q, choice) if choice.is_null() => self.ask(c, cx, x, y, q, Some(head.as_str())),
+                    Sec::Permit(head, _, choice) => self.permit_choice(c, cx, x, y, head, choice),
+                    Sec::Call(call) => self.call(c, cx, x, y, call),
+                    Sec::Media => self.now_playing(c, cx, x, y, lyr),
+                    Sec::Timer(sw) => self.timer(c, cx, x, y, *sw),
+                    Sec::Countdown => self.countdown.paint(c, cx, x, y, self.width.get() - 2.0 * PAD),
+                    Sec::Todo => self.todo.paint(c, cx, R::new(x, y, self.width.get() - 2.0 * PAD, *sh)),
+                    Sec::Idle => self.idle(c, cx, x, y),
+                    Sec::Quick => self.quick(c, cx, x, y),
+                    Sec::Tabs(counts) => self.tabs(c, cx, x, y, counts),
+                    Sec::Empty(msg) => c.text(*msg, R::new(x, y, self.width.get() - 2.0 * PAD, 16.0), txt(12.5, 400), cx.theme.c("onSurfaceVariant"), Align::Left),
+                    Sec::Agents(l, counts) => self.agents(c, cx, x, y, l, *counts),
+                    Sec::Notifs(l, more) => self.notifs(c, cx, x, y, l, *more),
+                    Sec::NotifDetail(n) => self.notif_detail(c, cx, x, y, n),
+                    Sec::Clips(l, note) => self.clips_sec(c, cx, x, y, l, note),
+                    Sec::Send(send) => send.paint(c, cx, x, y, self.width.get() - 2.0 * PAD),
+                }
+                y += sh + gap_after(sec);
+            }
+        });
+        clip_hits(c, hit_start, viewport);
+        self.panel_scroll = scroll;
+    }
+
+    /// The panel as Liquid Glass, over the part of the screen behind it that it covers at its present height.
+    fn paint_glass(&mut self, c: &mut Canvas, cx: &Ctx, r: R) {
+        let px = ((c.w * c.scale).round() as i32, (c.h * c.scale).round() as i32);
+        if self.glass_px != px {
+            self.glass_px = px;
+            if let Some(part) = self.back.as_ref().and_then(|b| macos::crop(b, 0, 0, px)) { self.glass.set(part); }
+        }
+        self.glass.paint(c, macos::look(cx), &[(r, panel_radius(&cx.cfg))]);
+    }
+
     fn select_tab(&mut self, tab: usize) {
         if self.tab != tab {
             self.panel_scroll = Default::default();
@@ -1911,7 +1964,7 @@ mod tests {
         let many = json!({ "label": "Claude", "usage": {}, "sessions": vec![idle.clone(); 7] });
         assert_eq!(agent_h(&many, true), 18.0 + SESS_LEAD + 5.0 * idle_card + BLOCK_GAP + lh(12.0) + AGENT_GAP, "only 5 sessions are drawn, then +N more");
         assert_eq!(agents_h(&[], &[]), AGENTS_HEAD + CHIPS_ROW + CHIPS_TO_AGENTS);
-        assert_eq!(agents_h(&[json!({ "label": "Claude", "sessions": [] })], &["Claude".to_string()]), AGENTS_HEAD + CHIPS_ROW + CHIPS_TO_AGENTS + 18.0 + AGENT_GAP);
+        assert_eq!(agents_h(&[json!({ "label": "Claude", "sessions": [] })], &["Claude".to_string()]), AGENTS_HEAD + CHIPS_ROW + CHIPS_TO_AGENTS + 18.0, "no gap under the last agent");
     }
 
     #[test]
@@ -1965,7 +2018,7 @@ mod tests {
     fn each_tab_shows_its_own_sections_and_asks_stay_out_of_the_tabs() {
         let mut island = Island::new((0.0, 0.0));
         island.tab = 0;
-        assert!(island.in_tab(&Sec::Media) && island.in_tab(&Sec::Rec) && island.in_tab(&Sec::Idle) && island.in_tab(&Sec::Quick));
+        assert!(island.in_tab(&Sec::Media) && island.in_tab(&Sec::Idle));
         assert!(!island.in_tab(&Sec::Timer(false)) && !island.in_tab(&Sec::Timer(true)) && !island.in_tab(&Sec::Countdown));
         assert!(!island.in_tab(&Sec::Agents(vec![], (0, 0, 0))));
         island.tab = 1;
@@ -1977,9 +2030,13 @@ mod tests {
         assert!(island.in_tab(&Sec::Clips(vec![], String::new())) && !island.in_tab(&Sec::Media) && !island.in_tab(&Sec::Notifs(vec![], 0)));
         island.tab = TAB_TIMERS;
         assert!(island.in_tab(&Sec::Timer(false)) && island.in_tab(&Sec::Timer(true)) && island.in_tab(&Sec::Countdown));
-        assert!(!island.in_tab(&Sec::Media) && !island.in_tab(&Sec::Rec) && !island.in_tab(&Sec::Idle));
+        assert!(!island.in_tab(&Sec::Media) && !island.in_tab(&Sec::Idle));
         island.tab = TAB_TODO;
         assert!(island.in_tab(&Sec::Todo) && !island.in_tab(&Sec::Countdown) && !island.in_tab(&Sec::Media));
+        let send = || Sec::Send(crate::localsend_panel::Panel::new(&Ctx::new(false)));
+        assert!(!island.in_tab(&send()));
+        island.tab = TAB_FILES;
+        assert!(island.in_tab(&send()) && !island.in_tab(&Sec::Todo));
         assert!(!island.in_tab(&Sec::Ask("Question".into())));
     }
 
@@ -2009,7 +2066,11 @@ mod tests {
         island.input(Input::Key { vk: 9, ctrl: true, shift: false, alt: false }, &mut cx);
         assert_eq!(island.tab, TAB_TODO);
         island.input(Input::Key { vk: 9, ctrl: true, shift: false, alt: false }, &mut cx);
+        assert_eq!(island.tab, TAB_FILES);
+        island.input(Input::Key { vk: 9, ctrl: true, shift: false, alt: false }, &mut cx);
         assert_eq!(island.tab, 0);
+        island.input(Input::Key { vk: 9, ctrl: true, shift: true, alt: false }, &mut cx);
+        assert_eq!(island.tab, TAB_FILES);
         island.input(Input::Key { vk: 9, ctrl: true, shift: true, alt: false }, &mut cx);
         assert_eq!(island.tab, TAB_TODO);
         island.input(Input::Key { vk: 9, ctrl: true, shift: true, alt: false }, &mut cx);
@@ -2025,32 +2086,77 @@ mod tests {
     }
 
     #[test]
-    fn tab_row_keeps_every_hit_inside_the_panel_with_badges() {
+    fn the_tabs_share_one_row_and_their_labels_fit() {
         unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED); }
         let g = Gfx::new(&crate::conf::pack_dir().join(r"assets\fonts"), &std::env::temp_dir()).unwrap();
-        let normal = crate::tokens::ISLAND_W - 2.0 * PAD;
-        for width in [normal, 220.0] {
-            let items = tab_layout(&g, width, 12, 123);
-            assert_eq!(items[1].count, 12);
-            assert_eq!(items[2].count, 123);
-            assert!(items[TAB_TIMERS].rect.y > 0.0, "badges push six tabs onto a second row");
-            if width == normal { assert_eq!(items.iter().filter(|i| i.rect.y == 0.0).count(), 3, "the rows split evenly"); }
-            for (k, item) in items.iter().enumerate() {
-                let r = item.rect;
-                assert!(r.x + r.w <= width + 0.5);
-                assert!(item.pad >= crate::tokens::SP_S - 0.5);
-                for other in &items[..k] {
-                    assert!(other.rect.y + other.rect.h <= r.y || other.rect.x + other.rect.w <= r.x);
-                }
+        let width = crate::tokens::ISLAND_W - 2.0 * PAD;
+        for (k, (label, ..)) in TABS.iter().enumerate() {
+            let r = tab_rect(width, k);
+            assert!(r.y == 0.0 && r.x + r.w <= width + 0.5);
+            assert!((r.x - k as f32 * r.w).abs() < 0.01, "cells neither overlap nor leave a gap");
+            assert!(g.measure(label, txt(10.5, 500)).0 <= r.w - TAB_LABEL_ROOM, "{label} fits its cell");
+        }
+        assert_eq!((badge_text(7), badge_text(99), badge_text(123)), ("7".into(), "99".into(), "99+".into()));
+    }
+
+    #[test]
+    fn every_tab_shows_record_and_new_look_above_the_tabs() {
+        unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED); }
+        let g = Gfx::new(&crate::conf::pack_dir().join(r"assets\fonts"), &std::env::temp_dir()).unwrap();
+        let mut cx = Ctx::new(false);
+        for (recording, ids) in [(true, vec![REC, LOOK]), (false, vec![LOOK])] {
+            cx.cfg = Config::parse(&format!(r#"{{"island":{{"panel":{{"notifications":false,"clipboard":false,"recording":{recording}}}}}}}"#));
+            let mut view = Island::new((664.0, 800.0));
+            for tab in 0..TABS.len() {
+                view.tab = tab;
+                let (w, h) = view.size(&g, &cx, 1.0);
+                let (pw, ph) = (w.ceil() as u32, h.ceil() as u32);
+                let mut px = vec![0u8; (pw * ph * 4) as usize];
+                let mut c = Canvas::new(&g, &mut px, pw, ph, 1.0, 0).unwrap();
+                view.paint(&mut c, &cx);
+                let at = |id: u32| c.hits.iter().find(|h| h.1 == id).map(|h| h.0);
+                let tabs = at(TAB).unwrap();
+                let shown: Vec<u32> = [REC, LOOK].into_iter().filter(|id| at(*id).is_some_and(|r| r.y + r.h + crate::tokens::SP_S <= tabs.y)).collect();
+                assert_eq!(shown, ids, "tab {tab}");
+                assert_eq!(at(SEND_REFRESH).is_some(), tab == TAB_FILES, "Find phone is only on Files, tab {tab}");
             }
         }
     }
 
     #[test]
-    fn the_tabs_share_one_row_without_badges() {
+    fn the_macos_panel_keeps_its_glass_font_and_hits_inside() {
         unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED); }
         let g = Gfx::new(&crate::conf::pack_dir().join(r"assets\fonts"), &std::env::temp_dir()).unwrap();
-        assert!(tab_layout(&g, crate::tokens::ISLAND_W - 2.0 * PAD, 0, 0).iter().all(|i| i.rect.y == 0.0));
+        let mut cx = Ctx::new(false);
+        cx.cfg = Config::parse(r#"{"desktop":{"coastal":true},"island":{"panel":{"notifications":false,"clipboard":false}}}"#);
+        assert!(!Island::new((664.0, 800.0)).with_mac(false).wants_behind());
+        let mut view = Island::new((664.0, 800.0)).with_mac(true);
+        assert!(view.wants_behind());
+        for tab in [0, TAB_TIMERS, TAB_TODO] {
+            view.tab = tab;
+            let (w, h) = view.size(&g, &cx, 1.0);
+            assert_eq!(w, crate::tokens::ISLAND_W + 2.0 * macos::SHADOW);
+            let (pw, ph) = (w.ceil() as u32, h.ceil() as u32);
+            let mut screen = Pixmap::new(pw, 800).unwrap(); // down to the screen's edge, taller than the panel
+            screen.fill(tiny_skia::Color::from_rgba8(200, 60, 20, 255));
+            view.behind(Some(screen));
+            let mut px = vec![0u8; (pw * ph * 4) as usize];
+            let mut c = Canvas::new(&g, &mut px, pw, ph, 1.0, 0).unwrap();
+            view.paint(&mut c, &cx);
+            for (r, id) in &c.hits { assert!(r.x >= macos::SHADOW && r.x + r.w <= w - macos::SHADOW, "hit {id} leaves the panel: {r:?}"); }
+            drop(c);
+            let i = ((ph / 2 * pw + macos::SHADOW as u32 + 6) * 4) as usize;
+            assert!(px[i] > px[i + 2], "the glass shows the colour behind it, not a solid panel: {:?}", &px[i..i + 4]);
+        }
+        assert_eq!(cx.theme.c("primary"), crate::conf::Theme::parse("").c("primary"), "the system palette ends with the paint");
+    }
+
+    #[test]
+    fn a_focus_session_is_counted_up_to_the_long_break() {
+        assert_eq!(focus_title("focus", 0, 4), "Focus 1 of 4");
+        assert_eq!(focus_title("focus", 5, 4), "Focus 2 of 4");
+        assert_eq!(focus_title("focus", 1, 0), "Focus 1 of 1");
+        assert_eq!(focus_title("short", 1, 4), "Short break");
     }
 
     #[test]

@@ -390,7 +390,7 @@ microphone changes, the island shows the new level for a moment.
 
 **Send to phone.** Drag files from Explorer over the island and it expands with "Release to send to your phone". Drop
 them and they go to the phone over [LocalSend](https://localsend.org), which must be open on the phone and on the same
-network. The island remembers the phone. With several nearby, you pick one in the island's LocalSend section.
+network. The island remembers the phone. With several nearby, you pick one in the island panel's Files tab.
 
 **Updates.** Settings > About shows the version and a **Check for updates** button, which looks for a newer
 release right away. It downloads the release's `zorui-app.zip` and runs its `install.ps1`, which restarts the shell.

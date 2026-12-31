@@ -293,7 +293,7 @@ async fn session(id: &str, pipes: &[String], mut tokens: Option<Tokens>, mut con
                             let was = call.joined();
                             let more = call.apply(&v, failed.as_deref());
                             for r in more { send!(pipe.send(r)); }
-                            if was != call.joined() {
+                            if was != call.joined() || call.joined() && cmd == "GET_SELECTED_VOICE_CHANNEL" {
                                 crate::log::line(&if call.joined() { format!("discord call: in a call, {} people", call.call.people.len()) } else { "discord call: the call ended".into() });
                             }
                             for p in call.call.people.iter().filter(|p| safe_avatar(p)).take(MAX_AVATARS) {
@@ -396,8 +396,14 @@ impl State {
         self.call.id = id;
         self.call.note.clear();
         self.call.name = d["name"].as_str().filter(|n| !n.is_empty()).unwrap_or("Discord call").to_string();
+        let heard: Vec<String> = self.call.people.iter().filter(|p| !moved && p.speaking).map(|p| p.id.clone()).collect();
         self.call.people = d["voice_states"].as_array().into_iter().flatten().filter_map(person).collect();
-        if moved && self.joined() { out.extend(self.follow("SUBSCRIBE")); }
+        for p in &mut self.call.people { p.speaking = heard.contains(&p.id); }
+        if moved && self.joined() {
+            out.extend(self.follow("SUBSCRIBE"));
+            // right after a join the list lacks you, and whoever came in before the subscription sent no event
+            out.push(req("GET_SELECTED_VOICE_CHANNEL", json!({})));
+        }
         out
     }
 
@@ -509,13 +515,16 @@ mod tests {
     fn a_call_is_followed_from_join_to_leave() {
         let mut s = State::default();
         let sent = s.apply(&channel("9"), None);
-        assert_eq!(sent.len(), 5);
-        assert!(sent.iter().all(|r| r.cmd == "SUBSCRIBE" && r.args["channel_id"] == "9"));
+        assert_eq!(sent.len(), 6);
+        assert!(sent[..5].iter().all(|r| r.cmd == "SUBSCRIBE" && r.args["channel_id"] == "9"));
+        assert_eq!(sent[5].cmd, "GET_SELECTED_VOICE_CHANNEL", "the list is read again once the events follow it");
         assert!(s.joined() && s.call.name == "General");
         assert_eq!(s.call.people.iter().map(|p| (p.name.as_str(), p.mute)).collect::<Vec<_>>(), [("Ana", false), ("user", true)]);
         s.apply(&event("SPEAKING_START", json!({ "user_id": "1" })), None);
         s.apply(&event("VOICE_STATE_UPDATE", voice("1", "Ana B", true)), None);
         assert!(s.call.people[0].speaking && s.call.people[0].mute && s.call.people[0].name == "Ana B", "an update keeps the ring");
+        assert!(s.apply(&channel("9"), None).is_empty(), "the second list asks for nothing more");
+        assert!(s.call.people[0].speaking, "and keeps the ring");
         s.apply(&event("SPEAKING_STOP", json!({ "user_id": "1" })), None);
         assert!(!s.call.people[0].speaking);
         s.apply(&event("VOICE_STATE_CREATE", voice("3", "Cy", false)), None);
@@ -524,7 +533,7 @@ mod tests {
         assert!(s.apply(&event("VOICE_CHANNEL_SELECT", json!({ "channel_id": "9" })), None).is_empty(), "already there");
         assert_eq!(s.apply(&event("VOICE_CHANNEL_SELECT", json!({ "channel_id": "10" })), None)[0].cmd, "GET_SELECTED_VOICE_CHANNEL");
         let moved = s.apply(&channel("10"), None);
-        assert_eq!((moved.len(), moved[0].cmd, &moved[0].args["channel_id"], moved[9].cmd), (10, "UNSUBSCRIBE", &json!("9"), "SUBSCRIBE"));
+        assert_eq!((moved.len(), moved[0].cmd, &moved[0].args["channel_id"], moved[9].cmd), (11, "UNSUBSCRIBE", &json!("9"), "SUBSCRIBE"));
         assert_eq!(s.apply(&event("VOICE_CHANNEL_SELECT", json!({ "channel_id": null })), None).len(), 5);
         assert!(!s.joined() && s.call.people.is_empty());
     }

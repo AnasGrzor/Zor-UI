@@ -233,7 +233,7 @@ impl Drop for Peek {
 impl View for Peek {
     fn size(&self, _: &Gfx, _: &Ctx, _: f32) -> (f32, f32) { size(self.thumbs.len(), self.req.right) }
 
-    fn frame_ms(&self) -> u32 { if self.born.elapsed().as_secs_f32() < FADE + 0.05 { 16 } else { 50 } }
+    fn frame_ms(&self) -> u32 { if self.born.elapsed().as_secs_f32() < FADE + 0.05 { crate::win::SMOOTH } else { 50 } }
 
     /// Closes the preview once the pointer has been off the icon and the preview for LINGER.
     fn key(&self, _: &Ctx) -> String {

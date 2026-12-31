@@ -210,10 +210,13 @@ const FRAME: usize = 2;
 
 /// Frame pacer for views of PACE_MAX ms or faster: while on, one thread posts FRAME on DWM compositions (DwmFlush), so
 /// frames land on the screen's refresh instead of on a SetTimer, which fires every 15.6 or 31 ms (a 33 ms timer ran
-/// at ~22 fps). 16 ms views get every composition; slower ones the composition nearest their interval.
+/// at ~22 fps). Views of 16 ms or faster get every composition; slower ones the composition nearest their interval.
 static PACE: (Mutex<u32>, std::sync::Condvar) = (Mutex::new(0), std::sync::Condvar::new());
 static PACE_THREAD: OnceLock<()> = OnceLock::new();
 const PACE_MAX: u32 = 50;
+/// The pacer's last FRAME has not been handled yet. Without this a paint longer than one refresh lets FRAMEs pile up in the
+/// queue, and Windows hands those out before any mouse or key message.
+static FRAME_SENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct FrameSchedule {
@@ -264,9 +267,9 @@ fn pace_set(ms: u32, msg: HWND) {
                         vsync = (vsync * 7 + elapsed) / 8;
                         pace_due(ms, posted.elapsed(), vsync) && *lock_pace() == ms
                     };
-                    if ready {
+                    if ready && !FRAME_SENT.swap(true, Ordering::AcqRel) {
                         posted = std::time::Instant::now();
-                        unsafe { let _ = PostMessageW(HWND(msg as *mut _), WM_TIMER, WPARAM(FRAME), LPARAM(0)); }
+                        if unsafe { PostMessageW(HWND(msg as *mut _), WM_TIMER, WPARAM(FRAME), LPARAM(0)) }.is_err() { FRAME_SENT.store(false, Ordering::Release); }
                     }
                 }
             });
@@ -513,7 +516,7 @@ impl App {
     }
 
     fn set_frame_schedule(&mut self, schedule: FrameSchedule) {
-        let hires = schedule.paced && schedule.ms == 16;
+        let hires = schedule.paced && schedule.ms <= 16;
         if hires != self.hires {
             unsafe { if hires { windows::Win32::Media::timeBeginPeriod(1); } else { windows::Win32::Media::timeEndPeriod(1); } }
             self.hires = hires;
@@ -777,9 +780,7 @@ impl App {
         }
         crate::log::line(&format!("panel open: {name}, motion={}", self.cx.motion));
         w.show();
-        if w.panel_motion.is_some() { w.panel_motion = Some(crate::anim::PanelMotion::open()); }
-        // the clock starts when it shows: the paints and placing before it took ~60 ms of the 260
-        if let Some(g) = &mut w.grow { g.0 = std::time::Instant::now(); }
+        w.restart_motion(); // the paints and placing before it took ~60 ms of the 260
         if name == "island-panel" { crate::island::remember_focus(); }
         w.focus();
         w.view.input(Input::Focus(true), &mut self.cx);
@@ -842,7 +843,7 @@ impl App {
                     w.shrink = Some((now.checked_sub(std::time::Duration::from_secs_f32(left)).unwrap_or(now), from));
                     w.set_focusable(false);
                     w.pass_mouse();
-                    w.gliding = true; // 16 ms frames from the first shrink frame
+                    w.freeze();
                     self.closing.push(w);
                 }
             }
@@ -852,7 +853,7 @@ impl App {
                     w.panel_motion = Some(motion.close());
                     w.set_focusable(false);
                     w.pass_mouse();
-                    w.gliding = true;
+                    w.freeze();
                     self.closing.push(w);
                 }
             }
@@ -1033,6 +1034,7 @@ impl App {
     fn pop_msg(&mut self, pi: usize, msg: u32, wp: WPARAM, lp: LPARAM) {
         let name = self.pops[pi].name.clone();
         let countdown = self.cx.countdown;
+        let hover = self.pops[pi].win.hovered();
         match msg {
             WM_KEYDOWN if wp.0 == 0x1B && !self.pops[pi].win.view.captures_esc() => { self.close(&name); return; }
             // Space still held from opening it: bit 30 marks a repeat, and only a new press closes it
@@ -1048,6 +1050,13 @@ impl App {
                 // popups with tooltips (the tray flyout) ask for them like the bar does
                 if !matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) { self.popup_check(self.bars.len() + self.wins.len() + pi); }
             },
+        }
+        // Pointer moves and the wheel arrive many times per screen refresh, so they share one paint on the next one, and a
+        // move that changed nothing costs none. A resize paints now: its window has already moved.
+        let win = &mut self.pops[pi].win;
+        if matches!(msg, WM_MOUSEMOVE | win::WM_MOUSELEAVE | WM_MOUSEWHEEL) && !win.resizing() && self.cx.countdown == countdown {
+            if msg == WM_MOUSEWHEEL || win.holding() || win.hovered() != hover { win.soon(); }
+            return self.frames();
         }
         self.cx.ver += 1;
         // Timer controls also update the compact island immediately.
@@ -1095,7 +1104,7 @@ impl App {
                         w.update_frame(&self.g, &self.cx, now);
                     }
                     // a closing panel repaints every frame (its key doesn't change while it shrinks), then goes
-                    for w in self.closing.iter_mut() { w.update(&self.g, &self.cx, true); }
+                    for w in self.closing.iter_mut() { w.draw(&self.g, &self.cx, true, true); }
                     self.closing.retain(|w| self.cx.motion && !w.shrunk());
                     self.menu_check();
                     self.frames();
@@ -1305,6 +1314,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     if ours(msg) || matches!(msg, WM_DPICHANGED | WM_DISPLAYCHANGE | WM_SYSKEYDOWN | WM_ACTIVATE) {
         // try_borrow: a call made while handling a message (SetWindowPos, DestroyWindow) can re-enter here
         APP.with(|a| if let Ok(mut a) = a.try_borrow_mut() { if let Some(app) = a.as_mut() { app.on(hwnd, msg, wp, lp); } });
+        // also when the app was busy and skipped it, else no frame would ever come again
+        if msg == WM_TIMER && wp.0 == FRAME { FRAME_SENT.store(false, Ordering::Release); }
         // a drag out of the Finder runs its own message loop, so it starts with the app free; the button's release went to it
         if msg == WM_MOUSEMOVE && macos::finder::carry(hwnd) { APP.with(|a| if let Ok(mut a) = a.try_borrow_mut() { if let Some(app) = a.as_mut() { app.on(hwnd, WM_LBUTTONUP, WPARAM(0), LPARAM(-1)); } }); }
         if ours(msg) { return LRESULT(0); }
@@ -1384,6 +1395,34 @@ mod tests {
         state.animation.set(16);
         w.update_frame(&g, &cx, Instant::now() + Duration::from_millis(16));
         assert_eq!(state.paints.get(), 4);
+
+        // `soon` paints once on the next refresh, however many messages asked
+        state.animation.set(0);
+        for _ in 0..5 { w.soon(); }
+        assert_eq!(w.animation_ms(), win::SMOOTH);
+        w.update_frame(&g, &cx, Instant::now());
+        w.update_frame(&g, &cx, Instant::now());
+        assert_eq!((state.paints.get(), w.animation_ms()), (5, 0));
+
+        // opening: one paint, then its frames move that picture; new data still paints
+        cx.motion = true;
+        w.panel_motion = Some(crate::anim::PanelMotion::open());
+        w.update(&g, &cx, true);
+        for _ in 0..3 { w.update_frame(&g, &cx, Instant::now()); }
+        assert_eq!((state.paints.get(), w.animation_ms()), (6, win::SMOOTH));
+        state.key.set(2);
+        w.update_frame(&g, &cx, Instant::now());
+        assert_eq!(state.paints.get(), 7);
+        std::thread::sleep(Duration::from_millis(260));
+        w.update_frame(&g, &cx, Instant::now());
+        assert_eq!((state.paints.get(), w.animation_ms()), (8, 0), "painted for real once it has arrived, then still");
+
+        // closing: never painted again, even when its data changes
+        w.panel_motion = w.panel_motion.map(|m| m.close());
+        w.freeze();
+        cx.ver += 1;
+        for _ in 0..3 { w.draw(&g, &cx, true, true); }
+        assert_eq!(state.paints.get(), 8);
     }
 
     #[test]

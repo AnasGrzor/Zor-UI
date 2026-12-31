@@ -1366,7 +1366,7 @@ impl View for Settings {
 
     fn frame_ms(&self) -> u32 {
         if self.rendering { 0 }
-        else if self.scroll.moving() { 16 }
+        else if self.scroll.moving() { crate::win::SMOOTH }
         else if self.toast.is_some() || self.flash.is_some() || !self.busy.is_empty() || crate::voice::download::progress().running || self.loading() || self.bl.as_ref().is_some_and(|b| b.ghost) { 50 }
         else if self.current_page() == Page::Usage { 1000 }
         else if (self.focus.is_some() && self.active) || self.picker.is_some() { 500 }

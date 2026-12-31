@@ -37,6 +37,10 @@ pub enum Input {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Phase { Start, Move, End }
 
+/// `View::frame_ms` for motion the eye follows (a scroll glide, a slide, the Dock's swell): one frame per screen refresh,
+/// 144 a second at 144 Hz. 16 stays the rate for things that run for minutes, like the visualizer.
+pub const SMOOTH: u32 = 7;
+
 pub trait View {
     fn accepts_files(&self) -> bool { false }
     fn file_receiver(&self) -> Option<crate::filedrop::Receiver> { None }
@@ -52,7 +56,7 @@ pub trait View {
     fn input(&mut self, _ev: Input, _cx: &mut Ctx) {}
     /// Right-click menu for spot `id` (0: the window's background). Empty: no menu.
     fn context(&mut self, _id: u32, _cx: &Ctx) -> Vec<Item> { vec![] }
-    /// Repaint interval while something moves (16 for the island spring, 100 for pulsing dots), 0 when still.
+    /// Repaint interval while something moves (`SMOOTH` for the island spring, 100 for pulsing dots), 0 when still.
     fn frame_ms(&self) -> u32 { 0 }
     /// A view with a complete paint key can skip unrelated context updates.
     fn key_only(&self) -> bool { false }
@@ -222,8 +226,13 @@ pub struct Win {
     last: (u64, String, u32, (i32, i32)),
     /// When this window last painted; the frame timer uses it to give each view its own rate.
     painted: std::time::Instant,
-    /// The last paint left a scroll glide running: needs 16 ms frames until it settles.
+    /// The window needs a repaint on the next screen refresh: a scroll glide or its open or close animation runs, or
+    /// `soon` was called.
     pub gliding: bool,
+    /// The finished picture while the window opens or closes, so those frames move it instead of painting it again.
+    still: Option<Vec<u8>>,
+    /// The animation running now, for the log.
+    run: Option<Run>,
     /// Zoom/fade for standard panels, retained at rest so close can reverse it.
     pub panel_motion: Option<crate::anim::PanelMotion>,
     /// The island panel's open animation and pill origin, retained for its close.
@@ -231,6 +240,9 @@ pub struct Win {
     /// The island panel's close animation: the grow played backwards, from when it closed.
     pub shrink: Option<(std::time::Instant, R)>,
 }
+
+/// Frames of one animation: when it began, how many were drawn, the slowest one (ms), and what moved.
+struct Run { t0: std::time::Instant, frames: u32, worst: f32, what: &'static str }
 
 struct Drag { start: POINT, from: POINT, moved: bool, snap: Vec<(i32, i32, i32, i32)> }
 
@@ -274,7 +286,7 @@ impl Win {
             } else { None };
             let dc = CreateCompatibleDC(None);
             Ok(Win { hwnd, part: crate::perf::group(title), view, file_drop, drag_key: None, appbar: false, dc, dib: HBITMAP::default(), old: HGDIOBJ::default(), bits: std::ptr::null_mut(), px: (0, 0),
-                hits: vec![], texts: vec![], selection: None, text_press: None, selecting: false, bars: vec![], sdrag: None, hover: 0, press: 0, drag: None, rsz: None, held: false, last: (u64::MAX, String::new(), 0, (0, 0)), painted: std::time::Instant::now(), gliding: false, panel_motion: None, grow: None, shrink: None })
+                hits: vec![], texts: vec![], selection: None, text_press: None, selecting: false, bars: vec![], sdrag: None, hover: 0, press: 0, drag: None, rsz: None, held: false, last: (u64::MAX, String::new(), 0, (0, 0)), painted: std::time::Instant::now(), gliding: false, still: None, run: None, panel_motion: None, grow: None, shrink: None })
         }
     }
 
@@ -394,25 +406,80 @@ impl Win {
     /// True when the view has been due for a frame (`View::frame_ms`) since it last painted. One
     /// animation mustn't drag every other window down to its rate.
     pub fn due(&self, now: std::time::Instant, ms: u32) -> bool {
+        if ms <= SMOOTH { return true; } // FRAME comes once per screen refresh
         // Windows timers tick every ~15.6 ms, so a 33 ms timer fires at ~31 ms: without slack every
         // other tick is skipped and a 30 fps animation (Gojo's walk) runs at 15 fps.
         now.duration_since(self.painted) >= std::time::Duration::from_millis((ms - ms / 4) as u64)
     }
 
     pub fn animation_ms(&self) -> u32 {
-        if self.gliding { 16 } else { self.view.frame_ms() }
+        if self.gliding { SMOOTH } else { self.view.frame_ms() }
     }
 
     /// Static windows still update on input, data changes and the regular clock tick.
     pub fn update_frame(&mut self, g: &Gfx, cx: &Ctx, now: std::time::Instant) {
         let ms = self.animation_ms();
         if ms != 0 || self.view.poll_ms() != 0 || self.last.0 != cx.ver {
-            self.update(g, cx, ms != 0 && self.due(now, ms));
+            self.draw(g, cx, ms != 0 && self.due(now, ms), true);
         }
     }
 
+    /// Asks for a repaint on the next screen refresh, so a burst of mouse messages costs one paint.
+    pub fn soon(&mut self) { self.gliding = true; }
+
+    pub fn hovered(&self) -> u32 { self.hover }
+
+    /// The pointer is dragging something inside the window: a slider, a scrollbar or a text selection.
+    pub fn holding(&self) -> bool { self.held || self.sdrag.is_some() || self.text_press.is_some() }
+
+    /// An edge is being dragged: the window moves at once, so its picture must follow at once too.
+    pub fn resizing(&self) -> bool { self.rsz.is_some() }
+
+    /// The window shows now: its opening starts here, so the paints and placing before it take none of its time.
+    pub fn restart_motion(&mut self) {
+        if self.panel_motion.is_some() { self.panel_motion = Some(crate::anim::PanelMotion::open()); }
+        if let Some(g) = &mut self.grow { g.0 = std::time::Instant::now(); }
+        self.run = None;
+    }
+
+    /// The window is about to close: what it shows now is the picture its close animation moves, painted no more.
+    pub fn freeze(&mut self) {
+        if self.still.is_none() && !self.bits.is_null() { self.still = Some(unsafe { std::slice::from_raw_parts(self.bits, (self.px.0.max(1) * self.px.1.max(1) * 4) as usize) }.to_vec()); }
+        self.gliding = true; // a frame per refresh from the first one
+    }
+
+    fn closing(&self) -> bool { self.shrink.is_some() || self.panel_motion.is_some_and(|m| m.closing()) }
+
+    /// The window is opening or closing, and has not arrived yet.
+    fn in_motion(&self) -> bool {
+        self.closing() || self.grow.is_some_and(|(t0, _)| t0.elapsed().as_secs_f32() < crate::anim::GROW_SECS) || self.panel_motion.is_some_and(|m| !m.done())
+    }
+
+    /// Counts a frame of the running animation, and logs the animation when it ends.
+    fn count_frame(&mut self, began: std::time::Instant, moving: bool) {
+        let ms = began.elapsed().as_secs_f32() * 1000.0;
+        if self.gliding {
+            let what = if !moving { "scroll" } else if self.closing() { "close" } else { "open" };
+            if self.run.as_ref().is_some_and(|r| r.what != what) { self.log_run(); }
+            let run = self.run.get_or_insert(Run { t0: began, frames: 0, worst: 0.0, what });
+            run.frames += 1;
+            run.worst = run.worst.max(ms);
+        } else { self.log_run(); }
+    }
+
+    /// Ends the running animation and logs it; under 10 frames it is a single wheel notch or less, not worth a line.
+    fn log_run(&mut self) {
+        let Some(run) = self.run.take().filter(|r| r.frames >= 10) else { return };
+        let secs = run.t0.elapsed().as_secs_f32();
+        crate::log::line(&format!("motion: {} {}, {} frames in {:.0} ms ({:.0} fps), slowest frame {:.1} ms", self.part, run.what, run.frames, secs * 1000.0, run.frames as f32 / secs, run.worst));
+    }
+
     /// Repaints if the view's picture could have changed (data version, time key, hover, DPI).
-    pub fn update(&mut self, g: &Gfx, cx: &Ctx, force: bool) {
+    pub fn update(&mut self, g: &Gfx, cx: &Ctx, force: bool) { self.draw(g, cx, force, false) }
+
+    /// `frame`: only the clock moved (no input), so a window that is opening or closing may reuse its finished picture.
+    pub fn draw(&mut self, g: &Gfx, cx: &Ctx, force: bool, frame: bool) {
+        let began = std::time::Instant::now();
         let _preview = (self.part != "settings").then(crate::conf::hide_preview);
         let rect = self.rect();
         let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
@@ -424,9 +491,12 @@ impl Win {
         let key = format!("{}@{},{}:{},{},{},{}", self.view.key(cx), mon.left, mon.top, grid_x(rect.left), grid_y(rect.top), grid_x(rect.right), grid_y(rect.bottom));
         let s = self.scale();
         let (w, h) = self.view.size(g, cx, s);
-        let px = ((w * s).ceil() as i32, (h * s).ceil() as i32);
+        let frozen = frame && cx.motion && self.closing() && self.still.is_some();
+        let px = if frozen { self.px } else { ((w * s).ceil() as i32, (h * s).ceil() as i32) };
         let now = (if self.view.key_only() { 0 } else { cx.ver }, key, self.hover, px);
         if !force && now == self.last { return; }
+        let moving = cx.motion && self.in_motion();
+        let reuse = frozen || frame && moving && now == self.last && self.still.is_some();
         self.last = now;
         unsafe {
             if px != self.px || self.bits.is_null() {
@@ -450,27 +520,30 @@ impl Win {
             }
             let (pw, ph) = (px.0.max(1) as u32, px.1.max(1) as u32);
             let pixels = std::slice::from_raw_parts_mut(self.bits, (pw * ph * 4) as usize);
-            let Some(mut c) = Canvas::new(g, pixels, pw, ph, s, self.hover) else { return };
-            crate::ui::MOVING.with(|m| m.set(false));
-            crate::ui::BARS.with(|b| b.borrow_mut().clear());
-            let t0 = std::time::Instant::now();
-            c.selection = self.selection;
-            let ((), kept, _) = crate::perf::measure(|| self.view.paint(&mut c, cx));
-            crate::perf::kept(&self.part, kept);
-            let selection_changed = self.selection.is_some() && (self.texts.len() != c.texts.len() || self.texts.iter().zip(&c.texts).any(|(a, b)| a.text != b.text));
-            self.texts = std::mem::take(&mut c.texts);
-            crate::perf::paint(&self.part, t0.elapsed().as_nanos() as u64);
-            self.gliding = crate::ui::MOVING.with(|m| m.get());
-            self.hits = std::mem::take(&mut c.hits);
-            if let Some(drop) = &self.file_drop { drop.update(self.view.file_regions(&self.hits, w, h)); }
-            self.bars = crate::ui::BARS.with(|b| std::mem::take(&mut *b.borrow_mut()));
-            drop(c);
-            if selection_changed {
-                self.selection = None;
-                self.text_press = None;
-                self.selecting = false;
-                self.update(g, cx, true);
-                return;
+            if !reuse {
+                let Some(mut c) = Canvas::new(g, pixels, pw, ph, s, self.hover) else { return };
+                crate::ui::MOVING.with(|m| m.set(false));
+                crate::ui::BARS.with(|b| b.borrow_mut().clear());
+                let t0 = std::time::Instant::now();
+                c.selection = self.selection;
+                let ((), kept, _) = crate::perf::measure(|| self.view.paint(&mut c, cx));
+                crate::perf::kept(&self.part, kept);
+                let selection_changed = self.selection.is_some() && (self.texts.len() != c.texts.len() || self.texts.iter().zip(&c.texts).any(|(a, b)| a.text != b.text));
+                self.texts = std::mem::take(&mut c.texts);
+                crate::perf::paint(&self.part, t0.elapsed().as_nanos() as u64);
+                self.gliding = crate::ui::MOVING.with(|m| m.get());
+                self.hits = std::mem::take(&mut c.hits);
+                if let Some(drop) = &self.file_drop { drop.update(self.view.file_regions(&self.hits, w, h)); }
+                self.bars = crate::ui::BARS.with(|b| std::mem::take(&mut *b.borrow_mut()));
+                drop(c);
+                if selection_changed {
+                    self.selection = None;
+                    self.text_press = None;
+                    self.selecting = false;
+                    self.update(g, cx, true);
+                    return;
+                }
+                self.still = moving.then(|| std::slice::from_raw_parts(self.bits, (pw * ph * 4) as usize).to_vec());
             }
             let size = SIZE { cx: pw as i32, cy: ph as i32 };
             let src = POINT::default();
@@ -490,9 +563,11 @@ impl Win {
                 let to = R::new(room, room, pw as f32 - 2.0 * room, ph as f32 - 2.0 * room);
                 let (shape, rad, a, done) = crate::anim::morph(at, from, to, crate::tokens::ISLAND_PANEL_R * s);
                 if closing || !done {
-                    self.gliding = true; // 16 ms frames until it has grown or shrunk
+                    self.gliding = true; // a frame per refresh until it has grown or shrunk
                     alpha = a;
-                    crate::anim::clip_round(std::slice::from_raw_parts_mut(self.bits, (pw * ph * 4) as usize), pw as usize, shape, rad);
+                    let pixels = std::slice::from_raw_parts_mut(self.bits, (pw * ph * 4) as usize);
+                    if let Some(still) = self.still.as_ref().filter(|_| reuse) { pixels.copy_from_slice(still); }
+                    crate::anim::clip_round(pixels, pw as usize, shape, rad);
                 }
             }
             if let Some(motion) = self.panel_motion {
@@ -502,16 +577,8 @@ impl Win {
                     let zoom = 0.94 + 0.06 * progress;
                     // Transform the finished premultiplied bitmap, including its shadow.
                     // Keep the HWND stable so layout and monitor placement do not move.
-                    let source = std::slice::from_raw_parts(self.bits, (pw * ph * 4) as usize).to_vec();
-                    let source = tiny_skia::PixmapRef::from_bytes(&source, pw, ph).unwrap();
                     let pixels = std::slice::from_raw_parts_mut(self.bits, (pw * ph * 4) as usize);
-                    pixels.fill(0);
-                    let mut target = tiny_skia::PixmapMut::from_bytes(pixels, pw, ph).unwrap();
-                    let transform = tiny_skia::Transform::from_row(zoom, 0.0, 0.0, zoom,
-                        pw as f32 * (1.0 - zoom) * 0.5, ph as f32 * (1.0 - zoom) * 0.5);
-                    target.draw_pixmap(0, 0, source, &tiny_skia::PixmapPaint {
-                        quality: tiny_skia::FilterQuality::Bilinear, ..Default::default()
-                    }, transform, None);
+                    if let Some(still) = &self.still { crate::anim::zoom_into(still, pixels, pw as usize, ph as usize, zoom); }
                     alpha = (255.0 * progress).round() as u8;
                 }
             }
@@ -519,6 +586,7 @@ impl Win {
             let _ = UpdateLayeredWindow(self.hwnd, None, None, Some(&size), self.dc, Some(&src), COLORREF(0), Some(&blend), ULW_ALPHA);
         }
         self.painted = std::time::Instant::now();
+        self.count_frame(began, moving);
     }
 
     fn text_at(&self, x: f32, y: f32) -> Option<(usize, usize)> {
@@ -766,6 +834,7 @@ impl Win {
 
 impl Drop for Win {
     fn drop(&mut self) {
+        self.log_run(); // a closing window goes with its last frame
         self.file_drop.take(); // Revoke OLE before destroying its window.
         crate::perf::forget(self.hwnd.0 as isize);
         unsafe {

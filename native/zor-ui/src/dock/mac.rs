@@ -527,7 +527,7 @@ mod tests {
         for _ in 0..80 {
             let mut c = Canvas::new(&g, &mut px, 600, 200, 1.0, 0).unwrap();
             dock.paint_mac(&mut c, &cx);
-            animated |= dock.frame_ms() == 16;
+            animated |= dock.frame_ms() == crate::win::SMOOTH;
             std::thread::sleep(Duration::from_millis(12));
         }
         assert!(animated, "it slides in");

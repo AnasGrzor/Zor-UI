@@ -108,6 +108,31 @@ fn arc_to(b: &mut PathBuilder, cx: f32, cy: f32, r: f32, a0: f32, a1: f32) {
     b.cubic_to(cx + r * (c0 - k * s0), cy + r * (s0 + k * c0), cx + r * (c1 + k * s1), cy + r * (s1 - k * c1), cx + r * c1, cy + r * s1);
 }
 
+/// The top (or bottom) band of a `round_rect`: two round corners, and a straight edge where the rest joins it.
+fn round_cap(r: R, rad: f32, top: bool) -> Option<Geom> {
+    use std::f32::consts::FRAC_PI_2 as Q;
+    let (x0, y0, x1, y1) = (r.x, r.y, r.x + r.w, r.y + r.h);
+    let mut b = PathBuilder::new();
+    if top {
+        b.move_to(x0 + rad, y0);
+        b.line_to(x1 - rad, y0);
+        arc_to(&mut b, x1 - rad, y0 + rad, rad, -Q, 0.0);
+        b.line_to(x1, y1);
+        b.line_to(x0, y1);
+        b.line_to(x0, y0 + rad);
+        arc_to(&mut b, x0 + rad, y0 + rad, rad, 2.0 * Q, 3.0 * Q);
+    } else {
+        b.move_to(x0, y0);
+        b.line_to(x1, y0);
+        b.line_to(x1, y1 - rad);
+        arc_to(&mut b, x1 - rad, y1 - rad, rad, 0.0, Q);
+        b.line_to(x0 + rad, y1);
+        arc_to(&mut b, x0 + rad, y1 - rad, rad, Q, 2.0 * Q);
+    }
+    b.close();
+    b.finish()
+}
+
 pub fn round_rect(r: R, rad: f32) -> Option<Geom> {
     let rad = rad.min(r.w / 2.0).min(r.h / 2.0).max(0.0);
     if rad == 0.0 { return tiny_skia::Rect::from_xywh(r.x, r.y, r.w, r.h).map(PathBuilder::from_rect); }
@@ -582,7 +607,41 @@ impl<'a> Canvas<'a> {
         if let Some(outline) = p.stroke(&st, self.scale) { self.fill_path(&outline, c); }
     }
 
-    pub fn rect(&mut self, r: R, radius: f32, c: Color) { if let Some(p) = round_rect(r, radius) { self.fill_path(&p, c); } }
+    pub fn rect(&mut self, r: R, radius: f32, c: Color) {
+        if self.big_rect(r, radius, c) { return; }
+        if let Some(p) = round_rect(r, radius) { self.fill_path(&p, c); }
+    }
+
+    /// `rect` for a large box whose edges fall on whole pixels: only the two bands with the round corners go through
+    /// the path rasterizer, the rows between them are filled directly. False: not such a box, nothing drawn.
+    fn big_rect(&mut self, r: R, radius: f32, c: Color) -> bool {
+        let (s, dy) = (self.scale, self.dy);
+        let (pw, ph) = self.size_px();
+        let rad = radius.min(r.w / 2.0).min(r.h / 2.0).max(0.0);
+        let edges = [r.x * s, (r.y + dy) * s, (r.x + r.w) * s, (r.y + r.h + dy) * s];
+        if !edges.iter().all(|v| (v - v.round()).abs() < 0.002) { return false; }
+        let [x0, y0, x1, y1] = edges.map(|v| v.round() as i32);
+        let cap = (rad * s).ceil() as i32;
+        if (x1 - x0) as i64 * (y1 - y0 - 2 * cap) as i64 <= 4096 || y1 - y0 - 2 * cap < 8 { return false; }
+        let Surface::Pix(px) = &mut self.surf else { return false };
+        let clip = self.clip.as_deref().map(|m| m.data());
+        let (xa, xb) = (x0.clamp(0, pw as i32) as usize, x1.clamp(0, pw as i32) as usize);
+        let a = c >> 24;
+        let ink = [c & 255, c >> 8 & 255, c >> 16 & 255, 255].map(|v| div255(v * a) as u8);
+        for y in (y0 + cap).max(0)..(y1 - cap).min(ph as i32) {
+            let (i, j) = (y as usize * pw as usize + xa, y as usize * pw as usize + xb);
+            let row = &mut px.data_mut()[i * 4..j * 4];
+            match clip {
+                None => fill_row(row, ink),
+                Some(m) => for (d, &k) in row.chunks_exact_mut(4).zip(&m[i..j]) { if k > 0 { fill_row(d, ink.map(|v| div255(v as u32 * k as u32) as u8)); } },
+            }
+        }
+        if cap > 0 {
+            let h = cap as f32 / s;
+            for (y, top) in [(r.y, true), (r.y + r.h - h, false)] { if let Some(p) = round_cap(R::new(r.x, y, r.w, h), rad, top) { self.fill_path(&p, c); } }
+        }
+        true
+    }
 
     pub fn gradient_rect(&mut self, r: R, radius: f32, from: Color, to: Color, sideways: bool) {
         use tiny_skia::{Color as SkColor, GradientStop, LinearGradient, Point, SpreadMode};
@@ -773,7 +832,9 @@ impl<'a> Canvas<'a> {
         // x, y, w, h in device px
         let strips = [(xa, 0, xb - xa, y0), (xa, y1, xb - xa, ph - y1), (xa, y0, x0 - xa, y1 - y0), (x1, y0, xb - x1, y1 - y0)];
         let copy = |d: &[u8], (x, y, w, h): (usize, usize, usize, usize)| -> Vec<u8> {
-            (y..y + h).flat_map(|row| d[(row * pw + x) * 4..(row * pw + x + w) * 4].iter().copied()).collect()
+            let mut out = Vec::with_capacity(w * h * 4);
+            for row in y..y + h { out.extend_from_slice(&d[(row * pw + x) * 4..(row * pw + x + w) * 4]); }
+            out
         };
         let saved: Vec<Vec<u8>> = match &mut self.surf { Surface::Pix(px) => strips.iter().map(|&st| copy(px.data_mut(), st)).collect(), _ => vec![] };
         let first_text = self.texts.len();
@@ -793,8 +854,7 @@ impl<'a> Canvas<'a> {
     /// A picture decoded at its drawn size (Gfx::load_image), top-left at `r`.
     pub fn image(&mut self, img: &Pixmap, r: R, opacity: f32) {
         let (x, y) = ((r.x * self.scale).round() as i32, ((r.y + self.dy) * self.scale).round() as i32);
-        let p = PixmapPaint { opacity, ..Default::default() };
-        if let Surface::Pix(px) = &mut self.surf { px.draw_pixmap(x, y, img.as_ref(), &p, Transform::identity(), self.clip.as_deref()); }
+        if let Surface::Pix(px) = &mut self.surf { blit(px, img, (x, y), opacity, self.clip.as_deref()); }
     }
 
     /// A picture decoded at its drawn size, scaled by `s` around its centre (x, y), at `opacity` (the dock's hover and pop-in).
@@ -833,6 +893,54 @@ impl<'a> Canvas<'a> {
             }
         }
         draw(self, None);
+    }
+}
+
+/// `v / 255`, rounded, for `v` up to 255 * 255.
+#[inline(always)]
+fn div255(v: u32) -> u32 { (v + 128 + ((v + 128) >> 8)) >> 8 }
+
+/// Premultiplied `ink` over every pixel of `row`.
+fn fill_row(row: &mut [u8], ink: [u8; 4]) {
+    let px = row.as_chunks_mut::<4>().0;
+    if ink[3] == 255 { return px.fill(ink); }
+    let inv = 255 - ink[3] as u16;
+    for d in px {
+        // the u16 form of `div255`, which the compiler turns into SIMD
+        for k in 0..4 { let v = d[k] as u16 * inv + 128; d[k] = ink[k] + ((v + (v >> 8)) >> 8) as u8; }
+    }
+}
+
+/// `img` over `px` with its top-left at `at`, pixel for pixel. tiny-skia's `draw_pixmap` runs its whole shader pipeline
+/// even for an unscaled picture, which took up to 10 ms for a panel's glass.
+fn blit(px: &mut PixmapMut, img: &Pixmap, at: (i32, i32), opacity: f32, clip: Option<&Mask>) {
+    let (pw, ph, iw, ih) = (px.width() as i32, px.height() as i32, img.width() as i32, img.height() as i32);
+    let (x0, x1) = (at.0.max(0), at.0.saturating_add(iw).min(pw));
+    let (y0, y1) = (at.1.max(0), at.1.saturating_add(ih).min(ph));
+    let op = (opacity.clamp(0.0, 1.0) * 255.0).round() as u32;
+    if x0 >= x1 || op == 0 { return; }
+    let n = (x1 - x0) as usize;
+    for y in y0..y1 {
+        let from = ((y - at.1) * iw + x0 - at.0) as usize;
+        let to = (y * pw + x0) as usize;
+        let src = img.data()[from * 4..(from + n) * 4].as_chunks::<4>().0;
+        let dst = px.data_mut()[to * 4..(to + n) * 4].as_chunks_mut::<4>().0;
+        let mask = clip.map(|m| &m.data()[to..to + n]);
+        let mut i = 0;
+        while i < n {
+            let k = mask.map_or(op, |m| div255(m[i] as u32 * op));
+            if k == 0 || src[i][3] == 0 { i += 1; continue; }
+            if k == 255 && src[i][3] == 255 {
+                let end = (i..n).find(|&j| src[j][3] != 255 || mask.is_some_and(|m| m[j] != 255)).unwrap_or(n);
+                dst[i..end].copy_from_slice(&src[i..end]);
+                i = end;
+                continue;
+            }
+            let s = src[i].map(|v| div255(v as u32 * k));
+            let inv = 255 - s[3];
+            for (d, s) in dst[i].iter_mut().zip(s) { *d = (s + div255(*d as u32 * inv)).min(255) as u8; }
+            i += 1;
+        }
     }
 }
 
@@ -992,6 +1100,70 @@ mod tests {
         let b = round_rect(R::new(0.0, 0.0, 100.0, 40.0), 20.0).unwrap().bounds();
         assert!((b.width() - 100.0).abs() < 0.01 && (b.height() - 40.0).abs() < 0.01);
     }
+    /// The largest difference in any byte.
+    fn off_by(a: &[u8], b: &[u8]) -> u8 { a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0) }
+
+    #[test]
+    fn blit_matches_tiny_skia() {
+        let mut img = Pixmap::new(40, 30).unwrap();
+        for (i, p) in img.data_mut().chunks_exact_mut(4).enumerate() {
+            let a = [0, 255, 255, 90, 200][i / 3 % 5] as u8;
+            p.copy_from_slice(&[a / 2, a / 3, a, a]);
+        }
+        let mut mask = Mask::new(64, 48).unwrap();
+        mask.fill_path(&round_rect(R::new(5.0, 5.0, 40.0, 30.0), 9.0).unwrap(), FillRule::Winding, true, Transform::identity());
+        for (at, opacity, clip) in [((8, 6), 1.0, None), ((-7, -9), 1.0, None), ((50, 40), 0.4, None), ((8, 6), 1.0, Some(&mask)), ((3, 2), 0.6, Some(&mask)), ((90, 0), 1.0, None), ((0, -90), 1.0, None)] {
+            let mut want = Pixmap::new(64, 48).unwrap();
+            want.fill(tiny_skia::Color::from_rgba8(30, 90, 160, 210));
+            let mut got = want.clone();
+            let under = want.data().to_vec();
+            want.draw_pixmap(at.0, at.1, img.as_ref(), &PixmapPaint { opacity, ..Default::default() }, Transform::identity(), clip);
+            blit(&mut got.as_mut(), &img, at, opacity, clip);
+            // tiny-skia smears one more row and column past a picture that starts off the canvas, so only the picture's area counts
+            for (i, (w, g)) in want.data().chunks_exact(4).zip(got.data().chunks_exact(4)).enumerate() {
+                let (x, y) = (i as i32 % 64 - at.0, i as i32 / 64 - at.1);
+                let inside = (0..40).contains(&x) && (0..30).contains(&y);
+                let want = if inside { w } else { &under[i * 4..i * 4 + 4] };
+                assert!(off_by(want, g) <= 2, "{at:?} {opacity} clipped {} at {x},{y}: {want:?} vs {g:?}", clip.is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn a_big_rect_matches_the_path_rasterizer() {
+        unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED); }
+        let g = Gfx::new(&crate::conf::pack_dir().join(r"assets\fonts"), &std::env::temp_dir()).unwrap();
+        let (w, h) = (200u32, 160u32);
+        for (r, rad, scale) in [(R::new(10.0, 12.0, 150.0, 120.0), 18.0, 1.0), (R::new(-20.0, 8.0, 400.0, 300.0), 0.0, 1.0), (R::new(4.0, 4.0, 120.0, 100.0), 14.5, 1.25)] {
+            for c in [0xFF20_4060, 0x8040_C0F0] {
+                for clipped in [false, true] {
+                    let draw = |fast: bool| {
+                        let mut px = vec![0u8; (w * h * 4) as usize];
+                        let mut cv = Canvas::new(&g, &mut px, w, h, scale, 0).unwrap();
+                        cv.fill_path(&round_rect(R::new(0.0, 0.0, 90.0, 90.0), 0.0).unwrap(), 0xFFD0_8010);
+                        let paint = |cv: &mut Canvas| if fast { assert!(cv.big_rect(r, rad, c)) } else { cv.fill_path(&round_rect(r, rad).unwrap(), c) };
+                        if clipped { cv.clip_round(R::new(6.0, 6.0, 100.0, 80.0), 20.0, paint) } else { paint(&mut cv) }
+                        drop(cv);
+                        px
+                    };
+                    let (want, got) = (draw(false), draw(true));
+                    assert!(off_by(&want, &got) <= 3, "{r:?} {c:#x} clipped {clipped}: off by {}", off_by(&want, &got));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn small_or_fractional_rects_stay_with_the_path_rasterizer() {
+        unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED); }
+        let g = Gfx::new(&crate::conf::pack_dir().join(r"assets\fonts"), &std::env::temp_dir()).unwrap();
+        let mut px = vec![0u8; 200 * 160 * 4];
+        let mut cv = Canvas::new(&g, &mut px, 200, 160, 1.0, 0).unwrap();
+        assert!(!cv.big_rect(R::new(10.0, 10.0, 30.0, 30.0), 4.0, 0xFFFF_FFFF));
+        assert!(!cv.big_rect(R::new(10.5, 10.0, 150.0, 120.0), 4.0, 0xFFFF_FFFF));
+        assert!(!cv.big_rect(R::new(10.0, 10.0, 150.0, 60.0), 30.0, 0xFFFF_FFFF), "a pill is all corners");
+    }
+
     #[test]
     fn blur_spreads() {
         let mut a = vec![0u8; 21 * 21];

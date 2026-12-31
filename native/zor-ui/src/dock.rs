@@ -565,7 +565,7 @@ pub struct Dock {
     /// The pinned slots' spans along the dock (filled by paint), for `drop_slot`.
     pinned_spans: Vec<(f32, f32)>,
     /// Motion: each icon's, how far the dock has slid in (0..1), the pill's length now, the last frame, and
-    /// whether anything still moves (16 ms frames until it settles).
+    /// whether anything still moves (`SMOOTH` frames until it settles).
     mo: HashMap<String, Mo>,
     show: f32,
     span: f32,
@@ -940,8 +940,8 @@ impl View for Dock {
         format!("{up}:{}:{}:{:?}", crate::desk::coastal::night(cx), mac::trash_full(), over.then_some(if self.right { p.y } else { p.x }))
     }
 
-    /// 16 ms frames while something moves, 50 ms while up (hover dwell, clock). Hidden and still: no paints, only `poll_ms`.
-    fn frame_ms(&self) -> u32 { if self.moving.get() { 16 } else if self.mac.get() { 0 } else if self.up.get() || self.show > 0.0 { 50 } else { 0 } }
+    /// `SMOOTH` frames while something moves, 50 ms while up (hover dwell, clock). Hidden and still: no paints, only `poll_ms`.
+    fn frame_ms(&self) -> u32 { if self.moving.get() { crate::win::SMOOTH } else if self.mac.get() { 0 } else if self.up.get() || self.show > 0.0 { 50 } else { 0 } }
 
     /// The hidden dock checks the pointer for the reveal; `key` (track) changes when it arrives, and that repaints.
     fn poll_ms(&self) -> u32 { 50 }

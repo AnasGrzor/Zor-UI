@@ -345,7 +345,7 @@ impl View for Apps {
     /// A new choice in the "more" menu arrives here.
     fn key(&self, _: &Ctx) -> String { format!("{:?}{}", hub::get(VIEW), pics::CHANGES.load(std::sync::atomic::Ordering::Relaxed)) }
     fn poll_ms(&self) -> u32 { 250 }
-    fn frame_ms(&self) -> u32 { if self.scroll.moving() { 16 } else { 500 } } // the caret blinks
+    fn frame_ms(&self) -> u32 { if self.scroll.moving() { crate::win::SMOOTH } else { 500 } } // the caret blinks
     fn hand(&self, _: u32) -> bool { false }
 }
 

@@ -1168,7 +1168,8 @@ impl View for Gojo {
     fn frame_ms(&self) -> u32 {
         if self.hidden { return 500; }
         if self.near { return 16; }
-        if matches!(self.mode, Mode::Held | Mode::Fall | Mode::Point) || self.move_t.is_some() || self.infinity > self.t { 16 }
+        if matches!(self.mode, Mode::Held | Mode::Fall | Mode::Point) || self.move_t.is_some() { crate::win::SMOOTH }
+        else if self.infinity > self.t { 16 }
         else if self.mode == Mode::Walk || self.hop.is_some() || (self.peek > 0.0 && self.peek < 1.0) || self.poof.is_some() { 33 }
         else { 100 }
     }

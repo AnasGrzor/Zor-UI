@@ -14,8 +14,9 @@ use serde_json::{json, Value};
 use std::{collections::{HashMap, HashSet}, sync::{atomic::{AtomicU64, Ordering::Relaxed}, Arc, Mutex}, time::Duration};
 use tokio::{io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf}, net::windows::named_pipe::{ClientOptions, NamedPipeClient}, sync::mpsc::{self, UnboundedReceiver, UnboundedSender}};
 
-/// The redirect the user adds to the application. Nothing listens there: Discord only compares it with the saved one.
-pub const REDIRECT: &str = "http://127.0.0.1";
+/// The redirect the user adds to the application, as Discord's own guides write a placeholder (its site refused `http://`).
+/// Nothing listens there: Discord only compares it with the saved one.
+pub const REDIRECT: &str = "https://127.0.0.1";
 const SECRET: &str = "discord_call";
 const SCOPES: [&str; 3] = ["rpc", "rpc.voice.read", "rpc.voice.write"];
 const TOKEN_URL: &str = "https://discord.com/api/v10/oauth2/token";
@@ -457,9 +458,9 @@ fn refusal(v: &Value) -> Refusal {
     let code = v["error"].as_str().unwrap_or("");
     let said = v["error_description"].as_str().or(v["message"].as_str()).unwrap_or(code);
     let hint = match code {
-        "invalid_client" => ". Check the Application ID, and turn on Public Client on its OAuth2 page",
-        "invalid_grant" | "invalid_request" => ". Check that http://127.0.0.1 is under Redirects on the application's OAuth2 page",
-        _ => "",
+        "invalid_client" => ". Check the Application ID, and turn on Public Client on its OAuth2 page".to_string(),
+        "invalid_grant" | "invalid_request" => format!(". Check that {REDIRECT} is under Redirects on the application's OAuth2 page"),
+        _ => String::new(),
     };
     Refusal { why: format!("{}{hint}", if said.is_empty() { "Discord gave no reason" } else { said }), by_discord: !code.is_empty() }
 }
@@ -552,7 +553,7 @@ mod tests {
     fn a_refused_sign_in_says_what_to_fix() {
         let r = refusal(&json!({ "error": "invalid_client" }));
         assert!(r.by_discord && r.why.contains("Public Client"));
-        assert!(refusal(&json!({ "error": "invalid_grant", "error_description": "Invalid \"code\"" })).why.contains("Redirects"));
+        assert!(refusal(&json!({ "error": "invalid_grant", "error_description": "Invalid \"code\"" })).why.contains("https://127.0.0.1 is under Redirects"));
         assert!(!refusal(&json!({ "message": "rate limited" })).by_discord, "a busy server keeps the saved sign-in");
     }
 

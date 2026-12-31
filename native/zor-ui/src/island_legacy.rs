@@ -173,7 +173,7 @@ impl Island {
         if dp(cx, "timer") && (done || t["running"].as_bool() == Some(true) || t["sw"]["running"].as_bool() == Some(true)) { v.push((Sec::Timer, 16.0 + 10.0 + 44.0)); }
         if dp(cx, "clock") && v.is_empty() { v.push((Sec::Idle, 72.0)); }
         if dp(cx, "timer") {
-            v.insert(first_activity, (Sec::Countdown, countdown::height(W - 2.0 * PAD, cx.countdown.active())));
+            v.insert(first_activity, (Sec::Countdown, countdown::height(cx.countdown.active())));
         }
         if dp(cx, "agents") {
             let list = hub::get_json("zor-ui.agents").as_array().cloned().unwrap_or_default();

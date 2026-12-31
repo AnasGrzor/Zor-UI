@@ -47,7 +47,7 @@ fn defaults() -> Value {
                 "weather": true, "calendar": true, "widgetSize": 1.0, "widgetOpacity": 1.0, "widgetRadius": 22, "widgetTint": "",
                 "sizes": { "weather": "small", "text": "small", "greet": "medium", "media": "medium", "resources": "medium", "worldclock": "medium", "todo": "medium", "notes": "medium", "image1": "small", "image2": "small", "image3": "small", "sticker": "small" },
                 "menuBar": true, "barHeight": 31, "barOpacity": 0.0, "barTint": "",
-                "tray": true, "system": true, "clock": true, "finder": true, "finderTakeover": true, "apps": true, "desktopIcons": true, "stacks": true, "iconSize": 64, "iconSort": "name",
+                "tray": true, "island": true, "system": true, "clock": true, "finder": true, "finderTakeover": true, "apps": true, "desktopIcons": true, "stacks": true, "iconSize": 64, "iconSort": "name",
                 "dock": true, "dockEdge": "bottom", "dockMode": "always", "dockSize": 48, "dockRadius": 24, "dockGap": 6, "dockOpacity": 1.0, "dockTint": "", "dockMagnification": 0.5, "dockBlur": 16
             },
             "worldClocks": ["Europe/London", "America/New_York", "Asia/Tokyo"], "text": "" },

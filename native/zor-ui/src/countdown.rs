@@ -7,7 +7,7 @@ use std::{
 
 use crate::{
     app::Ctx,
-    gfx::{ico, txt, Align, Canvas, R},
+    gfx::{alpha, ico, txt, Align, Canvas, Font, Gfx, R},
     tokens as tk, ui,
     win::{Btn, Input, Phase},
 };
@@ -17,22 +17,80 @@ const MAX_SECONDS: u64 = 99 * 3600 + 59 * 60 + 59;
 pub const FIELD: u32 = 42;
 const PRIMARY: u32 = 43;
 const RESET: u32 = 44;
-const ROW_H: f32 = tk::CHIP_H + 2.0 * tk::CHIP_EDGE_PAD;
-const FOOT_H: f32 = 20.0;
+/// The one-click durations under a timer that is ready, in minutes. Hit ids PRESET + index.
+const PRESETS: [(u64, &str); 6] = [(1, "1 min"), (5, "5 min"), (10, "10 min"), (15, "15 min"), (30, "30 min"), (60, "1 hr")];
+const PRESET: u32 = 50;
+/// A preset is never narrower than this (fewer show in a narrow panel) or wider than PRESET_MAX_W.
+const PRESET_MIN_W: f32 = 56.0;
+const PRESET_MAX_W: f32 = 80.0;
 /// The widest the duration field gets: room for "99:59:59". It is otherwise as wide as its text.
-const FIELD_W: f32 = 144.0;
+const FIELD_W: f32 = 176.0;
 /// Room after the last digit for the caret.
 const CARET_ROOM: f32 = 4.0;
-/// From this width the ready timer's hint sits in the empty space right of Start, instead of on a line of its own: the
-/// widest field (FIELD_W), Start, their gaps and about 150 px of hint.
-const HINT_INLINE_MIN_W: f32 = 360.0;
-const HINT_FONT: f32 = 12.0;
-const INLINE_MIN_W: f32 = 320.0;
 
-pub fn height(width: f32, active: bool) -> f32 {
-    tk::ISLAND_HEAD_H + ROW_H
-        + if width < INLINE_MIN_W { ROW_H } else { 0.0 }
-        + if active || width >= HINT_INLINE_MIN_W { 0.0 } else { tk::SP_S + FOOT_H }
+// ---- the row every timer of the island is drawn as: ring, title, time and note, round buttons ----
+pub const FACE_H: f32 = TITLE_H + TIME_H + NOTE_H + 2.0 * tk::SP_XS;
+const RING: f32 = 76.0;
+const RING_W: f32 = 5.0;
+/// Below this width the ring gives its place to the time.
+const RING_MIN_W: f32 = 320.0;
+const TITLE_H: f32 = 18.0;
+const TIME_H: f32 = 42.0;
+const TIME_FONT: f32 = 32.0;
+const NOTE_H: f32 = 20.0;
+
+pub fn height(active: bool) -> f32 { FACE_H + if active { 0.0 } else { tk::SP_M + tk::CHIP_H } }
+
+/// One timer as the island shows it. `left` is the part of the ring that is lit, 0-1.
+pub struct Face<'a> { pub icon: &'a str, pub title: &'a str, pub time: &'a str, pub note: &'a str, pub left: f32, pub live: bool }
+
+/// "Ends at 14:05": the time of day `left` seconds from now.
+pub fn ends_at(cx: &Ctx, left: f64) -> String {
+    let end = crate::island::add_secs(&crate::util::now(), left.ceil() as i64);
+    format!("Ends at {}", crate::util::clock(end.wHour, end.wMinute, cx.cfg.get("use24h").as_bool() != Some(false)))
+}
+
+/// The time's font: smaller when the full size does not fit `w`.
+fn time_font(g: &Gfx, text: &str, w: f32) -> Font {
+    let full = txt(TIME_FONT, 500);
+    let need = g.measure(&digits_as_zero(text), full).0;
+    if need <= w { full } else { txt((TIME_FONT * w / need).floor().max(18.0), 500) }
+}
+
+/// Draws `f` across `r` (FACE_H tall). `buttons`: hit id and icon, the last one filled. Returns where the time goes, empty
+/// when `f.time` is empty (the duration field takes its place).
+pub fn face(c: &mut Canvas, cx: &Ctx, r: R, f: &Face, buttons: &[(u32, &str)], focus: Option<u32>) -> R {
+    let t = &cx.theme;
+    let mut x = r.x;
+    if r.w >= RING_MIN_W {
+        let (mx, my, rad) = (x + RING / 2.0, r.y + r.h / 2.0, (RING - RING_W) / 2.0);
+        c.arc(mx, my, rad, 1.0, RING_W, alpha(t.c("onSurface"), 0.14));
+        let ink = if f.live { ui::accent(cx) } else { t.c("onSurfaceVariant") };
+        c.arc(mx, my, rad, f.left, RING_W, ink);
+        c.icon(f.icon, R::new(x, r.y, RING, r.h), ico(28.0, true), ink);
+        x += RING + tk::SP_L;
+    }
+    let side = tk::TRANSPORT_BTN;
+    let mut bx = r.x + r.w - side;
+    for (i, &(id, icon)) in buttons.iter().rev().enumerate() {
+        let b = R::new(bx, r.y + (r.h - side) / 2.0, side, side);
+        if i > 0 { c.rect(b, side / 2.0, t.c(tk::CONTROL_SURFACE)); }
+        ui::icon_btn(c, cx, b, id, icon, if i == 0 { ui::IconKind::Filled } else { ui::IconKind::Plain }, 24.0, true);
+        if focus == Some(id) { c.outline(R::new(b.x - 2.0, b.y - 2.0, b.w + 4.0, b.h + 4.0), side / 2.0 + 2.0, 1.5, t.c("primary")); }
+        bx -= side + tk::SP_S;
+    }
+    let w = (bx + side - tk::SP_XS - x).max(1.0);
+    let muted = t.c("onSurfaceVariant");
+    // with no note, the title and the time sit in the middle of the row
+    let top = r.y + if f.note.is_empty() && !f.time.is_empty() { (NOTE_H + tk::SP_XS) / 2.0 } else { 0.0 };
+    c.text(f.title, R::new(x, top, w, TITLE_H), txt(13.0, 600), muted, Align::Left);
+    let time = R::new(x, top + TITLE_H + tk::SP_XS, w, TIME_H);
+    if !f.time.is_empty() {
+        let font = time_font(c.g, f.time, w);
+        c.text(f.time, time, font, t.c("onSurface"), Align::Left);
+    }
+    c.text(f.note, R::new(x, time.y + time.h + tk::SP_XS, w, NOTE_H), txt(12.0, 400), muted, Align::Left);
+    time
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -97,15 +155,16 @@ impl Countdown {
         true
     }
 
-    fn display(&self, now: Instant) -> String {
-        let left = match self.state {
+    fn left(&self, now: Instant) -> Duration {
+        match self.state {
             State::Ready => self.duration,
             State::Running(deadline) => deadline.saturating_duration_since(now),
             State::Paused(left) => left,
             State::Finished => Duration::ZERO,
-        };
-        crate::hub::clock(left.as_secs_f64().ceil())
+        }
     }
+
+    fn display(&self, now: Instant) -> String { crate::hub::clock(self.left(now).as_secs_f64().ceil()) }
 
     pub fn chip(&self, now: Instant) -> Option<(bool, &'static str, String)> {
         match self.state {
@@ -142,6 +201,12 @@ fn digits_as_zero(text: &str) -> String { text.chars().map(|ch| if ch.is_ascii_d
 
 /// The duration field's width for text `text_w` wide: the text, its insets and the caret, at most FIELD_W and the room there is.
 fn field_w(text_w: f32, room: f32) -> f32 { (text_w + 2.0 * tk::CARD_INSET + CARET_ROOM).min(FIELD_W).min(room) }
+
+/// How many presets fit `width`, and how wide each is.
+fn presets(width: f32) -> (usize, f32) {
+    let n = (((width + tk::SP_S) / (PRESET_MIN_W + tk::SP_S)) as usize).clamp(1, PRESETS.len());
+    (n, ((width - tk::SP_S * (n - 1) as f32) / n as f32).min(PRESET_MAX_W))
+}
 
 fn parse_duration(text: &str) -> Option<Duration> {
     let parts: Vec<u64> = text.trim().split(':').map(|part| {
@@ -181,64 +246,44 @@ impl Controls {
     pub fn editing(&self) -> bool { self.focus == Some(FIELD) }
 
     pub fn paint(&mut self, c: &mut Canvas, cx: &Ctx, x: f32, y: f32, width: f32) {
-        let timer = &cx.countdown;
-        let theme = &cx.theme;
-        let title = match timer.state {
-            State::Paused(_) => "Timer paused",
-            State::Finished => "Timer done",
-            _ => "Timer",
-        };
-        c.icon("timer", R::new(x, y, 16.0, 16.0), ico(16.0, false), theme.c("onSurfaceVariant"));
-        c.text(title, R::new(x + tk::ISLAND_TITLE_X, y, width - tk::ISLAND_TITLE_X, 20.0), txt(13.0, 500), theme.c("onSurfaceVariant"), Align::Left);
-
-        let y = y + tk::ISLAND_HEAD_H;
-        let stacked = width < INLINE_MIN_W;
-        let font = txt(26.0, 500);
-        let ready = !timer.active();
-        // the field and the running time are as wide as their text, so the buttons sit next to it, not after empty space
-        let shown = if ready { self.field(timer).text.clone() } else { timer.display(Instant::now()) };
+        let (timer, theme, now) = (&cx.countdown, &cx.theme, Instant::now());
+        let r = R::new(x, y, width, FACE_H);
+        let left = timer.left(now).as_secs_f64();
+        if timer.active() {
+            let whole = crate::hub::clock(timer.duration.as_secs_f64());
+            let (title, note, play) = match timer.state {
+                State::Paused(_) => ("Timer paused", format!("of {whole}"), "play_arrow"),
+                State::Finished => ("Timer done", format!("{whole} timer"), "replay"),
+                _ => ("Timer", ends_at(cx, left), "pause"),
+            };
+            let done = timer.state == State::Finished;
+            let part = if done { 1.0 } else { (left / timer.duration.as_secs_f64().max(1.0)) as f32 };
+            let f = Face { icon: if done { "alarm" } else { "timer" }, title, time: &timer.display(now), note: &note, left: part, live: !matches!(timer.state, State::Paused(_)) };
+            face(c, cx, r, &f, &[(RESET, if done { "check" } else { "close" }), (PRIMARY, play)], self.focus);
+            return;
+        }
+        let note = if self.invalid { "" } else { "Minutes, m:ss or h:mm:ss" };
+        let f = Face { icon: "timer", title: "Timer", time: "", note, left: 0.0, live: true };
+        let time = face(c, cx, r, &f, &[(PRIMARY, "play_arrow")], self.focus);
+        if self.invalid {
+            c.text("Use 0:01 to 99:59:59", R::new(time.x, time.y + time.h + tk::SP_XS, time.w, NOTE_H), txt(12.0, 400), theme.c("error"), Align::Left);
+        }
+        let shown = self.field(timer).text.clone();
+        let font = time_font(c.g, &shown, time.w.min(FIELD_W) - 2.0 * tk::CARD_INSET - CARET_ROOM);
         let text_w = c.g.measure(&digits_as_zero(&shown), font).0.max(c.g.measure("0:00", font).0).ceil();
-        let box_rect = R::new(x, y, if ready { field_w(text_w, width) } else { text_w }, ROW_H);
-        if ready {
-            let editing = self.editing();
-            c.rect(box_rect, tk::CARD_R, theme.c("surfaceContainer"));
-            c.hit(box_rect, FIELD);
-            if editing || self.invalid {
-                c.outline(box_rect, tk::CARD_R, 1.0, theme.c(if self.invalid { "error" } else { "primary" }));
-            }
-            let text_rect = R::new(x + tk::CARD_INSET, y, box_rect.w - 2.0 * tk::CARD_INSET, ROW_H);
-            self.field(timer).draw(c, cx, text_rect, font, "0:00", editing);
-        } else {
-            c.text(&timer.display(Instant::now()), box_rect, font, theme.c("onSurface"), Align::Left);
-        }
+        let field = R { w: field_w(text_w, time.w), ..time };
+        let editing = self.editing();
+        c.rect(field, tk::CARD_R, theme.c("surfaceContainer"));
+        c.hit(field, FIELD);
+        if editing || self.invalid { c.outline(field, tk::CARD_R, 1.0, theme.c(if self.invalid { "error" } else { "primary" })); }
+        self.field(timer).draw(c, cx, R::new(field.x + tk::CARD_INSET, field.y, field.w - 2.0 * tk::CARD_INSET, field.h), font, "0:00", editing);
 
-        let primary = match timer.state {
-            State::Ready => "Start",
-            State::Running(_) => "Pause",
-            State::Paused(_) => "Resume",
-            State::Finished => "Restart",
-        };
-        let action_row = y + if stacked { ROW_H } else { 0.0 };
-        let button_y = action_row + tk::CHIP_EDGE_PAD;
-        let mut bx = if stacked { x } else { box_rect.x + box_rect.w + tk::ITEM_GAP };
-        for (id, label) in [(PRIMARY, primary), (RESET, if timer.state == State::Finished { "Done" } else { "Reset" })] {
-            if id == RESET && ready { break; }
-            let r = ui::chip(c, cx, bx, button_y, id, None, label, id == PRIMARY);
-            if self.focus == Some(id) { c.outline(r, tk::CHIP_R, 1.0, theme.c("primary")); }
-            bx += r.w + tk::ITEM_GAP;
-        }
-        if ready {
-            let (hint, color) = if self.invalid { ("Enter a duration from 0:01 to 99:59:59", "error") }
-                else { ("Minutes, m:ss or h:mm:ss", "onSurfaceVariant") };
-            let font = txt(HINT_FONT, 400);
-            if width >= HINT_INLINE_MIN_W {
-                // beside Start, centered on the row, wrapping to a second line when the field is wide
-                let w = x + width - bx;
-                let h = c.g.measure_wrapped(hint, font, w).min(ROW_H);
-                c.para(hint, R::new(bx, action_row + (ROW_H - h) / 2.0, w, h), font, theme.c(color), Align::Left);
-            } else {
-                c.text(hint, R::new(x, action_row + ROW_H + tk::SP_S, width, FOOT_H), font, theme.c(color), Align::Left);
-            }
+        let (shown, w) = presets(width);
+        for (i, (_, label)) in PRESETS.iter().take(shown).enumerate() {
+            let b = R::new(x + i as f32 * (w + tk::SP_S), y + FACE_H + tk::SP_M, w, tk::CHIP_H);
+            c.rect(b, tk::CHIP_R, theme.c(tk::CONTROL_SURFACE));
+            if c.hit(b, PRESET + i as u32) { c.rect(b, tk::CHIP_R, alpha(theme.c("onSurface"), tk::HOVER_A)); }
+            c.text(label, b, txt(13.0, 500), theme.c("onSurface"), Align::Center);
         }
     }
 
@@ -276,7 +321,15 @@ impl Controls {
                 self.focus = Some(FIELD);
             }
             Input::Click(FIELD, Btn::Left) => {}
-            Input::Click(id @ (PRIMARY | RESET), Btn::Left) => self.activate(id, timer),
+            Input::Click(id @ (PRIMARY | RESET), Btn::Left) => {
+                self.activate(id, timer);
+                if !self.editing() { self.focus = None; } // the focus ring is for the keyboard
+            }
+            Input::Click(id, Btn::Left) if !timer.active() && (PRESET..PRESET + PRESETS.len() as u32).contains(&id) => {
+                timer.start(Duration::from_secs(PRESETS[(id - PRESET) as usize].0 * 60), Instant::now());
+                self.invalid = false;
+                self.focus = None;
+            }
             Input::Key { vk: 9, shift, ctrl: false, alt: false } if tab_focus => {
                 let order = if timer.active() { [PRIMARY, RESET] } else { [FIELD, PRIMARY] };
                 self.focus = Some(if self.focus == Some(order[0]) || (self.focus.is_none() && shift) { order[1] } else { order[0] });
@@ -312,11 +365,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_wide_ready_timer_puts_its_hint_beside_start_not_below() {
-        let base = tk::ISLAND_HEAD_H + ROW_H;
-        assert_eq!(height(390.0, false), base, "no hint line of its own");
-        assert_eq!(height(340.0, false), base + tk::SP_S + FOOT_H, "too narrow: the hint goes below");
-        assert_eq!(height(390.0, true), base, "a running timer has no hint");
+    fn a_preset_starts_its_duration_at_once() {
+        let mut cx = Ctx::new(false);
+        let mut controls = Controls::default();
+        assert!(controls.input(&Input::Click(PRESET + 2, Btn::Left), &mut cx, true));
+        assert!(cx.countdown.active() && cx.countdown.duration == Duration::from_secs(600));
+        controls.input(&Input::Click(PRESET, Btn::Left), &mut cx, true);
+        assert_eq!(cx.countdown.duration, Duration::from_secs(600), "a preset never replaces a running timer");
+        assert_eq!(presets(390.0).0, PRESETS.len(), "all of them fit the island");
+        assert!(presets(240.0).0 < PRESETS.len() && presets(240.0).1 >= PRESET_MIN_W);
     }
 
     #[test]
@@ -394,21 +451,21 @@ mod tests {
     }
 
     #[test]
-    fn timer_controls_fit_inside_inline_and_stacked_sections() {
+    fn timer_controls_fit_at_every_width() {
         use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
         unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
         let g = crate::gfx::Gfx::new(&crate::conf::pack_dir().join(r"assets\fonts"), &std::env::temp_dir()).unwrap();
         let mut cx = Ctx::new(false);
         let mut controls = Controls::default();
         let now = Instant::now();
-        for width in [240.0, INLINE_MIN_W, HINT_INLINE_MIN_W, 390.0] {
+        for width in [240.0, RING_MIN_W, 390.0, 610.0] {
             for state in [State::Ready, State::Paused(Duration::from_secs(MAX_SECONDS)), State::Finished] {
                 cx.countdown.state = state;
-                let h = height(width, cx.countdown.active());
+                let h = height(cx.countdown.active());
                 let mut pixels = vec![0; width as usize * h as usize * 4];
                 let mut c = Canvas::new(&g, &mut pixels, width as u32, h as u32, 1.0, 0).unwrap();
                 controls.paint(&mut c, &cx, 0.0, 0.0, width);
-                assert_eq!(c.hits.len(), 2);
+                assert_eq!(c.hits.len(), if cx.countdown.active() { 2 } else { 2 + presets(width).0 });
                 for (r, _) in &c.hits {
                     assert!(r.x >= 0.0 && r.x + r.w <= width);
                     assert!(r.y >= 0.0 && r.y + r.h <= h);
@@ -417,9 +474,10 @@ mod tests {
                     assert!(t.rect.x >= 0.0 && t.rect.x + t.rect.w <= width + 0.5, "{:?} runs past the right edge at {width}", t.text);
                     assert!(t.rect.y >= 0.0 && t.rect.y + t.rect.h <= h + 0.5, "{:?} runs past the bottom at {width}", t.text);
                 }
-                let a = c.hits[0].0;
-                let b = c.hits[1].0;
-                assert!(a.x + a.w + tk::SP_S <= b.x || a.y + a.h + tk::SP_S <= b.y);
+                let apart = |a: R, b: R| a.x + a.w + tk::SP_S <= b.x + 0.01 || a.y + a.h + tk::SP_S <= b.y + 0.01;
+                for (i, (a, _)) in c.hits.iter().enumerate() {
+                    for (b, _) in &c.hits[..i] { assert!(apart(*a, *b) || apart(*b, *a), "{a:?} touches {b:?} at {width}"); }
+                }
             }
         }
         assert_eq!(cx.countdown.display(now), "0:00");

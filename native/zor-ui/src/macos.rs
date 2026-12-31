@@ -53,6 +53,9 @@ pub fn with_font(c: &mut Canvas, draw: impl FnOnce(&mut Canvas)) {
     g.with_text_family(family(g), || draw(c));
 }
 
+/// Measures with the macOS text font.
+pub fn measure(g: &Gfx, run: impl FnOnce()) { g.with_text_family(family(g), run) }
+
 fn family(g: &Gfx) -> &'static str {
     thread_local! { static FOUND: Cell<Option<&'static str>> = const { Cell::new(None) }; }
     if let Some(name) = FOUND.get() { return name; }

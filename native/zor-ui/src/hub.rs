@@ -49,7 +49,7 @@ pub fn timer() -> Value {
     t
 }
 
-fn minutes(cfg: &crate::conf::Config, phase: &str) -> f64 {
+pub fn minutes(cfg: &crate::conf::Config, phase: &str) -> f64 {
     cfg.get(&format!("timer.{phase}")).as_f64().unwrap_or(match phase { "short" => 5.0, "long" => 15.0, _ => 25.0 })
 }
 

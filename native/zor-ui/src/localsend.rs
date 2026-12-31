@@ -26,6 +26,8 @@ pub fn set_drag_hover(on: bool) {
 }
 fn state() -> &'static Mutex<Status> { STATUS.get_or_init(Default::default) }
 pub fn status() -> Status { state().lock().unwrap().clone() }
+/// A transfer or its message is live, so the panel opens on its Files tab.
+pub fn active() -> bool { let s = status(); s.busy || !s.message.is_empty() && s.until > crate::hub::now_ms() }
 fn message(text: impl Into<String>, busy: bool) {
     let mut s = state().lock().unwrap();
     s.message = text.into(); s.busy = busy; s.until = crate::hub::now_ms() + 8000.0;

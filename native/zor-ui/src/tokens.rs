@@ -72,6 +72,8 @@ pub const SHADOW_BLUR: f32 = 24.0;
 pub const SHADOW_A: f32 = 0.35;
 
 // ---- bar spacing: groups on the scale ----
+/// Above and below the island's capsule in the macOS menu bar, which is only 31 px tall.
+pub const MAC_ISLAND_GAP: f32 = 3.0;
 /// Gap between two groups on the bar, across a horizontal bar or down a side bar.
 pub const BAR_GROUP_GAP: f32 = SP_S;
 /// Inside a group, left and right (horizontal) or top and bottom (side bar).
@@ -149,8 +151,6 @@ pub const ISLAND_BTN_R: f32 = 11.0;
 pub const ISLAND_BAR_R: f32 = 3.0;
 /// Gap between two island rows or blocks: two notifications or clipboard rows, a clip and its text, a block and its buttons.
 pub const ISLAND_GAP: f32 = 10.0;
-/// Inset of text from the left and right edge of a notification or clipboard row.
-pub const ISLAND_ROW_PAD: f32 = 10.0;
 /// Inset of text from the edge of a lyric line or a question, and the width a wrapped text keeps free on its right.
 pub const ISLAND_TEXT_INSET: f32 = 8.0;
 /// Inset of the typed text from the left of the reply box, and the room kept free on its right for the mic and send buttons.

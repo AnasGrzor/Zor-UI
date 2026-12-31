@@ -190,7 +190,8 @@ pub fn layout(cfg: &crate::conf::Config) -> Vec<(String, String)> {
 }
 
 pub(crate) fn island_side(cfg: &crate::conf::Config) -> Option<String> {
-    if !cfg.bool("island.visible") || crate::macos::on(cfg) { return None; }
+    if !cfg.bool("island.visible") { return None; }
+    if crate::macos::on(cfg) { return crate::desk::coastal::on(cfg, "island").then(|| "center".into()); }
     layout(cfg).into_iter().find(|(id, side)| id == "island" && side != "hidden").map(|(_, side)| side)
 }
 
@@ -359,6 +360,8 @@ pub struct Bar {
     di_fade: Option<(Instant, Option<Color>)>,
     di_hover: bool,
     island_cap: Option<f32>, // the most width the island may take on a narrow bar (from the last frame)
+    /// The pill's height when it is lower than a bar group (the macOS menu bar): its contents shrink to fit.
+    low: Option<f32>,
     drop_width: Option<f32>, // hold the width chosen on drag entry until the file leaves
     di_focus: String,
     /// A Discord call was on last frame, so a new one can take the front (new_call).
@@ -408,7 +411,7 @@ impl Bar {
     }
 
     pub fn new(mon: (i32, i32, i32, i32), edge: Edge, origin: (i32, i32)) -> Bar {
-        Bar { mon, edge, origin, island: Motion::default(), di_state: "", di_bg: None, di_fade: None, di_hover: false, island_cap: None, drop_width: None, di_focus: String::new(), di_call: false, di_track: String::new(), di_track_until: 0.0, di_scroll_at: 0.0,
+        Bar { mon, edge, origin, island: Motion::default(), di_state: "", di_bg: None, di_fade: None, di_hover: false, island_cap: None, low: None, drop_width: None, di_focus: String::new(), di_call: false, di_track: String::new(), di_track_until: 0.0, di_scroll_at: 0.0,
             di_scroll: Default::default(), media_scroll: Default::default(), scrolling: false, art: None, tray_px: HashMap::new(), pills: vec![], hover: 0, ws_names: vec![], wm_cmds: vec![], tray_ids: vec![], tray_tips: vec![], utils: vec![], pulsing: false, eq: false, mic_live: false,
             viz: Default::default(), viz_stream: None, viz_loud: false }
     }
@@ -476,6 +479,25 @@ fn el_w(g: &Gfx, e: &El) -> f32 {
     }
 }
 
+/// The cover's side inside a progress ring of `size`.
+fn ring_art(size: f32) -> f32 { (size * 5.0 / 7.0).round() }
+
+/// The ring that fits a pill `h` tall, with 2 px above and below.
+fn low_ring(h: f32) -> f32 { (h - 4.0).min(28.0) }
+
+/// Shrinks one island element to a pill `h` tall. Text only gives up the size it must.
+fn lower(e: &mut El, h: f32) {
+    let ring = low_ring(h);
+    let k = ring / 28.0;
+    match e {
+        El::Ico(_, s, ..) | El::IcoS(_, s, ..) => *s = s.min(h - 8.0),
+        El::Txt(_, f, ..) | El::Scroll(_, f, ..) => f.size = f.size.min(h / 2.0),
+        El::Ring { size, isize, .. } => { *size = size.min(ring); *isize = isize.min(ring / 2.0); }
+        El::Btn { w, h: bh, label, round, .. } => { *w *= k; *bh *= k; *round *= k; lower(label, *bh + 4.0); }
+        _ => {}
+    }
+}
+
 fn draw_el(c: &mut Canvas, cx: &Ctx, e: &El, x: f32, cy: f32, hover: u32) {
     let t = &cx.theme;
     let w = el_w(c.g, e);
@@ -485,11 +507,12 @@ fn draw_el(c: &mut Canvas, cx: &Ctx, e: &El, x: f32, cy: f32, hover: u32) {
         El::Txt(s, f, col, _) => c.text(s, R::new(x, cy - 15.0, w + 1.0, 30.0), *f, *col, Align::Left),
         El::Scroll(s, f, col, _, since) => draw_scroll(c, s, R::new(x, cy - 15.0, w, 30.0), *f, *col, *since),
         El::Ring { size, value, icon, isize, fill, color, art } => {
+            let inset = (size - ring_art(*size)) / 2.0;
             let (rx, r) = (x + size / 2.0, (size - 2.5) / 2.0);
             c.arc(rx, cy, r, 1.0, 2.5, t.c("secondaryContainer"));
             c.arc(rx, cy, r, *value, 2.5, t.c("primary"));
             match art {
-                Some(img) => { let ir = R::new(x + 4.0, cy - size / 2.0 + 4.0, size - 8.0, size - 8.0); c.clip(crate::gfx::Shape::Circle.path(ir), |c| c.image(img, ir, 1.0)); }
+                Some(img) => { let ir = R::new(x + inset, cy - size / 2.0 + inset, size - 2.0 * inset, size - 2.0 * inset); c.clip(crate::gfx::Shape::Circle.path(ir), |c| c.image(img, ir, 1.0)); }
                 None => c.icon(icon, R::new(x, cy - isize / 2.0, *size, *isize), ico(*isize, *fill), *color),
             }
         }
@@ -779,7 +802,7 @@ impl Bar {
                     "expanded" => wide,
                     _ => true,
                 };
-                let art = if flag("art") { self.art(c.g, cx, (20.0 * c.scale).round() as u32) } else { None };
+                let art = if flag("art") { self.art(c.g, cx, (ring_art(self.low.map_or(28.0, low_ring)) * c.scale).round() as u32) } else { None };
                 els.push(El::Ring { size: 28.0, value: if flag("progress") { m.progress() } else { 0.0 }, icon: "music_note", isize: 14.0, fill: true, color: fg, art });
                 if show_title {
                     let title = if wide && !m.artist.is_empty() { format!("{} • {}", m.title, m.artist) } else { m.title.clone() };
@@ -831,6 +854,7 @@ impl Bar {
             }
         }
         if els.is_empty() { return None; }
+        if let Some(h) = self.low { for e in &mut els { lower(e, h); } }
         // a new activity: the colour blends from the old one and the content fades in
         let now = Instant::now();
         if self.di_state != state {
@@ -1155,8 +1179,85 @@ pub fn island_sample_media() -> crate::media::Media {
         at: crate::hub::now_ms(), snap: (92.0, 0.0), art: Some(art.clone()) }
 }
 
+/// The island's colours in the macOS menu bar: a black capsule, and the activity's colour in its text and icons.
+fn mac_island_palette() -> HashMap<String, Color> {
+    const BLACK: Color = 0xFF000000;
+    const RAISED: Color = 0xFF3A3A3C;
+    let mut p = crate::macos::palette(crate::macos::DARK);
+    let red = p["error"];
+    for (name, col) in [("surfaceContainerLow", BLACK), ("tertiaryContainer", BLACK), ("primaryContainer", BLACK), ("error", BLACK), ("onError", red), ("secondaryContainer", RAISED)] { p.insert(name.into(), col); }
+    p
+}
+
+impl Bar {
+    /// An island for the macOS menu bar on this monitor.
+    pub(crate) fn mac_island(mon: (i32, i32, i32, i32)) -> Bar { Bar::new(mon, Edge::Top, (mon.0, mon.1)) }
+
+    /// The island as a black capsule in the macOS menu bar: in the middle of `strip`, or as near to it as the space from
+    /// `lo` to `hi` allows. Returns its rect, None when the island has nothing to show.
+    pub(crate) fn paint_mac_island(&mut self, c: &mut Canvas, cx: &Ctx, strip: R, (lo, hi): (f32, f32), sample: Option<&'static str>) -> Option<R> {
+        (self.mic_live, self.eq, self.scrolling) = (false, false, false); // island() turns them back on
+        let h = (strip.h - 2.0 * crate::tokens::MAC_ISLAND_GAP).min(GH);
+        (self.low, self.island_cap) = (Some(h), Some(hi - lo));
+        self.pills.clear();
+        let was = crate::conf::set_preview(Some(mac_island_palette()));
+        let clock = crate::desk::coastal::on(&cx.cfg, "clock");
+        let pill = self.island(c, cx, &|id| id == "clock" && clock, sample);
+        let rect = pill.map(|p| {
+            self.scrolling = p.els.iter().any(|e| matches!(e, El::Scroll(s, f, _, m, _) if c.g.measure(s, *f).0 > *m));
+            let w = pill_w(c.g, &p).min(hi - lo);
+            let r = R::new((strip.x + (strip.w - w) / 2.0).min(hi - w).max(lo), strip.y + (strip.h - h) / 2.0, w, h);
+            let radius = group_radius(&cx.cfg, &p, r);
+            let opacity = cx.cfg.get("island.opacity").as_f64().unwrap_or(1.0).clamp(0.0, 1.0) as f32;
+            let fill = p.bg.unwrap_or(cx.theme.c("surfaceContainerLow"));
+            c.rect(r, radius, alpha(fill, opacity));
+            if cx.cfg.bool("island.outline") { c.outline(R::new(r.x + 0.5, r.y + 0.5, r.w - 1.0, r.h - 1.0), radius - 0.5, 1.0, alpha(0x2EFFFFFF, opacity)); }
+            c.hit(r, ISLAND);
+            let (hover, first) = (c.hover, c.hits.len());
+            c.clip_round(r, radius, |c| {
+                let mut x = r.x + p.pad.0;
+                for e in &p.els {
+                    draw_el(c, cx, e, x, r.y + r.h / 2.0, hover);
+                    x += el_w(c.g, e) + p.gap;
+                }
+            });
+            // a pill still growing cuts its buttons off at the edge, so they take no clicks past it
+            let mut i = 0;
+            c.hits.retain(|(b, _)| { i += 1; i <= first || b.x >= r.x && b.x + b.w <= r.x + r.w });
+            if p.fade < 1.0 { c.rect(r, radius, alpha(fill, (1.0 - p.fade) * opacity)); }
+            self.pills.push((ISLAND, r));
+            r
+        });
+        crate::conf::set_preview(was);
+        rect
+    }
+
+    /// `paint_mac_island` drew nothing this time: nothing moves and nothing takes a click.
+    pub(crate) fn rest(&mut self) {
+        self.pills.clear();
+        (self.eq, self.mic_live, self.scrolling, self.pulsing, self.di_fade) = (false, false, false, false, None);
+        self.island = Motion::default();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn island_at(&self) -> Option<R> { self.pills.iter().find(|p| p.0 == ISLAND).map(|p| p.1) }
+
+    /// The island owns this hit id.
+    pub(crate) fn island_id(id: u32) -> bool { id == ISLAND || (BADGE..CTL + CTL_N).contains(&id) }
+}
+
 /// Draw the actual capsule using a sample activity, without registering any real bar actions.
 pub fn island_preview(c: &mut Canvas, cx: &Ctx, area: R, sample: &'static str, hover: bool) {
+    if crate::macos::on(&cx.cfg) {
+        let mut bar = Bar::mac_island((0, 0, area.w as i32, area.h as i32));
+        bar.di_hover = hover;
+        let h = crate::macos::menubar::height(&cx.cfg).min(area.h);
+        let strip = R::new(area.x, area.y + (area.h - h) / 2.0, area.w, h);
+        let hits = c.hits.len();
+        crate::macos::with_font(c, |c| { bar.paint_mac_island(c, cx, strip, (area.x + 12.0, area.x + area.w - 12.0), Some(sample)); });
+        c.hits.truncate(hits);
+        return;
+    }
     let edge = cx.bar_edge();
     let mut bar = Bar::new((0, 0, area.w as i32, area.h as i32), edge, (0, 0));
     bar.di_hover = hover;
@@ -1188,7 +1289,7 @@ pub fn island_preview(c: &mut Canvas, cx: &Ctx, area: R, sample: &'static str, h
 impl View for Bar {
     fn accepts_files(&self) -> bool { true }
     fn file_regions(&self, hits: &[(R, u32)], _: f32, _: f32) -> Vec<R> {
-        hits.iter().filter(|(_, id)| *id == ISLAND || (BADGE..CTL + CTL_N).contains(id)).map(|(r, _)| *r).collect()
+        hits.iter().filter(|(_, id)| Bar::island_id(*id)).map(|(r, _)| *r).collect()
     }
     fn size(&self, _g: &Gfx, cx: &Ctx, scale: f32) -> (f32, f32) {
         if self.edge.vertical() { (BAR_W, self.mon.3 as f32 / scale) } else { (self.mon.2 as f32 / scale, self.edge.thickness(cx)) }
@@ -1834,12 +1935,14 @@ mod tests {
     }
 
     #[test]
-    fn bar_modules_place_the_island_and_the_macos_bar_has_none() {
+    fn bar_modules_place_the_island_and_the_macos_bar_centres_it() {
         let mut cfg = crate::conf::Config::parse(r#"{"desktop":{"coastalOptions":{"barStyle":"coastal"}},"bar":{"modules":[["island","left"],["clock","hidden"],["resources","right"],["netspeed","center"]]}}"#);
         let first_four = layout(&cfg)[..4].to_vec();
         assert_eq!(first_four.iter().map(|(id, side)| (id.as_str(), side.as_str())).collect::<Vec<_>>(),
             [("island", "left"), ("clock", "hidden"), ("resources", "right"), ("netspeed", "center")]);
-        assert_eq!(island_side(&cfg), None, "macOS has no island");
+        assert_eq!(island_side(&cfg).as_deref(), Some("center"), "the menu bar has its own place for it");
+        cfg.0["desktop"]["coastalOptions"]["island"] = serde_json::json!(false);
+        assert_eq!(island_side(&cfg), None, "its switch turns it off");
         cfg.0["desktop"]["coastal"] = serde_json::json!(true);
         cfg.0["desktop"]["coastalOptions"]["barStyle"] = serde_json::json!("standard");
         assert_eq!(island_side(&cfg).as_deref(), Some("left"));

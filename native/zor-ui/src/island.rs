@@ -12,7 +12,7 @@ use crate::{
 use serde_json::{json, Value};
 use std::cell::Cell;
 use windows::Win32::{Foundation::{FILETIME, SYSTEMTIME}, System::Time::{FileTimeToSystemTime, SystemTimeToFileTime}};
-use std::sync::{Arc, Mutex};
+use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex};
 
 const W: f32 = 640.0; // the panel; the window adds 12 px each side for the shadow
 const PAD: f32 = crate::tokens::ISLAND_PAD; // 1 px border + 14 px padding
@@ -25,6 +25,8 @@ const NEXT: u32 = 3;
 const SEEK: u32 = 4;
 /// Starts the screen recorder, or stops it while it runs.
 const REC: u32 = 5;
+/// Applies the next saved preset.
+const LOOK: u32 = 47;
 const TIMER_A: u32 = 6;
 const TIMER_B: u32 = 7;
 const STOPWATCH_A: u32 = 45;
@@ -394,6 +396,30 @@ fn s(v: &Value, k: &str) -> String { v[k].as_str().unwrap_or("").to_string() }
 /// The screen recorder is running.
 fn recording() -> bool { hub::get("zor-ui.rec").and_then(|r| r.parse::<f64>().ok()).is_some_and(|r| r > 0.0) }
 
+/// A look is being applied: another click waits for it to finish.
+static LOOK_BUSY: AtomicBool = AtomicBool::new(false);
+
+/// Applies the next saved preset off the UI thread (it makes a theme from the wallpaper), then says which one it was.
+fn new_look(cx: &Ctx) {
+    if LOOK_BUSY.swap(true, Ordering::Relaxed) { return crate::log::line("new look: still applying the last one, click ignored"); }
+    let cfg = Config(cx.cfg.0.clone());
+    std::thread::spawn(move || {
+        let r = crate::proc::bridge(&cfg, "preset-next", &[]);
+        LOOK_BUSY.store(false, Ordering::Relaxed);
+        let text = look_text(&r);
+        crate::log::line(&format!("new look: {text}"));
+        banner(text);
+    });
+}
+
+/// What the island says after "New look".
+fn look_text(r: &Value) -> String {
+    let name = s(r, "name");
+    if r["ok"] != true { return r["error"].as_str().unwrap_or("The look could not be changed").to_string(); }
+    if r["theme"]["ok"] == false { return format!("{name} applied, but its wallpaper or colors failed: {}", r["theme"]["error"].as_str().unwrap_or("no reason given")); }
+    format!("New look: {name}")
+}
+
 /// Shows `text` in the island for a few seconds, from any thread.
 fn banner(text: String) {
     app::post(Box::new(move |cx| cx.notif = Some(app::Notif { app: "Zor UI".into(), text, until: hub::now_ms() + BANNER_MS, open: String::new() })));
@@ -661,7 +687,7 @@ impl Island {
         if dp(cx, "media") && m.is_some() { v.push((Sec::Media, 92.0 + 22.0 + 60.0 + vol + 20.0 + if ly > 0.0 { crate::tokens::ISLAND_GAP + ly } else { 0.0 })); }
         if dp(cx, "recording") && recording() { v.push((Sec::Rec, 44.0)); }
         if dp(cx, "clock") && v.is_empty() { v.push((Sec::Idle, 72.0)); }
-        if dp(cx, "recording") { v.push((Sec::Quick, crate::tokens::CHIP_H)); }
+        v.push((Sec::Quick, crate::tokens::CHIP_H));
         let width = self.width.get() - 2.0 * PAD;
         if self.tab == TAB_TIMERS && dp(cx, "timer") {
             v.push((Sec::Countdown, countdown::height(width, cx.countdown.active())));
@@ -1004,10 +1030,14 @@ impl Island {
     }
 
     /// The buttons at the foot of the Now tab.
-    fn quick(&self, c: &mut Canvas, cx: &Ctx, x: f32, y: f32) {
-        let on = recording();
-        let (icon, label) = if on { ("stop_circle", "Stop and show") } else { ("screen_record", "Record screen") };
-        ui::chip(c, cx, x, y, REC, Some(icon), label, on);
+    fn quick(&self, c: &mut Canvas, cx: &Ctx, mut x: f32, y: f32) {
+        if dp(cx, "recording") {
+            let on = recording();
+            let (icon, label) = if on { ("stop_circle", "Stop and show") } else { ("screen_record", "Record screen") };
+            x += ui::chip(c, cx, x, y, REC, Some(icon), label, on).w + crate::tokens::SP_S;
+        }
+        let busy = LOOK_BUSY.load(Ordering::Relaxed);
+        ui::chip(c, cx, x, y, LOOK, Some("style"), if busy { "Changing look…" } else { "New look" }, busy);
     }
 
     fn timer(&self, c: &mut Canvas, cx: &Ctx, x: f32, y: f32, sw: bool) {
@@ -1543,6 +1573,7 @@ impl View for Island {
                     std::thread::spawn(move || if let Err(e) = crate::proc::toggle_recording(&cfg) { banner(format!("Screen recording didn't start: {e}")); });
                     cx.actions.push(Action::Close("island-panel".into()));
                 }
+                LOOK => new_look(cx),
                 TIMER_A if timers => timer_act(cx, if timer_done().is_some() { "next" } else { "toggle" }, false),
                 TIMER_B if timers => timer_act(cx, "reset", false),
                 STOPWATCH_A if timers => timer_act(cx, "toggle", true),
@@ -1840,6 +1871,13 @@ mod tests {
         island.tab = TAB_TODO;
         assert!(island.in_tab(&Sec::Todo) && !island.in_tab(&Sec::Countdown) && !island.in_tab(&Sec::Media));
         assert!(!island.in_tab(&Sec::Ask("Question".into())));
+    }
+
+    #[test]
+    fn new_look_says_what_was_applied_and_what_failed() {
+        assert_eq!(look_text(&json!({ "ok": true, "name": "Alita", "theme": { "ok": true } })), "New look: Alita");
+        assert!(look_text(&json!({ "ok": true, "name": "Alita", "theme": { "ok": false, "error": "no image" } })).contains("no image"));
+        assert_eq!(look_text(&json!({ "error": "There are no saved presets." })), "There are no saved presets.");
     }
 
     #[test]
